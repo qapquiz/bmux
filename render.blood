@@ -1,0 +1,369 @@
+/// `pkg/terminal` compositor rendering `RenderFrame`s into a `terminal.Grid`:
+/// left workspace/agent sidebar, split panes with headers & dividers, cursor, and status bar.
+namespace bmux
+
+priv fn wire_to_term_color(c: WireColor) -> terminal.Color {
+    match c {
+        .Default => .Default
+        .Indexed(idx) => if idx < 16u8 { terminal.ansi(idx) } else { terminal.palette(idx) }
+        .Rgb { r, g, b } => terminal.rgb(r, g, b)
+    }
+}
+
+priv fn state_color(st: AgentState) -> terminal.Color {
+    match st {
+        .Blocked => terminal.rgb(240u8, 168u8, 48u8)
+        .Error => terminal.rgb(232u8, 93u8, 107u8)
+        .Working => terminal.rgb(75u8, 194u8, 197u8)
+        .Done => terminal.rgb(86u8, 194u8, 136u8)
+        .Idle => terminal.rgb(120u8, 138u8, 166u8)
+    }
+}
+
+priv fn spin_glyph(tick: u64) -> str {
+    let idx = tick % 4u64
+    if idx == 0u64 {
+        "|"
+    } else if idx == 1u64 {
+        "/"
+    } else if idx == 2u64 {
+        "-"
+    } else {
+        "\\"
+    }
+}
+
+priv fn compact_badge(sum: PaneStatusSummary, spin_tick: u64) -> str {
+    match sum.state {
+        .Blocked => if sum.kind.is_empty() { "[blk!]" } else { "[${sum.kind}!]" }
+        .Error => if sum.needs_attention { "[err!]" } else { "[err]" }
+        .Working => {
+            let sp = spin_glyph(spin_tick)
+            match sum.progress {
+                .Some(p) => "[$sp $p%]"
+                .None => "[$sp run]"
+            }
+        }
+        .Done => if sum.needs_attention { "[ok!]" } else { "[ok]" }
+        .Idle => "[idle]"
+    }
+}
+
+priv fn find_pane_view(panes: [PaneView], pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = panes.len()
+    while i < n {
+        if panes[i].id == pane_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn render_sidebar(frame: RenderFrame, spin_tick: u64, mut grid: terminal.Grid) {
+    let sb_w = frame.sidebar_width.to_u64()
+    if sb_w == 0u64 || frame.rows < 2u16 { return }
+    let main_h = (frame.rows - 1u16).to_u64()
+
+    let bg = terminal.rgb(24u8, 31u8, 44u8)
+    let bg_active_ws = terminal.rgb(35u8, 47u8, 69u8)
+    let bg_active_pane = terminal.rgb(31u8, 41u8, 59u8)
+    let fg_main = terminal.rgb(230u8, 238u8, 249u8)
+    let fg_dim = terminal.rgb(142u8, 161u8, 188u8)
+    let fg_border = terminal.rgb(48u8, 62u8, 86u8)
+    let fg_focus = terminal.rgb(122u8, 162u8, 247u8)
+
+    let base_st = terminal.style_fg_bg(fg_main, bg)
+    terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, main_h), base_st)
+
+    // Vertical separator right of sidebar
+    if sb_w < frame.cols.to_u64() {
+        let sep_st = terminal.style_fg_bg(fg_border, terminal.rgb(21u8, 27u8, 38u8))
+        terminal.vline(mut grid, sb_w, 0u64, main_h, .Single, sep_st)
+    }
+
+    // Header row
+    let hdr_bg = terminal.rgb(32u8, 41u8, 59u8)
+    let hdr_st = terminal.style_full(fg_main, hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+    terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, 1u64), hdr_st)
+    let _ = terminal.put_str_clipped(mut grid, 1u64, 0u64, if sb_w > 1u64 { sb_w - 1u64 } else { 0u64 }, "bmux:${frame.session.session_name}", hdr_st)
+
+    let row: u64 = 1u64
+    let wi: u64 = 0u64
+    let wn = frame.session.workspaces.len()
+    while wi < wn && row < main_h {
+        let ws = frame.session.workspaces[wi].clone()
+        let is_ws_active = frame.session.active_ws == .Some(ws.id)
+        let ws_bg = if is_ws_active { bg_active_ws } else { bg }
+        let ws_fg = if is_ws_active { fg_focus } else { fg_dim }
+        let ws_attr = if is_ws_active { ui.tokens.ATTR_BOLD } else { 0u16 }
+        let ws_st = terminal.style_full(ws_fg, ws_bg, terminal.Attr { bits: ws_attr })
+        terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), ws_st)
+        let marker = if is_ws_active { "*" } else { " " }
+        let idx_num = wi + 1u64
+        let _ = terminal.put_str_clipped(mut grid, 0u64, row, sb_w, "$marker$idx_num ${ws.name}", ws_st)
+        row += 1u64
+
+        let pi: u64 = 0u64
+        while pi < frame.session.panes.len() && row < main_h {
+            if frame.session.panes[pi].workspace_id == ws.id {
+                let p = frame.session.panes[pi].clone()
+                let is_p_active = frame.session.active_pane == .Some(p.id)
+                let p_bg = if is_p_active { bg_active_pane } else { bg }
+                let p_st = terminal.style_fg_bg(if is_p_active { fg_main } else { fg_dim }, p_bg)
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), p_st)
+
+                let badge = compact_badge(p.status, spin_tick)
+                let badge_col = state_color(p.status.state)
+                let badge_attr = if p.status.needs_attention { ui.tokens.ATTR_BOLD } else { 0u16 }
+                let badge_st = terminal.style_full(badge_col, p_bg, terminal.Attr { bits: badge_attr })
+
+                let app_name = if !p.status.app.is_empty() {
+                    p.status.app
+                } else if !p.title.is_empty() {
+                    p.title
+                } else {
+                    "shell"
+                }
+                let pmark = if is_p_active { ">" } else { " " }
+                let left_txt = " $pmark p${p.id} $app_name"
+                let badge_w = badge.len()
+                let left_max = if sb_w > badge_w + 1u64 { sb_w - badge_w - 1u64 } else { sb_w }
+                let _ = terminal.put_str_clipped(mut grid, 0u64, row, left_max, left_txt, p_st)
+                if sb_w > badge_w {
+                    let _ = terminal.put_str_clipped(mut grid, sb_w - badge_w, row, badge_w, badge, badge_st)
+                }
+                row += 1u64
+
+                // Optional second line for status message when non-empty and room remains
+                if !p.status.msg.is_empty() && row < main_h {
+                    let msg_st = terminal.style_fg_bg(fg_dim, p_bg)
+                    terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), msg_st)
+                    let _ = terminal.put_str_clipped(mut grid, 3u64, row, if sb_w > 3u64 { sb_w - 3u64 } else { 0u64 }, p.status.msg, msg_st)
+                    row += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+}
+
+priv fn render_pane(
+    pane: WirePaneFrame,
+    pane_meta_opt: Option<PaneView>,
+    is_active: bool,
+    spin_tick: u64,
+    mut grid: terminal.Grid,
+) {
+    let r = pane.rect
+    if r.w == 0u16 || r.h == 0u16 { return }
+
+    // 1-row pane header when height >= 3
+    if r.h >= 3u16 {
+        let mut_state: AgentState = .Idle
+        let needs_attn = false
+        let hdr_label = "p${pane.pane_id}"
+        let badge_txt = "[idle]"
+        let alive = true
+        if pane_meta_opt is .Some(pm) {
+            mut_state = pm.status.state
+            needs_attn = pm.status.needs_attention
+            alive = pm.alive
+            let name = if !pm.status.app.is_empty() {
+                pm.status.app.clone()
+            } else if !pm.title.is_empty() {
+                pm.title.clone()
+            } else {
+                "shell"
+            }
+            hdr_label = "p${pane.pane_id} $name"
+            if !pm.status.msg.is_empty() {
+                hdr_label = "$hdr_label — ${pm.status.msg}"
+            }
+            badge_txt = compact_badge(pm.status, spin_tick)
+        }
+        if !alive {
+            hdr_label = "$hdr_label (exited)"
+        }
+
+        let hdr_bg = if mut_state == .Blocked {
+            terminal.rgb(66u8, 48u8, 20u8)
+        } else if mut_state == .Error && needs_attn {
+            terminal.rgb(64u8, 26u8, 34u8)
+        } else if is_active {
+            terminal.rgb(34u8, 46u8, 68u8)
+        } else {
+            terminal.rgb(24u8, 31u8, 44u8)
+        }
+        let hdr_fg = if is_active {
+            terminal.rgb(230u8, 238u8, 249u8)
+        } else {
+            terminal.rgb(142u8, 161u8, 188u8)
+        }
+        let hdr_attr = if is_active { ui.tokens.ATTR_BOLD } else { 0u16 }
+        let hdr_st = terminal.style_full(hdr_fg, hdr_bg, terminal.Attr { bits: hdr_attr })
+        terminal.clear_rect(mut grid, terminal.rect(r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), 1u64), hdr_st)
+
+        let rw = r.w.to_u64()
+        let bw = badge_txt.len()
+        let left_w = if rw > bw + 2u64 { rw - bw - 2u64 } else { rw }
+        let _ = terminal.put_str_clipped(mut grid, r.x.to_u64() + 1u64, r.y.to_u64(), if left_w > 1u64 { left_w - 1u64 } else { 0u64 }, hdr_label, hdr_st)
+        if rw > bw + 1u64 {
+            let b_st = terminal.style_full(state_color(mut_state), hdr_bg, terminal.Attr { bits: if needs_attn { ui.tokens.ATTR_BOLD } else { 0u16 } })
+            let _ = terminal.put_str_clipped(mut grid, r.x.to_u64() + rw - bw - 1u64, r.y.to_u64(), bw, badge_txt, b_st)
+        }
+    }
+
+    let inner = pane_inner_rect(r)
+    if inner.w == 0u16 || inner.h == 0u16 { return }
+    let ix = inner.x.to_u64()
+    let iy = inner.y.to_u64()
+    let iw = inner.w.to_u64()
+    let ih = inner.h.to_u64()
+
+    let clip_area = terminal.rect(ix, iy, iw, ih)
+    terminal.push_clip(mut grid, clip_area)
+    terminal.clear_rect(mut grid, clip_area, terminal.default_style())
+
+    let max_rows = if pane.rows.len() < ih { pane.rows.len() } else { ih }
+    let ri: u64 = 0u64
+    while ri < max_rows {
+        let dest_y = iy + ri
+        let bi: u64 = 0u64
+        while bi < pane.rows[ri].bg_spans.len() {
+            let sp = pane.rows[ri].bg_spans[bi]
+            if sp.start_col < iw && sp.end_col > sp.start_col {
+                let end_c = if sp.end_col <= iw { sp.end_col } else { iw }
+                let span_w = end_c - sp.start_col
+                let bg_st = terminal.style_fg_bg(.Default, wire_to_term_color(sp.color))
+                terminal.clear_rect(mut grid, terminal.rect(ix + sp.start_col, dest_y, span_w, 1u64), bg_st)
+            }
+            bi += 1u64
+        }
+
+        let rni: u64 = 0u64
+        while rni < pane.rows[ri].runs.len() {
+            let start_c = pane.rows[ri].runs[rni].start_col
+            if start_c < iw {
+                let avail = iw - start_c
+                let fg = wire_to_term_color(pane.rows[ri].runs[rni].fg)
+                let bg = wire_to_term_color(pane.rows[ri].runs[rni].bg)
+                let attrs = pane.rows[ri].runs[rni].attrs
+                let st = terminal.style_full(fg, bg, terminal.Attr { bits: attrs })
+                let _ = terminal.put_str_clipped(mut grid, ix + start_c, dest_y, avail, pane.rows[ri].runs[rni].text, st)
+            }
+            rni += 1u64
+        }
+        ri += 1u64
+    }
+    terminal.pop_clip(mut grid)
+
+    if is_active && pane.cursor_visible && pane.cursor_row < ih && pane.cursor_col < iw {
+        terminal.set_cursor(mut grid, ix + pane.cursor_col, iy + pane.cursor_row, true)
+    }
+}
+
+priv fn render_status_bar(frame: RenderFrame, prefix_active: bool, mut grid: terminal.Grid) {
+    if frame.rows < 2u16 || frame.cols == 0u16 { return }
+    let y = (frame.rows - 1u16).to_u64()
+    let w = frame.cols.to_u64()
+
+    let bg = terminal.rgb(17u8, 22u8, 32u8)
+    let fg = terminal.rgb(142u8, 161u8, 188u8)
+    let fg_hi = terminal.rgb(230u8, 238u8, 249u8)
+    let base_st = terminal.style_fg_bg(fg, bg)
+    terminal.clear_rect(mut grid, terminal.rect(0u64, y, w, 1u64), base_st)
+
+    let blocked_n: u64 = 0u64
+    let error_n: u64 = 0u64
+    let working_n: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < frame.session.panes.len() {
+        let st = frame.session.panes[pi].status.state
+        let attn = frame.session.panes[pi].status.needs_attention
+        if st == .Blocked {
+            blocked_n += 1u64
+        } else if st == .Error && attn {
+            error_n += 1u64
+        } else if st == .Working {
+            working_n += 1u64
+        }
+        pi += 1u64
+    }
+
+    let col: u64 = 0u64
+    let sess_st = terminal.style_full(fg_hi, terminal.rgb(34u8, 46u8, 68u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+    let sess_txt = " bmux:${frame.session.session_name} "
+    col += terminal.put_str_clipped(mut grid, col, y, w - col, sess_txt, sess_st)
+
+    if prefix_active && col < w {
+        let pref_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(122u8, 162u8, 247u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, " ^B ", pref_st)
+    }
+
+    if blocked_n > 0u64 && col < w {
+        let blk_st = terminal.style_full(terminal.rgb(240u8, 168u8, 48u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $blocked_n blocked", blk_st)
+    }
+    if error_n > 0u64 && col < w {
+        let err_st = terminal.style_full(terminal.rgb(232u8, 93u8, 107u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $error_n error", err_st)
+    }
+    if working_n > 0u64 && col < w {
+        let wrk_st = terminal.style_fg_bg(terminal.rgb(75u8, 194u8, 197u8), bg)
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $working_n working", wrk_st)
+    }
+    if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 && col < w {
+        let ok_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  all clear", ok_st)
+    }
+
+    let hint = "Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b d detach "
+    if w > col + hint.len() + 2u64 {
+        let _ = terminal.put_str_clipped(mut grid, w - hint.len(), y, hint.len(), hint, base_st)
+    }
+}
+
+/// Composes a full `RenderFrame` (sidebar + split dividers + VT panes + cursor + status bar)
+/// into `grid`.
+pub fn render_frame_into_grid(
+    frame: RenderFrame,
+    prefix_active: bool,
+    spin_tick: u64,
+    mut grid: terminal.Grid,
+) {
+    if grid.cols != frame.cols.to_u64() || grid.rows != frame.rows.to_u64() {
+        terminal.resize(mut grid, frame.cols.to_u64(), frame.rows.to_u64())
+    }
+    terminal.clear(mut grid)
+    terminal.hide_cursor(mut grid)
+
+    render_sidebar(frame, spin_tick, mut grid)
+
+    // Draw split dividers
+    let div_st = terminal.style_fg_bg(terminal.rgb(55u8, 70u8, 96u8), .Default)
+    let di: u64 = 0u64
+    while di < frame.dividers.len() {
+        let d = frame.dividers[di]
+        match d.axis {
+            .Horizontal => terminal.vline(mut grid, d.x.to_u64(), d.y.to_u64(), d.len.to_u64(), .Single, div_st)
+            .Vertical => terminal.hline(mut grid, d.x.to_u64(), d.y.to_u64(), d.len.to_u64(), .Single, div_st)
+        }
+        di += 1u64
+    }
+
+    // Draw each visible pane
+    let pi: u64 = 0u64
+    while pi < frame.panes.len() {
+        let pid = frame.panes[pi].pane_id
+        let is_active = frame.session.active_pane == .Some(pid)
+        let meta_opt: Option<PaneView> = match find_pane_view(frame.session.panes.view_of(), pid) {
+            .Some(idx) => .Some(frame.session.panes[idx].clone())
+            .None => .None
+        }
+        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, mut grid)
+        pi += 1u64
+    }
+
+    render_status_bar(frame, prefix_active, mut grid)
+}

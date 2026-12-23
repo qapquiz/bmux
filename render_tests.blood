@@ -1,0 +1,164 @@
+/// Offscreen `terminal.Grid` unit tests for `render.blood`.
+namespace bmux
+
+priv fn grid_row_text(g: terminal.Grid, row: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(g.cols)
+    let col: u64 = 0u64
+    while col < g.cols {
+        let t = terminal.cell_text(g, col, row)
+        if t.is_empty() {
+            out.push_byte(' ')
+        } else {
+            out.push_str(t)
+        }
+        col += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+test "compositor renders sidebar badges, split panes, cursor, and prefix status bar" {
+    let frame = RenderFrame {
+        seq: 1u64,
+        cols: 100u16,
+        rows: 20u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: SessionSnapshot {
+            session_name: "dev",
+            pid: 1234u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .Some(1u64),
+            outer_osc7501: "\x1b]7501;state=blocked:kind=permission:app=claude\x1b\\",
+            workspaces: [
+                WorkspaceView {
+                    id: 1u64,
+                    name: "agents",
+                    active_pane: .Some(1u64),
+                    pane_ids: [1u64, 2u64],
+                },
+            ],
+            panes: [
+                PaneView {
+                    id: 1u64,
+                    workspace_id: 1u64,
+                    title: "claude",
+                    cwd: "/tmp",
+                    command: "claude",
+                    alive: true,
+                    exit_code: .None,
+                    rows: 18u64,
+                    cols: 36u64,
+                    status: PaneStatusSummary {
+                        pane_id: 1u64,
+                        state: .Blocked,
+                        kind: "permission",
+                        progress: .None,
+                        app: "claude",
+                        title: "",
+                        msg: "Approve deploy?",
+                        needs_attention: true,
+                        record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 2u64,
+                    workspace_id: 1u64,
+                    title: "blood",
+                    cwd: "/tmp",
+                    command: "blood test",
+                    alive: true,
+                    exit_code: .None,
+                    rows: 18u64,
+                    cols: 36u64,
+                    status: PaneStatusSummary {
+                        pane_id: 2u64,
+                        state: .Working,
+                        kind: "",
+                        progress: .Some(65u8),
+                        app: "blood",
+                        title: "",
+                        msg: "",
+                        needs_attention: false,
+                        record_count: 1u64,
+                    },
+                },
+            ],
+        },
+        dividers: [
+            Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 19u16 },
+        ],
+        panes: [
+            WirePaneFrame {
+                pane_id: 1u64,
+                rect: Rect.new(27u16, 0u16, 36u16, 19u16),
+                cursor_visible: true,
+                cursor_row: 0u64,
+                cursor_col: 5u64,
+                rows: [
+                    WireRow {
+                        bg_spans: [],
+                        runs: [
+                            WireRun {
+                                start_col: 0u64,
+                                text: "hello",
+                                fg: .Rgb { r: 255u8, g: 255u8, b: 255u8 },
+                                bg: .Default,
+                                attrs: ui.tokens.ATTR_BOLD,
+                            },
+                        ],
+                    },
+                ],
+            },
+            WirePaneFrame {
+                pane_id: 2u64,
+                rect: Rect.new(64u16, 0u16, 36u16, 19u16),
+                cursor_visible: false,
+                cursor_row: 0u64,
+                cursor_col: 0u64,
+                rows: [
+                    WireRow {
+                        bg_spans: [],
+                        runs: [
+                            WireRun {
+                                start_col: 0u64,
+                                text: "ok 15/15",
+                                fg: .Indexed(2u8),
+                                bg: .Default,
+                                attrs: 0u16,
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+
+    let grid = terminal.new_grid(100u64, 20u64)
+    render_frame_into_grid(frame, true, 0u64, mut grid)
+
+    let row0 = grid_row_text(grid, 0u64)
+    assert row0.contains("bmux:dev")
+    assert row0.contains("p1 claude")
+    assert row0.contains("[permission!]")
+    assert row0.contains("[| 65%]")
+
+    let row1 = grid_row_text(grid, 1u64)
+    assert row1.contains("*1 agents")
+    assert row1.contains("hello")
+    assert row1.contains("ok 15/15")
+
+    let row2 = grid_row_text(grid, 2u64)
+    assert row2.contains("p1 claude")
+
+    let status_row = grid_row_text(grid, 19u64)
+    assert status_row.contains("bmux:dev")
+    assert status_row.contains("^B")
+    assert status_row.contains("1 blocked")
+    assert status_row.contains("1 working")
+
+    // Active cursor placed inside pane 1 inner viewport (x=27+5=32, y=1+0=1)
+    assert grid.cursor_visible
+    assert grid.cursor_col == 32u64
+    assert grid.cursor_row == 1u64
+}
