@@ -1,0 +1,149 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_CPU: "generic"
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Clang 16+
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood/pkgs
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" ]; then
+            tmp=$(mktemp -d)
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$tmp/install.sh"
+            sh "$tmp/install.sh" --version "${BLOOD_VERSION}"
+            rm -rf "$tmp"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: blood pkg fetch
+
+      - name: Check, test, and lint
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+          lint_out=$(blood lint layout.blood model.blood status.blood protocol.blood pty_posix.blood config.blood keymap.blood mouse.blood render.blood daemon.blood client.blood attach.blood cli.blood main.blood 2>&1)
+          printf '%s\n' "$lint_out"
+          if printf '%s\n' "$lint_out" | grep -E '(warning|error) lint\['; then
+            echo "::error::blood lint reported warnings or errors"
+            exit 1
+          fi
+
+      - name: Build release binary and package archive
+        run: |
+          set -euo pipefail
+          ver=$(grep -E '^[[:space:]]*version:[[:space:]]*"' package.blood | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          [ -n "$ver" ] || { echo "::error::failed to read version from package.blood"; exit 1; }
+          mkdir -p dist "stage/bmux-v${ver}-${{ matrix.target }}"
+          blood build -o "stage/bmux-v${ver}-${{ matrix.target }}/bmux"
+          "stage/bmux-v${ver}-${{ matrix.target }}/bmux" --help >/dev/null
+          cp README.md "stage/bmux-v${ver}-${{ matrix.target }}/"
+          mkdir -p "stage/bmux-v${ver}-${{ matrix.target }}/skills/bmux"
+          cp skills/bmux/SKILL.md "stage/bmux-v${ver}-${{ matrix.target }}/skills/bmux/"
+          tar -C stage -czf "dist/bmux-v${ver}-${{ matrix.target }}.tar.gz" "bmux-v${ver}-${{ matrix.target }}"
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bmux-${{ matrix.target }}
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum bmux-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver=$(grep -E '^[[:space:]]*version:[[:space:]]*"' package.blood | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          tag="v${ver}"
+          echo "Publishing release ${tag} for commit ${GITHUB_SHA}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber release-assets/bmux-*.tar.gz release-assets/SHA256SUMS.txt
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "bmux ${tag}" \
+              --generate-notes \
+              release-assets/bmux-*.tar.gz \
+              release-assets/SHA256SUMS.txt
+          fi
