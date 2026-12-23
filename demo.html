@@ -1,33 +1,68 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bmux — Agent-aware terminal multiplexer</title>
+<title>bmux v0.0.3 — Agent-aware terminal multiplexer</title>
 <style>
   :root {
-    --studio: #131822;
-    --studio-edge: #1b2230;
-    --term-bg: #171e2b;
-    --term-pane: #151b26;
-    --sidebar-bg: #1b2333;
-    --chrome-bg: #20293b;
-    --border: #2b374c;
-    --border-soft: #232d40;
-    --ink: #e6eef9;
+    --studio: #0f141d;
+    --studio-panel: #161d2a;
+    --term-bg: #141b26;
+    --term-pane: #121822;
+    --sidebar-bg: #18202e;
+    --chrome-bg: #1d2636;
+    --pane-head: #192232;
+    --pane-head-focus: #223048;
+    --border: #2a364c;
+    --border-soft: #212b3d;
+    --ink: #e7effa;
     --ink-dim: #8ea1bc;
-    --ink-faint: #5c6e89;
+    --ink-faint: #5c6f8c;
     --blocked: #f0a830;
-    --blocked-bg: rgba(240, 168, 48, 0.14);
+    --blocked-bg: rgba(240, 168, 48, 0.15);
+    --blocked-head: #3d2e17;
     --error: #e85d6b;
-    --error-bg: rgba(232, 93, 107, 0.14);
+    --error-bg: rgba(232, 93, 107, 0.15);
+    --error-head: #3e1b23;
     --working: #4bc2c5;
-    --working-bg: rgba(75, 194, 197, 0.13);
+    --working-bg: rgba(75, 194, 197, 0.14);
     --done: #56c288;
-    --done-bg: rgba(86, 194, 136, 0.13);
+    --done-bg: rgba(86, 194, 136, 0.14);
     --focus: #7aa2f7;
+    --match-bg: rgba(240, 168, 48, 0.34);
+    --statusbar-bg: #0d121b;
+    --telemetry-bg: #111722;
     --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  [data-theme="light"] {
+    --term-bg: #f6f8fb;
+    --term-pane: #fbfcfe;
+    --sidebar-bg: #edf1f7;
+    --chrome-bg: #e4eaf3;
+    --pane-head: #e8eef6;
+    --pane-head-focus: #dae5f7;
+    --border: #c5d1e2;
+    --border-soft: #d6dfec;
+    --ink: #1a2434;
+    --ink-dim: #4c5e78;
+    --ink-faint: #7788a1;
+    --blocked: #b86f00;
+    --blocked-bg: rgba(217, 138, 12, 0.14);
+    --blocked-head: #faeccf;
+    --error: #c73244;
+    --error-bg: rgba(199, 50, 68, 0.12);
+    --error-head: #fadde1;
+    --working: #0f7e83;
+    --working-bg: rgba(15, 126, 131, 0.12);
+    --done: #1f8750;
+    --done-bg: rgba(31, 135, 80, 0.12);
+    --focus: #2e64d6;
+    --match-bg: rgba(240, 168, 48, 0.42);
+    --statusbar-bg: #dde5f0;
+    --telemetry-bg: #e7edf6;
   }
 
   * { box-sizing: border-box; }
@@ -35,8 +70,8 @@
   html, body {
     margin: 0;
     padding: 0;
-    background: var(--studio);
-    color: var(--ink);
+    background: radial-gradient(ellipse at 50% 0%, #1a2334 0%, var(--studio) 62%);
+    color: #e7effa;
     font-family: var(--sans);
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
@@ -47,23 +82,23 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 20px 24px 28px;
+    padding: 18px 22px 26px;
   }
 
   .stage-shell {
     width: 100%;
-    max-width: 1120px;
+    max-width: 1140px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
 
-  /* Quiet top bar */
+  /* Quiet header */
   .topbar {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px;
     flex-wrap: wrap;
   }
 
@@ -79,13 +114,23 @@
     font-size: 18px;
     font-weight: 600;
     letter-spacing: -0.02em;
-    color: var(--ink);
+    color: #eef4fc;
+  }
+
+  .ver-tag {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #7aa2f7;
+    padding: 1px 6px;
+    border: 1px solid #2b3b57;
+    border-radius: 4px;
+    background: rgba(122, 162, 247, 0.09);
   }
 
   .brand p {
     margin: 0;
     font-size: 13.5px;
-    color: var(--ink-dim);
+    color: #8ea1bc;
   }
 
   .mode-controls {
@@ -96,9 +141,9 @@
 
   .btn {
     appearance: none;
-    border: 1px solid var(--border);
-    background: var(--chrome-bg);
-    color: var(--ink);
+    border: 1px solid #2c3950;
+    background: #1b2434;
+    color: #e6eef9;
     font-family: var(--sans);
     font-size: 12.5px;
     font-weight: 500;
@@ -109,37 +154,38 @@
   }
 
   .btn:hover {
-    border-color: #415270;
-    background: #253045;
+    border-color: #465a7c;
+    background: #232f44;
   }
 
   .btn:focus-visible {
-    outline: 2px solid var(--focus);
+    outline: 2px solid #7aa2f7;
     outline-offset: 2px;
   }
 
   .btn[aria-pressed="true"] {
-    background: rgba(122, 162, 247, 0.16);
-    border-color: var(--focus);
-    color: #dce8ff;
+    background: rgba(122, 162, 247, 0.18);
+    border-color: #7aa2f7;
+    color: #e4eeff;
   }
 
-  /* Cinema viewport frame */
-  .cinema-frame {
+  /* Broadcast monitor frame */
+  .monitor {
     position: relative;
     width: 100%;
-    aspect-ratio: 16 / 9.4;
-    min-height: 490px;
+    aspect-ratio: 16 / 9.5;
+    min-height: 510px;
     background: var(--term-bg);
-    border: 1px solid var(--border);
+    color: var(--ink);
+    border: 1px solid #303f58;
     border-radius: 10px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    box-shadow: 0 24px 60px rgba(4, 7, 13, 0.55);
+    box-shadow: 0 28px 70px rgba(3, 6, 12, 0.62);
   }
 
-  /* Outer host terminal chrome (Ghostty/Contour receiving forwarded OSC 7501) */
+  /* Outer terminal chrome (receives upward OSC 7501) */
   .window-bar {
     height: 36px;
     background: var(--chrome-bg);
@@ -159,20 +205,20 @@
   }
 
   .dot {
-    width: 11px;
-    height: 11px;
+    width: 10px;
+    height: 10px;
     border-radius: 50%;
-    background: #33415a;
+    background: var(--border);
   }
 
-  .window-title {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--ink-dim);
+  .window-center {
     display: flex;
     align-items: center;
     gap: 10px;
-    overflow: hidden;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-dim);
+    min-width: 0;
     white-space: nowrap;
   }
 
@@ -185,42 +231,54 @@
     padding: 2px 9px;
     border-radius: 4px;
     border: 1px solid var(--border);
-    background: rgba(255, 255, 255, 0.03);
     color: var(--ink-dim);
-    transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
   }
 
   .outer-badge[data-state="blocked"] {
     background: var(--blocked-bg);
-    border-color: rgba(240, 168, 48, 0.55);
+    border-color: var(--blocked);
     color: var(--blocked);
+    font-weight: 600;
   }
 
   .outer-badge[data-state="error"] {
     background: var(--error-bg);
-    border-color: rgba(232, 93, 107, 0.55);
+    border-color: var(--error);
     color: var(--error);
+    font-weight: 600;
   }
 
   .outer-badge[data-state="working"] {
     background: var(--working-bg);
-    border-color: rgba(75, 194, 197, 0.5);
+    border-color: var(--working);
     color: var(--working);
   }
 
   .outer-badge[data-state="done"] {
     background: var(--done-bg);
-    border-color: rgba(86, 194, 136, 0.5);
+    border-color: var(--done);
     color: var(--done);
   }
 
-  .outer-hint {
+  .client-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
     font-size: 11px;
     color: var(--ink-faint);
     white-space: nowrap;
   }
 
-  /* Main multiplexer area */
+  .client-pill {
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    color: var(--working);
+    background: var(--working-bg);
+  }
+
+  /* Main workspace body */
   .mux-body {
     flex: 1;
     min-height: 0;
@@ -228,7 +286,6 @@
     position: relative;
   }
 
-  /* Left sidebar */
   .sidebar {
     width: 248px;
     flex-shrink: 0;
@@ -239,7 +296,7 @@
     font-family: var(--mono);
     font-size: 12px;
     overflow: hidden;
-    transition: width 180ms ease, border-color 180ms ease;
+    transition: width 160ms ease, border-color 160ms ease;
   }
 
   .sidebar.collapsed {
@@ -248,35 +305,28 @@
   }
 
   .sb-header {
-    padding: 10px 12px 8px;
+    padding: 9px 12px 8px;
     border-bottom: 1px solid var(--border-soft);
     display: flex;
     justify-content: space-between;
     align-items: center;
-    color: var(--ink-dim);
     font-size: 11.5px;
+    color: var(--ink-dim);
     white-space: nowrap;
   }
 
-  .sb-session {
-    color: var(--ink);
-    font-weight: 600;
-  }
+  .sb-session { color: var(--ink); font-weight: 600; }
 
   .sb-list {
     padding: 8px 6px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
     overflow-y: auto;
     flex: 1;
   }
 
-  .ws-block {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
+  .ws-block { display: flex; flex-direction: column; gap: 3px; }
 
   .ws-row {
     display: flex;
@@ -290,21 +340,18 @@
   }
 
   .ws-row.active {
-    background: rgba(122, 162, 247, 0.12);
+    background: rgba(122, 162, 247, 0.14);
     color: var(--ink);
     font-weight: 600;
   }
 
-  .ws-idx {
-    color: var(--ink-faint);
-    margin-right: 6px;
-  }
+  .ws-idx { color: var(--ink-faint); margin-right: 6px; }
 
   .pane-item {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 5px 8px 5px 16px;
+    padding: 5px 8px 5px 14px;
     border-radius: 5px;
     border-left: 2px solid transparent;
     cursor: pointer;
@@ -312,18 +359,18 @@
   }
 
   .pane-item.active {
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(122, 162, 247, 0.09);
     border-left-color: var(--focus);
   }
 
   .pane-item[data-attn="blocked"] {
     border-left-color: var(--blocked);
-    background: rgba(240, 168, 48, 0.07);
+    background: var(--blocked-bg);
   }
 
   .pane-item[data-attn="error"] {
     border-left-color: var(--error);
-    background: rgba(232, 93, 107, 0.07);
+    background: var(--error-bg);
   }
 
   .pane-item-top {
@@ -353,6 +400,7 @@
   .pane-badge[data-state="blocked"] { color: var(--blocked); background: var(--blocked-bg); font-weight: 600; }
   .pane-badge[data-state="error"] { color: var(--error); background: var(--error-bg); font-weight: 600; }
   .pane-badge[data-state="done"] { color: var(--done); background: var(--done-bg); }
+  .pane-badge[data-state="scroll"] { color: var(--working); background: var(--working-bg); font-weight: 600; }
 
   .pane-msg {
     font-size: 11px;
@@ -364,10 +412,10 @@
 
   .prog-track {
     height: 3px;
-    background: #253146;
+    background: var(--border-soft);
     border-radius: 2px;
     overflow: hidden;
-    margin-top: 3px;
+    margin-top: 2px;
   }
 
   .prog-fill {
@@ -377,14 +425,14 @@
   }
 
   .sb-footer {
-    padding: 8px 12px;
+    padding: 8px 11px;
     border-top: 1px solid var(--border-soft);
     font-size: 11px;
     color: var(--ink-faint);
-    line-height: 1.5;
+    line-height: 1.55;
   }
 
-  /* Right pane compositor */
+  /* Pane stage + draggable split divider */
   .pane-stage {
     flex: 1;
     min-width: 0;
@@ -410,37 +458,52 @@
     min-width: 0;
   }
 
+  .split-divider-v {
+    width: 5px;
+    flex-shrink: 0;
+    background: var(--border-soft);
+    cursor: col-resize;
+    position: relative;
+    transition: background-color 100ms ease;
+  }
+
+  .split-divider-v:hover,
+  .split-divider-v.active-drag {
+    background: var(--focus);
+  }
+
+  .split-divider-h {
+    height: 4px;
+    flex-shrink: 0;
+    background: var(--border-soft);
+  }
+
   .pane-box {
-    flex: 1;
     min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    border: 1px solid var(--border-soft);
     background: var(--term-pane);
-    position: relative;
     overflow: hidden;
+    position: relative;
   }
 
   .pane-box.focused {
-    border-color: var(--focus);
-    box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.25);
+    box-shadow: inset 0 0 0 1px var(--focus);
   }
 
   .pane-box[data-signal="blocked"] {
-    border-color: var(--blocked);
-    box-shadow: inset 0 0 0 1px rgba(240, 168, 48, 0.35);
+    box-shadow: inset 0 0 0 1px var(--blocked);
   }
 
   .pane-box[data-signal="error"] {
-    border-color: var(--error);
-    box-shadow: inset 0 0 0 1px rgba(232, 93, 107, 0.3);
+    box-shadow: inset 0 0 0 1px var(--error);
   }
 
   .pane-head {
     height: 24px;
     padding: 0 10px;
-    background: #1a2231;
+    background: var(--pane-head);
     border-bottom: 1px solid var(--border-soft);
     display: flex;
     align-items: center;
@@ -452,6 +515,21 @@
     gap: 8px;
   }
 
+  .pane-box.focused .pane-head {
+    background: var(--pane-head-focus);
+    color: var(--ink);
+  }
+
+  .pane-box[data-signal="blocked"] .pane-head {
+    background: var(--blocked-head);
+    color: var(--ink);
+  }
+
+  .pane-box[data-signal="error"] .pane-head {
+    background: var(--error-head);
+    color: var(--ink);
+  }
+
   .pane-head-left {
     display: flex;
     align-items: center;
@@ -461,14 +539,7 @@
     white-space: nowrap;
   }
 
-  .pane-id-tag {
-    color: var(--ink-faint);
-  }
-
-  .pane-box.focused .pane-head {
-    background: #1f2a3e;
-    color: var(--ink);
-  }
+  .pane-id-tag { color: var(--ink-faint); }
 
   .pane-content {
     flex: 1;
@@ -480,7 +551,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow: hidden;
-    color: #d6e2f2;
+    color: var(--ink);
   }
 
   .c-dim { color: var(--ink-faint); }
@@ -490,7 +561,13 @@
   .c-amber { color: var(--blocked); }
   .c-red { color: var(--error); }
   .c-blue { color: var(--focus); }
-  .c-bold { font-weight: 600; color: var(--ink); }
+  .c-bold { font-weight: 600; }
+  .hl-match {
+    background: var(--match-bg);
+    color: var(--ink);
+    padding: 0 2px;
+    border-radius: 2px;
+  }
 
   .cursor {
     display: inline-block;
@@ -501,60 +578,41 @@
     margin-left: 1px;
   }
 
-  /* OSC 7501 wire packet pill floating cleanly inside stage bottom-right */
-  .wire-pill {
+  /* Animated demo pointer for Scene 5 divider drag */
+  .demo-pointer {
     position: absolute;
-    right: 12px;
-    bottom: 10px;
-    max-width: calc(100% - 24px);
-    background: rgba(19, 25, 36, 0.94);
-    border: 1px solid #354764;
-    border-radius: 6px;
-    padding: 6px 10px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--ink-dim);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    background: rgba(122, 162, 247, 0.7);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
     pointer-events: none;
-    opacity: 0;
-    transform: translateY(4px);
-    transition: opacity 150ms ease, transform 150ms ease;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    transform: translate(-50%, -50%);
+    z-index: 6;
+    display: none;
   }
 
-  .wire-pill.visible {
-    opacity: 1;
-    transform: translateY(0);
-  }
-
-  .wire-pill .wire-tag {
-    color: var(--working);
-    font-weight: 600;
-    margin-right: 7px;
-  }
-
-  /* Keycap overlay for user actions during demo */
+  /* Keycap toast */
   .keycap-toast {
     position: absolute;
     left: 50%;
-    top: 14px;
+    top: 12px;
     transform: translateX(-50%) translateY(-4px);
-    background: rgba(20, 26, 38, 0.95);
-    border: 1px solid #425677;
+    background: rgba(18, 24, 36, 0.95);
+    border: 1px solid #445878;
     border-radius: 7px;
     padding: 6px 12px;
     display: flex;
     align-items: center;
     gap: 8px;
     font-size: 12.5px;
-    color: var(--ink);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+    color: #eef4fc;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
     pointer-events: none;
     opacity: 0;
-    transition: opacity 150ms ease, transform 150ms ease;
-    z-index: 5;
+    transition: opacity 140ms ease, transform 140ms ease;
+    z-index: 7;
   }
 
   .keycap-toast.visible {
@@ -564,20 +622,20 @@
 
   kbd {
     font-family: var(--mono);
-    font-size: 11.5px;
-    padding: 2px 6px;
+    font-size: 11px;
+    padding: 1px 5px;
     border-radius: 4px;
     background: #273349;
-    border: 1px solid #405272;
-    color: var(--ink);
+    border: 1px solid #415474;
+    color: #e9f1fc;
   }
 
   /* Bottom multiplexer status bar */
   .mux-statusbar {
     height: 26px;
-    background: #111620;
+    background: var(--statusbar-bg);
     border-top: 1px solid var(--border);
-    padding: 0 12px;
+    padding: 0 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -585,7 +643,7 @@
     font-size: 11.5px;
     color: var(--ink-dim);
     flex-shrink: 0;
-    gap: 12px;
+    gap: 10px;
     overflow: hidden;
     white-space: nowrap;
   }
@@ -593,96 +651,109 @@
   .sb-left, .sb-right {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
   }
 
   .pill-session {
-    color: var(--ink);
-    font-weight: 600;
-  }
-
-  .pill-prefix {
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 3px;
-    background: rgba(122, 162, 247, 0.2);
-    color: var(--focus);
-    font-weight: 600;
-  }
-
-  /* Architecture view inside Scene 4 right pane */
-  .arch-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-top: 2px;
-  }
-
-  .arch-box {
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 7px 10px;
-    background: #1a2232;
-  }
-
-  .arch-box.highlight {
-    border-color: rgba(75, 194, 197, 0.55);
-    background: rgba(75, 194, 197, 0.08);
-  }
-
-  .arch-title {
-    font-weight: 600;
+    background: var(--pane-head-focus);
     color: var(--ink);
-    margin-bottom: 2px;
+    font-weight: 600;
   }
 
-  .arch-sub {
+  .pill-mode {
+    padding: 1px 7px;
+    border-radius: 3px;
+    font-weight: 600;
+  }
+
+  .pill-mode[data-mode="prefix"] { background: var(--focus); color: #0e141f; }
+  .pill-mode[data-mode="copy"] { background: var(--working); color: #0e141f; }
+  .pill-mode[data-mode="rename"] { background: var(--blocked); color: #0e141f; }
+
+  .flash-ok { color: var(--done); }
+
+  /* Dedicated bottom wire telemetry ribbon (never covers pane content) */
+  .telemetry-bar {
+    height: 26px;
+    background: var(--telemetry-bg);
+    border-top: 1px solid var(--border-soft);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
     font-size: 11px;
     color: var(--ink-dim);
+    flex-shrink: 0;
+    overflow: hidden;
+    white-space: nowrap;
   }
 
-  .arch-arrow {
-    text-align: center;
-    color: var(--ink-faint);
-    font-size: 11px;
-    line-height: 1;
+  .tel-tag {
+    color: var(--working);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .tel-seq {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Caption strip */
   .caption-bar {
     min-height: 38px;
     padding: 8px 14px;
-    background: var(--studio-edge);
-    border: 1px solid var(--border-soft);
+    background: var(--studio-panel);
+    border: 1px solid #243044;
     border-radius: 7px;
     font-size: 13.5px;
     line-height: 1.45;
-    color: var(--ink);
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 14px;
   }
 
-  .caption-bar.hidden {
-    display: none;
-  }
+  .caption-bar.hidden { display: none; }
 
   .caption-scene {
     font-family: var(--mono);
     font-size: 11.5px;
-    color: var(--working);
+    color: #4bc2c5;
     flex-shrink: 0;
   }
 
-  .caption-text {
-    flex: 1;
-    color: #dbe6f5;
+  .caption-text { color: #dbe6f5; }
+
+  /* Interactive sandbox controls */
+  .interactive-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-radius: 7px;
+    background: rgba(122, 162, 247, 0.11);
+    border: 1px solid rgba(122, 162, 247, 0.36);
+    font-size: 12.5px;
+    color: #e6eef9;
   }
 
-  /* Video player transport bar */
+  .interactive-bar.visible { display: flex; }
+
+  .action-chips {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* Cinema transport bar */
   .transport {
-    background: var(--studio-edge);
-    border: 1px solid var(--border);
+    background: var(--studio-panel);
+    border: 1px solid #28344a;
     border-radius: 8px;
     padding: 10px 14px 12px;
     display: flex;
@@ -703,20 +774,20 @@
     align-items: center;
     justify-content: center;
     border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--chrome-bg);
-    color: var(--ink);
+    border: 1px solid #303f58;
+    background: #1e283b;
+    color: #eef4fc;
     cursor: pointer;
     font-size: 13px;
     flex-shrink: 0;
   }
 
-  .play-btn:hover { background: #263248; }
+  .play-btn:hover { background: #26334a; }
 
   .time-readout {
     font-family: var(--mono);
     font-size: 12px;
-    color: var(--ink-dim);
+    color: #8ea1bc;
     min-width: 82px;
     font-variant-numeric: tabular-nums;
   }
@@ -736,12 +807,11 @@
     background: #273349;
     border-radius: 3px;
     position: relative;
-    overflow: visible;
   }
 
   .scrubber-fill {
     height: 100%;
-    background: var(--focus);
+    background: #7aa2f7;
     border-radius: 3px;
     width: 0%;
     pointer-events: none;
@@ -753,8 +823,8 @@
     width: 12px;
     height: 12px;
     border-radius: 50%;
-    background: var(--ink);
-    border: 2px solid var(--focus);
+    background: #eef4fc;
+    border: 2px solid #7aa2f7;
     transform: translate(-50%, -50%);
     left: 0%;
     pointer-events: none;
@@ -765,80 +835,47 @@
     top: -3px;
     width: 2px;
     height: 11px;
-    background: var(--studio);
+    background: #0f141d;
     pointer-events: none;
   }
 
   .chapters {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 7px;
   }
 
   .chapter-btn {
     text-align: left;
-    border: 1px solid var(--border-soft);
+    border: 1px solid #243044;
     background: rgba(255, 255, 255, 0.02);
-    color: var(--ink-dim);
+    color: #8ea1bc;
     border-radius: 6px;
-    padding: 6px 10px;
+    padding: 6px 9px;
     cursor: pointer;
     font-family: var(--sans);
     font-size: 12px;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
   }
 
-  .chapter-btn:hover {
-    border-color: #3c4d6b;
-    color: var(--ink);
-  }
-
-  .chapter-btn.active {
-    border-color: var(--focus);
-    background: rgba(122, 162, 247, 0.12);
-    color: var(--ink);
-  }
+  .chapter-btn:hover { border-color: #3f5170; color: #e7effa; }
+  .chapter-btn.active { border-color: #7aa2f7; background: rgba(122, 162, 247, 0.14); color: #eef4fc; }
 
   .chapter-time {
     font-family: var(--mono);
-    font-size: 11px;
-    color: var(--ink-faint);
+    font-size: 10.5px;
+    color: #637692;
   }
 
-  /* Interactive sandbox banner */
-  .interactive-bar {
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 8px 12px;
-    border-radius: 7px;
-    background: rgba(122, 162, 247, 0.1);
-    border: 1px solid rgba(122, 162, 247, 0.35);
-    font-size: 12.5px;
-    color: var(--ink);
-  }
-
-  .interactive-bar.visible {
-    display: flex;
-  }
-
-  .action-chips {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  @media (max-width: 820px) {
-    .cinema-frame { aspect-ratio: auto; min-height: 540px; }
+  @media (max-width: 900px) {
+    .monitor { aspect-ratio: auto; min-height: 550px; }
     .sidebar { width: 185px; }
     .chapters { grid-template-columns: repeat(2, 1fr); }
-    .outer-hint { display: none; }
+    .client-pills { display: none; }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -851,114 +888,128 @@
   <header class="topbar">
     <div class="brand">
       <h1>bmux</h1>
-      <p>Agent-aware terminal multiplexer in Blood with native OSC 7501 status</p>
+      <span class="ver-tag">v0.0.3</span>
+      <p>Agent-aware terminal multiplexer in Blood with native OSC 7501</p>
     </div>
     <div class="mode-controls">
-      <button id="btnInteractive" class="btn" aria-pressed="false" title="Switch between video demo and live interactive controls (I)">Try controls</button>
+      <button id="btnInteractive" class="btn" aria-pressed="false" title="Switch to playable interactive controls (I)">Try controls</button>
+      <button id="btnTheme" class="btn" aria-pressed="false" title="Toggle config.toml dark/light theme">Light theme</button>
       <button id="btnCaptions" class="btn" aria-pressed="true" title="Toggle captions (C)">Captions</button>
     </div>
   </header>
 
-  <main class="cinema-frame" aria-label="bmux demo viewport">
+  <main class="monitor" aria-label="bmux interactive demo viewport">
     <div class="window-bar">
       <div class="traffic" aria-hidden="true">
         <span class="dot"></span><span class="dot"></span><span class="dot"></span>
       </div>
-      <div class="window-title">
+      <div class="window-center">
         <span>ghostty — bmux</span>
-        <span id="outerBadge" class="outer-badge" data-state="working">working 42%</span>
+        <span id="outerBadge" class="outer-badge" data-state="working">working</span>
       </div>
-      <div class="outer-hint" id="outerHint">outer OSC 7501 forwarded</div>
+      <div id="clientPills" class="client-pills">
+        <span>outer OSC 7501</span>
+      </div>
     </div>
 
     <div class="mux-body">
       <aside id="sidebar" class="sidebar" aria-label="Workspaces and panes">
         <div class="sb-header">
-          <span class="sb-session">session: dev</span>
-          <span id="sbAttnCount">0 waiting</span>
+          <span class="sb-session">bmux:dev</span>
+          <span id="sbAttnCount">all clear</span>
         </div>
         <div id="sbList" class="sb-list"></div>
         <div class="sb-footer">
-          <div><kbd>Alt+n</kbd> next attention</div>
-          <div><kbd>Alt+1..2</kbd> workspace &nbsp;<kbd>Alt+b</kbd> sidebar</div>
+          <div><kbd>Alt+n</kbd> attention &nbsp;<kbd>Alt+b</kbd> sidebar</div>
+          <div><kbd>^b [</kbd> copy &nbsp;<kbd>^b ,</kbd> rename</div>
         </div>
       </aside>
 
       <section id="paneStage" class="pane-stage" aria-label="Terminal panes"></section>
-
+      <div id="demoPointer" class="demo-pointer" aria-hidden="true"></div>
       <div id="keycapToast" class="keycap-toast" aria-live="polite"></div>
     </div>
 
     <div class="mux-statusbar">
       <div class="sb-left">
         <span class="pill-session">bmux:dev</span>
-        <span id="statusSummary">2 workspaces  4 panes</span>
-        <span id="prefixIndicator" class="pill-prefix" style="display:none">^B</span>
+        <span id="modeBadge" class="pill-mode" style="display:none"></span>
+        <span id="statusSummary">all clear</span>
       </div>
       <div class="sb-right">
-        <span id="statusRight">prefix Ctrl+b   Alt+h/j/k/l focus   Alt+n attention</span>
+        <span id="statusHint">Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b , rename  ^b [ scroll  ^b d detach</span>
       </div>
+    </div>
+
+    <div class="telemetry-bar">
+      <span id="telTag" class="tel-tag">OSC 7501</span>
+      <span id="telSeq" class="tel-seq">listening on $XDG_RUNTIME_DIR/bmux/dev.sock (0600, UID-checked)</span>
     </div>
   </main>
 
   <div id="captionBar" class="caption-bar" aria-live="polite">
-    <span id="captionScene" class="caption-scene">01 / OSC 7501</span>
+    <span id="captionScene" class="caption-scene">01 / Live OSC 7501</span>
     <span id="captionText" class="caption-text"></span>
   </div>
 
   <div id="interactiveBar" class="interactive-bar">
-    <span>Interactive mode: click any pane/workspace, or trigger actions directly.</span>
+    <span>Interactive sandbox: drag the split divider, scroll wheel over panes, click sidebar, or press keys.</span>
     <div class="action-chips">
-      <button class="btn" data-act="attn">Alt+n Next attention</button>
+      <button class="btn" data-act="attn">Alt+n Attention</button>
       <button class="btn" data-act="approve">Approve Claude (y)</button>
-      <button class="btn" data-act="ws1">Alt+1 backend</button>
-      <button class="btn" data-act="ws2">Alt+2 deploy</button>
+      <button class="btn" data-act="copy">^b [ Copy mode</button>
+      <button class="btn" data-act="rename">^b , Rename ws</button>
       <button class="btn" data-act="sidebar">Alt+b Sidebar</button>
-      <button class="btn" data-act="reset">Reset demo state</button>
+      <button class="btn" data-act="reset">Reset</button>
     </div>
   </div>
 
   <div id="transport" class="transport">
     <div class="transport-row">
       <button id="btnPlay" class="play-btn" aria-label="Play or pause (Space)">❚❚</button>
-      <span id="timeReadout" class="time-readout">0:00 / 0:48</span>
-      <div id="scrubber" class="scrubber-wrap" role="slider" aria-label="Demo timeline" aria-valuemin="0" aria-valuemax="48" aria-valuenow="0" tabindex="0">
+      <span id="timeReadout" class="time-readout">0:00 / 0:58</span>
+      <div id="scrubber" class="scrubber-wrap" role="slider" aria-label="Demo timeline" aria-valuemin="0" aria-valuemax="58" aria-valuenow="0" tabindex="0">
         <div class="scrubber-track">
           <div id="scrubberFill" class="scrubber-fill"></div>
           <div id="scrubberThumb" class="scrubber-thumb"></div>
-          <span class="chapter-tick" style="left:22.9%"></span>
-          <span class="chapter-tick" style="left:47.9%"></span>
-          <span class="chapter-tick" style="left:75.0%"></span>
+          <span class="chapter-tick" style="left:20.7%"></span>
+          <span class="chapter-tick" style="left:41.4%"></span>
+          <span class="chapter-tick" style="left:60.3%"></span>
+          <span class="chapter-tick" style="left:81.0%"></span>
         </div>
       </div>
       <button id="btnSpeed" class="btn" title="Playback speed">1x</button>
       <button id="btnReplay" class="btn" title="Restart from 0:00">Replay</button>
     </div>
     <div class="chapters">
-      <button class="chapter-btn" data-seek="0"><span>1. Live OSC 7501</span><span class="chapter-time">0:00</span></button>
-      <button class="chapter-btn" data-seek="11"><span>2. Attention jump</span><span class="chapter-time">0:11</span></button>
-      <button class="chapter-btn" data-seek="23"><span>3. CLI &amp; JSON wait</span><span class="chapter-time">0:23</span></button>
-      <button class="chapter-btn" data-seek="36"><span>4. Blood architecture</span><span class="chapter-time">0:36</span></button>
+      <button class="chapter-btn" data-seek="0"><span>1. OSC 7501</span><span class="chapter-time">0:00</span></button>
+      <button class="chapter-btn" data-seek="12"><span>2. Attention</span><span class="chapter-time">0:12</span></button>
+      <button class="chapter-btn" data-seek="24"><span>3. Copy &amp; Yank</span><span class="chapter-time">0:24</span></button>
+      <button class="chapter-btn" data-seek="35"><span>4. CLI &amp; Rename</span><span class="chapter-time">0:35</span></button>
+      <button class="chapter-btn" data-seek="47"><span>5. Mouse &amp; TOML</span><span class="chapter-time">0:47</span></button>
     </div>
   </div>
 </div>
 
 <script>
 (() => {
-  const DURATION = 48.0;
+  const DURATION = 58.0;
   const SPEEDS = [1, 1.5, 2, 0.75];
-  const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  const SPINNER = ["|", "/", "-", "\\"];
 
-  // DOM refs
   const sbList = document.getElementById("sbList");
   const sbAttnCount = document.getElementById("sbAttnCount");
   const sidebarEl = document.getElementById("sidebar");
   const paneStage = document.getElementById("paneStage");
+  const demoPointer = document.getElementById("demoPointer");
   const outerBadge = document.getElementById("outerBadge");
-  const outerHint = document.getElementById("outerHint");
+  const clientPills = document.getElementById("clientPills");
   const keycapToast = document.getElementById("keycapToast");
+  const modeBadge = document.getElementById("modeBadge");
   const statusSummary = document.getElementById("statusSummary");
-  const prefixIndicator = document.getElementById("prefixIndicator");
+  const statusHint = document.getElementById("statusHint");
+  const telTag = document.getElementById("telTag");
+  const telSeq = document.getElementById("telSeq");
   const captionBar = document.getElementById("captionBar");
   const captionScene = document.getElementById("captionScene");
   const captionText = document.getElementById("captionText");
@@ -966,6 +1017,7 @@
   const btnSpeed = document.getElementById("btnSpeed");
   const btnReplay = document.getElementById("btnReplay");
   const btnInteractive = document.getElementById("btnInteractive");
+  const btnTheme = document.getElementById("btnTheme");
   const btnCaptions = document.getElementById("btnCaptions");
   const interactiveBar = document.getElementById("interactiveBar");
   const transportEl = document.getElementById("transport");
@@ -980,11 +1032,16 @@
   let speedIdx = 0;
   let interactive = false;
   let captionsOn = true;
+  let lightTheme = false;
   let lastFrameMs = performance.now();
-  let dragging = false;
+  let draggingScrub = false;
+  let draggingDivider = false;
+
+  // Render caches to prevent DOM flicker and dropped clicks
   let lastSbHtml = "";
   let lastStageHtml = "";
   let lastToastKey = "";
+  let lastTelKey = "";
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function esc(s) {
@@ -999,259 +1056,341 @@
   function typeSlice(text, start, end, t) {
     if (t <= start) return "";
     if (t >= end) return text;
-    const ratio = (t - start) / (end - start);
-    return text.slice(0, Math.floor(text.length * ratio));
+    return text.slice(0, Math.floor(text.length * ((t - start) / (end - start))));
   }
 
-  // Deterministic state synthesizer for any video timestamp t in [0, DURATION]
+  // Deterministic timeline evaluation at timestamp t in [0, 58]
   function evaluateTimeline(t) {
-    const spin = SPINNER[Math.floor(t * 10) % SPINNER.length];
-
-    // Base panes across 2 workspaces
-    const p1 = { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "working", kind: "", progress: null, msg: "Editing token.blood", ack: false };
-    const p2 = { id: 2, ws: 1, app: "blood", title: "blood test", state: "working", kind: "", progress: 22, msg: "Running 15 tests", ack: false };
-    const p3 = { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "working", kind: "", progress: 40, msg: "Planning 4 resources", ack: false };
-    const p4 = { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "", ack: false };
+    const spin = SPINNER[Math.floor(t * 7) % SPINNER.length];
+    const workspaces = [
+      { id: 1, name: "backend" },
+      { id: 2, name: t >= 45.2 ? "prod" : "deploy" }
+    ];
+    const p1 = { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "working", kind: "", progress: null, msg: "Editing status.blood", ack: false, scrollOff: 0, scrollTotal: 142 };
+    const p2 = { id: 2, ws: 1, app: "blood", title: "blood test", state: "working", kind: "", progress: 22, msg: "Running 26 tests", ack: false, scrollOff: 0, scrollTotal: 88 };
+    const p3 = { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "working", kind: "", progress: 40, msg: "Planning 4 resources", ack: false, scrollOff: 0, scrollTotal: 142 };
+    const p4 = { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "", ack: true, scrollOff: 0, scrollTotal: 20 };
 
     let activeWs = 1;
     let activePane = 2;
     let sidebarVisible = true;
-    let showPrefix = false;
+    let splitRatio = 50; // percentage for left pane in horizontal split
     let showSplitBottom = false;
-    let sceneMode = "mux"; // "mux" | "arch"
-    let toast = null; // { keys: [...], label: "" }
-    let wire = null;  // { tag: "OSC 7501", text: "..." }
+    let modePill = null; // { kind: "prefix"|"copy"|"rename", text: "^B", extra: "" }
+    let flashMsg = "";
+    let toast = null;
+    let telemetry = { tag: "OSC 7501", text: "listening on $XDG_RUNTIME_DIR/bmux/dev.sock (0600, UID-checked)" };
+    let multiClient = null;
+    let pointer = null; // { xPct, yPct }
     let sceneLabel = "01 / Live OSC 7501";
-    let caption = "Agents emit structured OSC 7501 status directly through their PTY. No regex scraping or fragile title hacks.";
+    let caption = "Agents report structured state directly through OSC 7501. No screen scraping or title regexes.";
 
-    // --- SCENE 1: 0..11s ---
-    if (t < 11) {
-      const prog2 = Math.round(clamp(18 + (t / 7.2) * 82, 18, 100));
-      if (t < 7.2) {
+    // --- SCENE 1: 0..12s (Live OSC 7501 + upward forwarding) ---
+    if (t < 12) {
+      const prog2 = Math.round(clamp(20 + (t / 7.4) * 80, 20, 100));
+      if (t < 7.4) {
         p2.progress = prog2;
-        p2.msg = `Running tests (${prog2}%)`;
+        p2.msg = `26 tests (${prog2}%)`;
       } else {
-        p2.state = "done";
-        p2.progress = null;
-        p2.msg = "15 passed, 0 failed";
-        p2.ack = true;
+        p2.state = "done"; p2.progress = null; p2.msg = "26 passed, 0 failed"; p2.ack = true;
       }
-
-      if (t >= 1.2 && t < 5.0) {
-        wire = {
-          tag: "OSC 7501 <- pane 2",
-          text: `ESC ] 7501 ; state=working:progress=${prog2}:app=blood ESC \\`
-        };
+      if (t >= 1.2 && t < 5.5) {
+        telemetry = { tag: "OSC 7501 <- pane 2", text: `ESC ] 7501 ; state=working:progress=${prog2}:app=blood ESC \\` };
       }
-
       if (t >= 5.5) {
-        p1.state = "blocked";
-        p1.kind = "permission";
-        p1.msg = "Approve deploy to prod?";
-        caption = "When Claude hits a permission prompt, OSC 7501 flags pane 1 amber and forwards the badge up to the host terminal.";
-        if (t < 10.6) {
-          wire = {
-            tag: "OSC 7501 <- pane 1",
-            text: "ESC ] 7501 ; state=blocked:kind=permission:app=claude:msg=QXBwcm92ZSBkZXBsb3kgdG8gcHJvZD8= ESC \\"
-          };
-        }
+        p1.state = "blocked"; p1.kind = "permission"; p1.msg = "Approve deploy to prod?";
+        telemetry = { tag: "OSC 7501 -> outer", text: "ESC ] 7501 ; state=blocked:kind=permission:app=claude:msg=QXBwcm92ZSBkZXBsb3kgdG8gcHJvZD8= ESC \\" };
+        caption = "When Claude hits a permission prompt, bmux highlights pane 1 amber and forwards the aggregated OSC 7501 badge to the host terminal.";
       }
-
-      if (t >= 8.5) {
-        p3.state = "error";
-        p3.progress = null;
-        p3.msg = "IAM policy mismatch (exit 1)";
+      if (t >= 9.0) {
+        p3.state = "error"; p3.progress = null; p3.msg = "MalformedPolicyDocument";
       }
     }
-    // --- SCENE 2: 11..23s ---
-    else if (t < 23) {
+    // --- SCENE 2: 12..24s (Attention queue Alt+n) ---
+    else if (t < 24) {
       sceneLabel = "02 / Attention queue";
-      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
-      p3.state = "error"; p3.progress = null; p3.msg = "IAM policy mismatch (exit 1)";
+      p2.state = "done"; p2.progress = null; p2.msg = "26 passed, 0 failed"; p2.ack = true;
+      p3.state = "error"; p3.progress = null; p3.msg = "MalformedPolicyDocument";
       p1.state = "blocked"; p1.kind = "permission"; p1.msg = "Approve deploy to prod?";
 
-      if (t < 12.2) {
+      if (t < 13.0) {
         activeWs = 1; activePane = 2;
-        caption = "Two panes need attention across different workspaces. Blocked permissions always outrank background errors.";
-      } else if (t < 15.6) {
+        caption = "Two panes need attention across two workspaces. Blocked permissions always outrank background errors.";
+      } else if (t < 16.2) {
         activeWs = 1; activePane = 1;
-        if (t < 14.0) toast = { keys: ["Alt", "n"], label: "Jump to next attention (blocked)" };
-        caption = "Pressing Alt+n jumps straight to the highest-priority blocked pane so you can unblock the agent immediately.";
-      } else if (t < 19.2) {
+        if (t < 14.8) toast = { keys: ["Alt", "n"], label: "Jump to blocked pane 1" };
+        telemetry = { tag: "FocusNextAttention", text: '{"Focused":{"ws_id":1,"pane_id":1}}' };
+        caption = "Pressing Alt+n jumps straight to the blocked permission prompt so you unblock Claude immediately.";
+      } else if (t < 20.2) {
         activeWs = 1; activePane = 1;
-        const pct = Math.round(clamp(((t - 15.6) / 3.2) * 100, 15, 100));
-        if (t < 17.0) toast = { keys: ["y", "Enter"], label: "Approve permission" };
-        if (t < 18.8) {
+        if (t < 17.6) toast = { keys: ["y", "Enter"], label: "Approve permission" };
+        const pct = Math.round(clamp(((t - 16.2) / 3.4) * 100, 15, 100));
+        if (t < 19.6) {
           p1.state = "working"; p1.kind = ""; p1.progress = pct; p1.msg = "Applying migration...";
-          wire = { tag: "OSC 7501 <- pane 1", text: `ESC ] 7501 ; state=working:progress=${pct}:app=claude ESC \\` };
+          telemetry = { tag: "OSC 7501 <- pane 1", text: `ESC ] 7501 ; state=working:progress=${pct}:app=claude ESC \\` };
         } else {
           p1.state = "done"; p1.kind = ""; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
-          wire = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
+          telemetry = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
         }
-        caption = "Once approved, Claude streams progress back through OSC 7501 and settles into done.";
+        caption = "Claude streams progress back via OSC 7501 and settles into done.";
       } else {
         p1.state = "done"; p1.kind = ""; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
-        activeWs = 2; activePane = 3;
-        p3.ack = true;
-        if (t < 21.4) toast = { keys: ["Alt", "n"], label: "Jump across workspace -> deploy (error)" };
-        caption = "Pressing Alt+n again switches directly to workspace 2 and acknowledges the terraform error.";
+        activeWs = 2; activePane = 3; p3.ack = true;
+        if (t < 22.4) toast = { keys: ["Alt", "n"], label: "Jump across workspace -> deploy (error)" };
+        telemetry = { tag: "FocusNextAttention", text: '{"Focused":{"ws_id":2,"pane_id":3}} (error acknowledged)' };
+        caption = "A second Alt+n crosses directly into workspace 2 and acknowledges the terraform error.";
       }
     }
-    // --- SCENE 3: 23..36s ---
-    else if (t < 36) {
-      sceneLabel = "03 / CLI & JSON control";
+    // --- SCENE 3: 24..35s (Copy mode, scrollback search, OSC 52 yank) ---
+    else if (t < 35) {
+      sceneLabel = "03 / Copy, search & yank";
       p1.state = "done"; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
-      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
-      p3.state = "error"; p3.progress = null; p3.msg = "IAM policy mismatch"; p3.ack = true;
-      activeWs = 2;
-      activePane = 4;
-      showSplitBottom = t >= 24.4;
+      p2.state = "done"; p2.progress = null; p2.msg = "26 passed, 0 failed"; p2.ack = true;
+      p3.state = "error"; p3.progress = null; p3.msg = "MalformedPolicyDocument"; p3.ack = true;
+      activeWs = 2; activePane = 3;
 
-      if (t >= 23.2 && t < 24.4) {
-        showPrefix = true;
-        toast = { keys: ["Ctrl+b", "-"], label: "Vertical split (prefix mode)" };
-        caption = "Ctrl+b opens prefix commands for splits, layouts, and detach — without colliding with apps inside panes.";
-      } else if (t < 30.5) {
-        p4.state = "working"; p4.msg = "Querying daemon JSON API";
-        caption = "Every pane receives BMUX_SOCKET, BMUX_SESSION, and BMUX_PANE so agents can inspect and drive sibling panes.";
-      } else {
-        if (t < 33.4) {
-          p3.state = "working"; p3.progress = Math.round(clamp(((t - 30.5) / 2.8) * 100, 10, 100)); p3.msg = "Re-running apply";
-          p4.state = "working"; p4.msg = "Waiting for pane 3...";
-          wire = { tag: "Unix IPC", text: '{"WaitStatus":{"pane_id":3,"states":["done","error"],"timeout_ms":30000}}' };
-          caption = "bmux wait blocks on the epoll daemon until a target pane reaches done, blocked, or error — zero polling loops.";
+      if (t < 25.5) {
+        modePill = { kind: "copy", text: "COPY", extra: "" };
+        toast = { keys: ["Ctrl+b", "["], label: "Enter copy / scrollback mode" };
+        caption = "Ctrl+b [ enters per-pane scrollback mode powered directly by pkg/vt's paged scrollback buffer.";
+      } else if (t < 28.2) {
+        const off = Math.round(clamp(((t - 25.5) / 2.2) * 18, 2, 18));
+        p3.scrollOff = off;
+        modePill = { kind: "copy", text: "COPY", extra: "" };
+        telemetry = { tag: "ScrollPane", text: `{"ScrollPane":{"pane_id":3,"mode":"delta","delta":${off}}}` };
+        caption = "Scroll history with j/k, PgUp/PgDn, or the mouse wheel; the pane header tracks your exact scroll offset.";
+      } else if (t < 32.0) {
+        p3.scrollOff = 18;
+        const q = typeSlice("Malformed", 28.2, 29.7, t);
+        modePill = { kind: "copy", text: "COPY", extra: t < 30.2 ? `/${q}` : "" };
+        if (t >= 30.2) {
+          telemetry = { tag: "SearchPane", text: '{"SearchPane":{"pane_id":3,"query":"Malformed"}} -> vt.search_find_all_icase' };
+          caption = "Press / to run case-insensitive scrollback search and jump straight to the matching line.";
         } else {
-          p3.state = "done"; p3.progress = null; p3.msg = "Apply complete (4 added)"; p3.ack = false;
+          toast = { keys: ["/"], label: "Search scrollback" };
+          caption = "Press / inside copy mode to search anywhere in the pane's scrollback history.";
+        }
+      } else {
+        p3.scrollOff = 0;
+        flashMsg = "yanked to clipboard (OSC 52)";
+        if (t < 33.6) toast = { keys: ["y"], label: "Yank viewport via OSC 52" };
+        telemetry = { tag: "OSC 52 -> outer", text: "ESC ] 52 ; c ; RXJyb3I6IHVwZGF0aW5nIElBTSBwb2xpY3kgd29ya2VyLWV4ZWMK... ESC \\" };
+        caption = "Pressing y copies the scrolled viewport directly to your local clipboard over OSC 52 — even across SSH.";
+      }
+    }
+    // --- SCENE 4: 35..47s (CLI/JSON control plane, wait, inline rename) ---
+    else if (t < 47) {
+      sceneLabel = "04 / CLI, wait & rename";
+      p1.state = "done"; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
+      p2.state = "done"; p2.progress = null; p2.msg = "26 passed, 0 failed"; p2.ack = true;
+      p3.state = "error"; p3.progress = null; p3.msg = "MalformedPolicyDocument"; p3.ack = true;
+      activeWs = 2;
+      showSplitBottom = t >= 36.2;
+      activePane = showSplitBottom ? 4 : 3;
+
+      if (t < 36.2) {
+        modePill = { kind: "prefix", text: "^B", extra: "" };
+        toast = { keys: ["Ctrl+b", "-"], label: "Vertical split" };
+        caption = "Split a pane for an agent or script — every pane receives BMUX_SOCKET, BMUX_SESSION, and BMUX_PANE.";
+      } else if (t < 43.2) {
+        if (t < 40.2) {
+          p3.state = "working"; p3.progress = Math.round(clamp(((t - 38.0) / 2.2) * 100, 12, 100)); p3.msg = "Re-running apply";
+          p4.state = "working"; p4.msg = "Waiting on pane 3...";
+          telemetry = { tag: "Unix IPC", text: '{"WaitStatus":{"pane_id":3,"states":["done","error"],"timeout_ms":30000}}' };
+          caption = "bmux wait blocks on the daemon's epoll loop until pane 3 hits done or error — zero busy polling.";
+        } else {
+          p3.state = "done"; p3.progress = null; p3.msg = "Apply complete (4 added)"; p3.ack = true;
           p4.state = "done"; p4.msg = "Wait resolved (exit 0)"; p4.ack = true;
-          wire = { tag: "Unix IPC", text: '{"WaitResult":{"pane_id":3,"matched":true,"summary":{"state":"Done"}}}' };
-          caption = "The moment OSC 7501 reports done, bmux wait wakes immediately with structured JSON.";
+          telemetry = { tag: "Unix IPC", text: '{"WaitResult":{"pane_id":3,"matched":true,"summary":{"state":"Done"}}}' };
+          caption = "The instant OSC 7501 reports done, bmux wait wakes immediately with structured JSON.";
+        }
+      } else {
+        p3.state = "done"; p3.progress = null; p3.msg = "Apply complete (4 added)"; p3.ack = true;
+        p4.state = "done"; p4.msg = "Wait resolved (exit 0)"; p4.ack = true;
+        const rname = typeSlice("prod", 43.5, 44.8, t);
+        if (t < 45.2) {
+          modePill = { kind: "rename", text: "RENAME", extra: rname };
+          if (t < 44.1) toast = { keys: ["Ctrl+b", ","], label: "Inline workspace rename" };
+          caption = "Ctrl+b , opens an inline rename prompt right in the status bar.";
+        } else {
+          flashMsg = "renamed workspace to 'prod'";
+          telemetry = { tag: "RenameWorkspace", text: '{"RenameWorkspace":{"ws_id":2,"name":"prod"}} -> Ok' };
+          caption = "Workspace 2 updates live across the sidebar and every attached client.";
         }
       }
     }
-    // --- SCENE 4: 36..48s ---
+    // --- SCENE 5: 47..58s (Mouse divider drag, config.toml, multi-client negotiation) ---
     else {
-      sceneLabel = "04 / Blood architecture";
-      sceneMode = "arch";
+      sceneLabel = "05 / Mouse, config & multi-client";
       p1.state = "done"; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
-      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
+      p2.state = "done"; p2.progress = null; p2.msg = "26 passed, 0 failed"; p2.ack = true;
       p3.state = "done"; p3.progress = null; p3.msg = "Apply complete"; p3.ack = true;
       p4.state = "idle"; p4.msg = "Ready";
       activeWs = 1;
       activePane = 1;
-      if (t < 41.5) {
-        wire = { tag: "OSC 7501 query", text: "ESC ] 7501 ; ?:states=idle,working,done,blocked,error:kinds=permission,question,auth ESC \\" };
-        caption = "bmux replies to OSC 7501 capability queries automatically and clears active states on OSC 133 prompt return.";
+
+      if (t >= 48.0 && t < 53.0) {
+        const frac = clamp((t - 48.2) / 3.4, 0, 1);
+        const eased = frac < 0.5 ? 2 * frac * frac : 1 - Math.pow(-2 * frac + 2, 2) / 2;
+        splitRatio = 50 + eased * 15; // smooth drag 50% -> 65%
+        pointer = { xPct: splitRatio, yPct: 48 };
+        telemetry = { tag: "MouseDrag", text: `{"ResizePane":{"pane_id":1,"axis":"h","delta_permille":${Math.round(eased * 150)}}}` };
+        caption = "Drag any split divider with the mouse to resize panes live — or customize prefix, theme, and sidebar in config.toml.";
       } else {
-        caption = "Built in Blood with a zero-C POSIX PTY, SIMD pkg/vt emulator, and epoll Unix daemon. Click Try controls to explore.";
+        splitRatio = 65;
+        multiClient = "2 clients · 80x20 negotiated";
+        telemetry = { tag: "v0.0.3", text: "26/26 tests passing · 0 lint warnings · zero external C · Click Try controls to drive it live" };
+        caption = "Attach multiple terminals simultaneously — bmux negotiates viewport dimensions cleanly and restores on detach.";
       }
     }
 
     const panes = [p1, p2, p3, p4];
-    const panesContent = buildPaneContent(t, spin, p1, p2, p3, p4);
-
+    const panesContent = buildTimelineContent(t, spin, p1, p2, p3);
     return {
-      t, spin, activeWs, activePane, sidebarVisible, showPrefix, showSplitBottom,
-      sceneMode, toast, wire, sceneLabel, caption, panes, panesContent
+      t, spin, workspaces, activeWs, activePane, sidebarVisible, splitRatio,
+      showSplitBottom, modePill, flashMsg, toast, telemetry, multiClient, pointer,
+      sceneLabel, caption, panes, panesContent, prefixLabel: "^B"
     };
   }
 
-  function buildPaneContent(t, spin, p1, p2, p3, p4) {
-    // Pane 1: Claude agent
-    let c1 = `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux (main)</span>\n`;
-    c1 += `<span class="c-dim">▸ Reading status.blood, daemon.blood</span>\n`;
-    c1 += `<span class="c-green">✓</span> Updated OSC 7501 handler &amp; unit tests\n`;
-    if (t >= 5.5 && t < 15.6) {
-      c1 += `\n<span class="c-amber c-bold">Permission required</span>\n`;
-      c1 += `<span class="c-amber">│</span> Run <span class="c-bold">./scripts/deploy-staging.sh --apply</span>\n`;
-      c1 += `<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>`;
-    } else if (t >= 15.6 && t < 18.8) {
-      c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> <span class="c-bold">y</span>\n`;
-      c1 += `<span class="c-cyan">${spin}</span> Applying database migration (${p1.progress || 50}%)...\n`;
-      c1 += `<span class="c-dim">  + 0042_agent_audit_log.sql</span>`;
-    } else if (t >= 18.8) {
-      c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> y\n`;
-      c1 += `<span class="c-green">✓</span> Migration applied cleanly in 1.8s\n`;
-      c1 += `<span class="c-dim">$ </span><span class="cursor"></span>`;
+  function buildTimelineContent(t, spin, p1, p2, p3) {
+    // Pane 1 (Claude or config.toml in Scene 5)
+    let c1 = "";
+    if (t >= 47) {
+      c1 = `<span class="c-dim"># ~/.config/bmux/config.toml (loaded via pkg/toml)</span>\n`;
+      c1 += `<span class="c-blue">prefix</span> = <span class="c-green">"ctrl-a"</span>         <span class="c-dim"># or "ctrl-b", "C-a", "^a"</span>\n`;
+      c1 += `<span class="c-blue">mouse</span> = <span class="c-amber">true</span>\n`;
+      c1 += `<span class="c-blue">shell</span> = <span class="c-green">"/bin/zsh"</span>\n\n`;
+      c1 += `<span class="c-cyan">[ui]</span>\n`;
+      c1 += `<span class="c-blue">sidebar_visible</span> = <span class="c-amber">true</span>\n`;
+      c1 += `<span class="c-blue">sidebar_width</span> = <span class="c-amber">26</span>        <span class="c-dim"># clamped 16..48</span>\n`;
+      c1 += `<span class="c-blue">theme</span> = <span class="c-green">"dark"</span>            <span class="c-dim"># "dark" or "light"</span>\n\n`;
+      c1 += `<span class="c-dim">$ </span><span class="c-bold">bmux --version</span>\n`;
+      c1 += `<span class="c-green">bmux 0.0.3</span> <span class="c-muted">(Blood 0.0.19, pure-Blood PTY, pkg/vt SIMD)</span>`;
     } else {
-      c1 += `<span class="c-cyan">${spin}</span> Refactoring token parser in <span class="c-bold">token.blood</span>...`;
+      c1 = `<span class="c-cyan">claude</span> <span class="c-dim">~/fireforge/bmux (main)</span>\n`;
+      c1 += `<span class="c-dim">▸ Reading status.blood, daemon.blood</span>\n`;
+      c1 += `<span class="c-green">✓</span> Wired OSC 7501 &amp; OSC 133 lifecycle\n`;
+      if (t >= 5.5 && t < 16.2) {
+        c1 += `\n<span class="c-amber c-bold">Permission required</span>\n`;
+        c1 += `<span class="c-amber">│</span> Run <span class="c-bold">./scripts/deploy.sh --apply</span>\n`;
+        c1 += `<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>`;
+      } else if (t >= 16.2 && t < 19.6) {
+        c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> <span class="c-bold">y</span>\n`;
+        c1 += `<span class="c-cyan">${spin}</span> Applying database migration (${p1.progress || 50}%)...\n`;
+        c1 += `<span class="c-dim">  + 0042_agent_audit_log.sql</span>`;
+      } else if (t >= 19.6) {
+        c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> y\n`;
+        c1 += `<span class="c-green">✓</span> Migration applied cleanly in 1.8s\n`;
+        c1 += `<span class="c-dim">$ </span><span class="cursor"></span>`;
+      } else {
+        c1 += `<span class="c-cyan">${spin}</span> Updating <span class="c-bold">status.blood</span>...`;
+      }
     }
 
-    // Pane 2: blood test
-    let c2 = `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n`;
-    c2 += `<span class="c-dim">query-v2 test scope=workspace</span>\n`;
-    if (p2.state === "working") {
-      const doneCount = Math.min(14, Math.floor(((p2.progress || 20) / 100) * 15));
-      c2 += `<span class="c-cyan">${spin}</span> executing ${doneCount}/15 tests...\n`;
-      c2 += `<span class="c-green">  pass</span> layout.horizontal and vertical splits\n`;
-      c2 += `<span class="c-green">  pass</span> status.OSC 133 prompt boundary\n`;
-      c2 += `<span class="c-green">  pass</span> pty.streams OSC 7501 into vt.Terminal`;
+    // Pane 2 (blood test or multi-client status in Scene 5)
+    let c2 = "";
+    if (t >= 47) {
+      c2 = `<span class="c-dim">$</span> <span class="c-bold">blood test &amp;&amp; blood lint</span>\n`;
+      c2 += `<span class="c-green">ok</span> passed=26 failed=0 refused=0\n`;
+      c2 += `<span class="c-green">ok</span> lint: 0 warnings, 0 errors\n\n`;
+      c2 += `<span class="c-dim"># Multi-client attach negotiation</span>\n`;
+      c2 += `<span class="c-cyan">client #1:</span> 110x28 (desktop)\n`;
+      c2 += `<span class="c-cyan">client #2:</span>  80x20 (laptop SSH)\n`;
+      c2 += `<span class="c-green">active stage:</span> 80x19 -> auto-expands on detach\n\n`;
+      c2 += `<span class="c-dim">Click "Try controls" above to drag this</span>\n`;
+      c2 += `<span class="c-dim">divider or test Alt+n, ^b [, ^b , live.</span>`;
     } else {
-      c2 += `<span class="c-green">ok</span> listed=0 picked=15 executed=15 <span class="c-green c-bold">passed=15</span> failed=0\n`;
-      c2 += `<span class="c-dim">   cached=9  elapsed=0.41s</span>\n\n`;
-      c2 += `<span class="c-dim">$ </span>`;
+      c2 = `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n`;
+      c2 += `<span class="c-dim">query-v2 test scope=workspace</span>\n`;
+      if (p2.state === "working") {
+        const doneN = Math.min(25, Math.floor(((p2.progress || 20) / 100) * 26));
+        c2 += `<span class="c-cyan">${spin}</span> executing ${doneN}/26 tests...\n`;
+        c2 += `<span class="c-green">  pass</span> status.OSC 7501 &amp; OSC 133\n`;
+        c2 += `<span class="c-green">  pass</span> mouse.divider drag resize\n`;
+        c2 += `<span class="c-green">  pass</span> config.TOML clamping`;
+      } else {
+        c2 += `<span class="c-green">ok</span> picked=26 <span class="c-green c-bold">passed=26</span> failed=0\n`;
+        c2 += `<span class="c-dim">   cached=19  elapsed=0.38s</span>\n\n`;
+        c2 += `<span class="c-dim">$ </span>`;
+      }
     }
 
-    // Pane 3: terraform in workspace 2
-    let c3 = `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
-    if (t < 8.5) {
-      c3 += `<span class="c-cyan">${spin}</span> Refreshing state...\n`;
-      c3 += `  aws_iam_role.worker: Reading...`;
-    } else if (t < 30.5) {
+    // Pane 3 (terraform + scrollback search highlight in Scene 3)
+    let c3 = "";
+    if (p3.scrollOff > 0) {
+      const hl = t >= 30.2 ? `<span class="hl-match">Malformed</span>` : `Malformed`;
+      c3 += `<span class="c-dim">[scrollback line 124/142]</span>\n`;
+      c3 += `<span class="c-dim">  aws_iam_role.worker: Refreshing state...</span>\n`;
+      c3 += `<span class="c-dim">  aws_iam_role_policy.worker: Plan 1 to change</span>\n`;
+      c3 += `<span class="c-red c-bold">Error:</span> updating IAM policy <span class="c-bold">worker-exec</span>\n`;
+      c3 += `<span class="c-red">  ${hl}PolicyDocument:</span> statement 2 missing Resource\n`;
+      c3 += `<span class="c-dim">  with aws_iam_role_policy.worker, on iam.tf line 18</span>`;
+    } else if (t < 9.0) {
+      c3 = `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
+      c3 += `<span class="c-cyan">${spin}</span> Refreshing state...\n  aws_iam_role.worker: Reading...`;
+    } else if (t < 38.0) {
+      c3 = `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
       c3 += `<span class="c-red c-bold">Error:</span> updating IAM policy <span class="c-bold">worker-exec</span>\n`;
       c3 += `<span class="c-red">  MalformedPolicyDocument:</span> statement 2 missing Resource\n`;
       c3 += `<span class="c-dim">  exit status 1 (OSC 7501 state=error persisted)</span>`;
-    } else if (t < 33.4) {
-      c3 += `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
+    } else if (t < 40.2) {
+      c3 = `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
       c3 += `<span class="c-cyan">${spin}</span> aws_iam_role_policy.worker: Modifying... (${p3.progress || 50}%)`;
     } else {
-      c3 += `<span class="c-green">aws_iam_role_policy.worker: Modifications complete</span>\n`;
-      c3 += `<span class="c-green c-bold">Apply complete!</span> Resources: 4 added, 0 changed, 0 destroyed.\n`;
+      c3 = `<span class="c-green">aws_iam_role_policy.worker: Modifications complete</span>\n`;
+      c3 += `<span class="c-green c-bold">Apply complete!</span> Resources: 4 added, 0 changed.\n`;
       c3 += `<span class="c-dim">$ </span>`;
     }
 
-    // Pane 4: CLI control plane in Scene 3
-    const cmd1 = `$ echo "session=$BMUX_SESSION pane=$BMUX_PANE"`;
-    const cmd2 = `$ bmux status --pane 1 --json`;
-    const cmd3 = `$ bmux wait --pane 3 --state done,error --timeout 30 --json`;
+    // Pane 4 (CLI JSON control plane in Scene 4)
     let c4 = "";
-    if (t >= 24.4) {
-      c4 += `<span class="c-blue">${esc(typeSlice(cmd1, 24.5, 25.8, t))}</span>`;
-      if (t >= 26.0) c4 += `\n<span class="c-muted">session=dev pane=4</span>\n`;
-      if (t >= 26.6) c4 += `<span class="c-blue">${esc(typeSlice(cmd2, 26.6, 27.8, t))}</span>`;
-      if (t >= 28.0) {
-        c4 += `\n<span class="c-dim">{"StatusList":{"panes":[{"pane_id":1,"summary":{"state":"Done","app":"claude"}}],</span>`;
-        c4 += `\n<span class="c-dim">  "outer_osc7501":"\\u001b]7501;state=clear\\u001b\\\\"}}</span>\n`;
-      }
-      if (t >= 29.3) c4 += `<span class="c-blue">${esc(typeSlice(cmd3, 29.3, 30.5, t))}</span>`;
-      if (t >= 30.6 && t < 33.4) {
+    if (t >= 36.2) {
+      const cmd1 = `$ echo "session=$BMUX_SESSION pane=$BMUX_PANE"`;
+      const cmd2 = `$ bmux wait --pane 3 --state done,error --timeout 30 --json`;
+      c4 += `<span class="c-blue">${esc(typeSlice(cmd1, 36.3, 37.3, t))}</span>`;
+      if (t >= 37.4) c4 += `\n<span class="c-muted">session=dev pane=4</span>\n`;
+      if (t >= 37.6) c4 += `<span class="c-blue">${esc(typeSlice(cmd2, 37.6, 38.6, t))}</span>`;
+      if (t >= 38.7 && t < 40.2) {
         c4 += `\n<span class="c-cyan">${spin}</span> <span class="c-muted">waiting on daemon epoll for pane 3...</span>`;
-      } else if (t >= 33.4) {
-        c4 += `\n<span class="c-green">{"WaitResult":{"pane_id":3,"matched":true,"timed_out":false,"summary":{"state":"Done"}}}</span>`;
+      } else if (t >= 40.2) {
+        c4 += `\n<span class="c-green">{"WaitResult":{"pane_id":3,"matched":true,"summary":{"state":"Done"}}}</span>`;
       }
     }
 
     return { 1: c1, 2: c2, 3: c3, 4: c4 };
   }
 
-  // Interactive sandbox state (mutable copy when "Try controls" is on)
-  let liveState = null;
-  function resetInteractiveState() {
-    liveState = {
+  // Playable interactive sandbox state
+  let live = null;
+  function resetLiveState() {
+    live = {
+      workspaces: [
+        { id: 1, name: "backend" },
+        { id: 2, name: "deploy" }
+      ],
       activeWs: 1,
       activePane: 2,
       sidebarVisible: true,
-      panes: [
-        { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "blocked", kind: "permission", progress: null, msg: "Approve deploy to prod?", ack: false },
-        { id: 2, ws: 1, app: "blood", title: "blood test", state: "done", kind: "", progress: null, msg: "15 passed, 0 failed", ack: true },
-        { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "error", kind: "", progress: null, msg: "IAM policy mismatch", ack: false },
-        { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "Ready ($BMUX_PANE=4)", ack: true }
-      ],
+      splitRatio: 50,
+      prefixActive: false,
+      copyMode: false,
+      renameActive: false,
+      renameBuf: "",
+      flashMsg: "",
+      flashUntil: 0,
       toast: null,
       toastUntil: 0,
-      wire: { tag: "Interactive", text: "Try Alt+n, Alt+1/2, Alt+b, or click Approve Claude (y)" }
+      telemetry: { tag: "Interactive", text: "Drag the split divider, wheel-scroll a pane, or press Alt+n / ^b [ / ^b ," },
+      panes: [
+        { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "blocked", kind: "permission", progress: null, msg: "Approve deploy to prod?", ack: false, scrollOff: 0, scrollTotal: 142 },
+        { id: 2, ws: 1, app: "blood", title: "blood test", state: "done", kind: "", progress: null, msg: "26 passed, 0 failed", ack: true, scrollOff: 0, scrollTotal: 88 },
+        { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "error", kind: "", progress: null, msg: "MalformedPolicyDocument", ack: false, scrollOff: 0, scrollTotal: 142 },
+        { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "$BMUX_PANE=4 ready", ack: true, scrollOff: 0, scrollTotal: 20 }
+      ]
     };
   }
-  resetInteractiveState();
+  resetLiveState();
 
   function attentionRank(p) {
     if (p.state === "blocked") return 3;
@@ -1261,8 +1400,7 @@
   }
 
   function aggregateOuter(panes) {
-    let best = null;
-    let bestScore = 0;
+    let best = null, bestScore = 0;
     for (const p of panes) {
       let sc = 0;
       if (p.state === "blocked") sc = 4;
@@ -1275,20 +1413,76 @@
   }
 
   function badgeText(p, spin) {
-    if (p.state === "blocked") return `● blocked${p.kind ? ":" + p.kind : ""}!`;
-    if (p.state === "error") return `✖ error${p.ack ? "" : "!"}`;
-    if (p.state === "working") return `${spin} ${p.progress != null ? p.progress + "%" : "working"}`;
-    if (p.state === "done") return `✔ done${p.ack ? "" : "!"}`;
-    return "○ idle";
+    if (p.scrollOff > 0) return `[scroll ${p.scrollOff}/${p.scrollTotal}]`;
+    if (p.state === "blocked") return `[${p.kind || "blk"}!]`;
+    if (p.state === "error") return p.ack ? "[err]" : "[err!]";
+    if (p.state === "working") return `[${spin} ${p.progress != null ? p.progress + "%" : "run"}]`;
+    if (p.state === "done") return p.ack ? "[ok]" : "[ok!]";
+    return "[idle]";
   }
 
-  function renderView(state) {
+  function buildLiveViewState(nowMs) {
+    const spin = SPINNER[Math.floor(nowMs / 160) % SPINNER.length];
+    const p1 = live.panes[0], p2 = live.panes[1], p3 = live.panes[2], p4 = live.panes[3];
+    const scrollNote = (p) => p.scrollOff > 0 ? `<span class="c-cyan">[scrolled +${p.scrollOff} lines into history — j/k or wheel to scroll, y to yank]</span>\n` : "";
+    const panesContent = {
+      1: scrollNote(p1) + (p1.state === "blocked"
+        ? `<span class="c-cyan">claude</span> <span class="c-dim">~/fireforge/bmux</span>\n<span class="c-green">✓</span> Wired OSC 7501 &amp; OSC 133\n\n<span class="c-amber c-bold">Permission required</span>\n<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>\n\n<span class="c-dim">(Press y or click "Approve Claude")</span>`
+        : `<span class="c-cyan">claude</span> <span class="c-dim">~/fireforge/bmux</span>\n<span class="c-green">✓</span> Approved and applied migration.\n<span class="c-dim">$ </span><span class="cursor"></span>`),
+      2: scrollNote(p2) + `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n<span class="c-green">ok</span> picked=26 <span class="c-green c-bold">passed=26</span> failed=0\n<span class="c-dim">$</span> <span class="c-bold">blood lint</span>\n<span class="c-green">ok</span> 0 warnings, 0 errors\n\n<span class="c-dim">(Drag the vertical divider to resize panes)</span>`,
+      3: scrollNote(p3) + `<span class="c-dim">$</span> <span class="c-bold">terraform apply</span>\n<span class="c-red c-bold">Error:</span> updating IAM policy worker-exec\n<span class="c-red">  MalformedPolicyDocument:</span> statement 2 missing Resource\n<span class="c-dim">(${p3.ack ? "acknowledged" : "unacknowledged error"})</span>`,
+      4: scrollNote(p4) + `<span class="c-blue">$ bmux ls --json</span>\n<span class="c-dim">{"active_ws":${live.activeWs},"active_pane":${live.activePane},"split":"${Math.round(live.splitRatio)}/${Math.round(100 - live.splitRatio)}"}</span>\n<span class="c-dim">$ </span><span class="cursor"></span>`
+    };
+    let modePill = null;
+    if (live.renameActive) modePill = { kind: "rename", text: "RENAME", extra: live.renameBuf };
+    else if (live.copyMode) modePill = { kind: "copy", text: "COPY", extra: "" };
+    else if (live.prefixActive) modePill = { kind: "prefix", text: "^B", extra: "" };
+
+    return {
+      spin,
+      workspaces: live.workspaces,
+      activeWs: live.activeWs,
+      activePane: live.activePane,
+      sidebarVisible: live.sidebarVisible,
+      splitRatio: live.splitRatio,
+      showSplitBottom: true,
+      modePill,
+      flashMsg: nowMs < live.flashUntil ? live.flashMsg : "",
+      toast: nowMs < live.toastUntil ? live.toast : null,
+      telemetry: live.telemetry,
+      multiClient: null,
+      pointer: null,
+      sceneLabel: "Interactive",
+      caption: "Live sandbox: drag the divider, wheel-scroll panes, or press Alt+n, Alt+1/2, Alt+b, Ctrl+b [, Ctrl+b ,",
+      panes: live.panes,
+      panesContent,
+      prefixLabel: "^B"
+    };
+  }
+
+  function renderPaneBox(p, focused, htmlContent, spin, styleAttr) {
+    const signal = p.state === "blocked" ? "blocked" : (p.state === "error" && !p.ack ? "error" : "");
+    const bState = p.scrollOff > 0 ? "scroll" : p.state;
+    return `
+      <div class="pane-box ${focused ? "focused" : ""}" data-pane="${p.id}" data-signal="${signal}" style="${styleAttr}">
+        <div class="pane-head">
+          <div class="pane-head-left">
+            <span class="pane-id-tag">p${p.id}</span>
+            <span>${esc(p.title)}</span>
+          </div>
+          <span class="pane-badge" data-state="${bState}">${esc(badgeText(p, spin))}</span>
+        </div>
+        <div class="pane-content">${htmlContent}</div>
+      </div>
+    `;
+  }
+
+  function renderView(st) {
     // Outer host terminal OSC 7501 badge
-    const outer = aggregateOuter(state.panes);
+    const outer = aggregateOuter(st.panes);
     if (!outer) {
       outerBadge.dataset.state = "idle";
       outerBadge.textContent = "idle";
-      outerHint.textContent = "OSC 7501: state=clear";
     } else {
       outerBadge.dataset.state = outer.state;
       outerBadge.textContent = outer.state === "blocked"
@@ -1296,38 +1490,35 @@
         : outer.state === "working"
         ? `working${outer.progress != null ? " " + outer.progress + "%" : ""} (${outer.app})`
         : `${outer.state} (${outer.app})`;
-      outerHint.textContent = `outer OSC 7501 <- pane ${outer.id}`;
     }
+    clientPills.innerHTML = st.multiClient
+      ? `<span class="client-pill">${esc(st.multiClient)}</span>`
+      : `<span>${outer ? `outer OSC 7501 <- pane ${outer.id}` : "OSC 7501: clear"}</span>`;
 
-    // Sidebar visibility + attention count
-    sidebarEl.classList.toggle("collapsed", !state.sidebarVisible);
-    const blockedN = state.panes.filter(p => p.state === "blocked").length;
-    const errN = state.panes.filter(p => p.state === "error" && !p.ack).length;
+    // Sidebar
+    sidebarEl.classList.toggle("collapsed", !st.sidebarVisible);
+    const blockedN = st.panes.filter(p => p.state === "blocked").length;
+    const errN = st.panes.filter(p => p.state === "error" && !p.ack).length;
+    const workN = st.panes.filter(p => p.state === "working").length;
     const attnTotal = blockedN + errN;
-    sbAttnCount.textContent = attnTotal > 0 ? `${attnTotal} attention` : "all clear";
+    sbAttnCount.textContent = attnTotal > 0 ? `${attnTotal} attn` : "all clear";
     sbAttnCount.style.color = blockedN > 0 ? "var(--blocked)" : errN > 0 ? "var(--error)" : "var(--done)";
 
-    // Sidebar tree
-    const workspaces = [
-      { id: 1, name: "backend" },
-      { id: 2, name: "deploy" }
-    ];
     let sbHtml = "";
-    for (const ws of workspaces) {
-      const isWsActive = state.activeWs === ws.id;
-      const wsPanes = state.panes.filter(p => p.ws === ws.id);
+    for (const ws of st.workspaces) {
+      const isWs = st.activeWs === ws.id;
+      const wsPanes = st.panes.filter(p => p.ws === ws.id);
       sbHtml += `<div class="ws-block">`;
-      sbHtml += `<div class="ws-row ${isWsActive ? "active" : ""}" data-ws="${ws.id}">`;
-      sbHtml += `<span><span class="ws-idx">${ws.id}</span>${esc(ws.name)}</span>`;
+      sbHtml += `<div class="ws-row ${isWs ? "active" : ""}" data-ws="${ws.id}">`;
+      sbHtml += `<span><span class="ws-idx">${isWs ? "*" : " "}${ws.id}</span>${esc(ws.name)}</span>`;
       sbHtml += `<span class="c-dim">${wsPanes.length}p</span></div>`;
       for (const p of wsPanes) {
-        const isActive = state.activePane === p.id && isWsActive;
+        const isAct = st.activePane === p.id && isWs;
         const attn = p.state === "blocked" ? "blocked" : (p.state === "error" && !p.ack ? "error" : "");
-        sbHtml += `<div class="pane-item ${isActive ? "active" : ""}" data-pane="${p.id}" data-attn="${attn}">`;
-        sbHtml += `<div class="pane-item-top">`;
-        sbHtml += `<span class="pane-label">p${p.id} ${esc(p.app)}</span>`;
-        sbHtml += `<span class="pane-badge" data-state="${p.state}">${esc(badgeText(p, state.spin))}</span>`;
-        sbHtml += `</div>`;
+        const bState = p.scrollOff > 0 ? "scroll" : p.state;
+        sbHtml += `<div class="pane-item ${isAct ? "active" : ""}" data-pane="${p.id}" data-attn="${attn}">`;
+        sbHtml += `<div class="pane-item-top"><span class="pane-label">${isAct ? ">" : " "} p${p.id} ${esc(p.app)}</span>`;
+        sbHtml += `<span class="pane-badge" data-state="${bState}">${esc(badgeText(p, st.spin))}</span></div>`;
         if (p.msg) sbHtml += `<div class="pane-msg">${esc(p.msg)}</div>`;
         if (p.state === "working" && p.progress != null) {
           sbHtml += `<div class="prog-track"><div class="prog-fill" style="width:${p.progress}%"></div></div>`;
@@ -1341,209 +1532,173 @@
       lastSbHtml = sbHtml;
     }
 
-    // Right stage
+    // Pane stage
     let stageHtml = "";
-    if (state.sceneMode === "arch") {
+    if (st.activeWs === 1) {
+      const leftPct = clamp(st.splitRatio, 20, 80).toFixed(2);
+      const rightPct = (100 - Number(leftPct)).toFixed(2);
       stageHtml = `
         <div class="split-row">
-          <div class="pane-box focused">
-            <div class="pane-head">
-              <div class="pane-head-left"><span class="pane-id-tag">p1</span><span>bmux — real CLI &amp; OSC 7501 handshake</span></div>
-              <span class="pane-badge" data-state="done">✔ verified</span>
-            </div>
-            <div class="pane-content"><span class="c-dim">$</span> <span class="c-bold">bmux ls</span>
-<span class="c-muted">session: dev (pid 39831)</span>
-  * ws 1: backend
-      &gt; pane 1 <span class="c-green">[done]</span> claude — Migration applied
-        pane 2 <span class="c-green">[done]</span> blood — 15 passed, 0 failed
-    ws 2: deploy
-        pane 3 <span class="c-green">[done]</span> terraform — Apply complete
-
-<span class="c-dim"># Automatic OSC 7501 capability negotiation</span>
-<span class="c-cyan">child -&gt;</span> ESC ] 7501 ; ? ESC \\
-<span class="c-green">bmux  -&gt;</span> ESC ] 7501 ; ?:states=idle,working,done,blocked,error:
-           kinds=permission,question,auth ESC \\
-
-<span class="c-dim"># OSC 133 shell prompt boundary</span>
-<span class="c-muted">PromptStart clears transient working/blocked;</span>
-<span class="c-muted">done and error persist until focused or cleared.</span></div>
-          </div>
-          <div class="pane-box">
-            <div class="pane-head">
-              <div class="pane-head-left"><span class="pane-id-tag">arch</span><span>Blood v0.0.19 runtime stack</span></div>
-              <span class="c-cyan">zero external C</span>
-            </div>
-            <div class="pane-content">
-              <div class="arch-stack">
-                <div class="arch-box">
-                  <div class="arch-title">CLI / JSON Control Plane &amp; pkg/terminal TUI</div>
-                  <div class="arch-sub">Newline-delimited @derive(std.Json) over 0600 Unix socket (UID-checked)</div>
-                </div>
-                <div class="arch-arrow">▼</div>
-                <div class="arch-box highlight">
-                  <div class="arch-title">Single-process epoll daemon (daemon.blood)</div>
-                  <div class="arch-sub">Multiplexes listener, IPC clients, blocking wait queues, and PTY FDs</div>
-                </div>
-                <div class="arch-arrow">▼</div>
-                <div class="arch-box">
-                  <div class="arch-title">PosixPty + pkg/vt SIMD emulator + StatusTracker</div>
-                  <div class="arch-sub">Pure-Blood PTY syscalls, paged scrollback, native OSC 7501 &amp; OSC 133</div>
-                </div>
-              </div>
-            </div>
-          </div>
+          ${renderPaneBox(st.panes[0], st.activePane === 1, st.panesContent[1], st.spin, `flex: 0 0 ${leftPct}%`)}
+          <div class="split-divider-v ${draggingDivider || st.pointer ? "active-drag" : ""}" data-divider="h" title="Drag to resize split"></div>
+          ${renderPaneBox(st.panes[1], st.activePane === 2, st.panesContent[2], st.spin, `flex: 1 1 ${rightPct}%`)}
         </div>
       `;
-    } else if (state.activeWs === 1) {
-      const p1 = state.panes[0], p2 = state.panes[1];
+    } else if (st.showSplitBottom) {
       stageHtml = `
-        <div class="split-row">
-          ${renderPaneBox(p1, state.activePane === 1, state.panesContent[1], state.spin)}
-          ${renderPaneBox(p2, state.activePane === 2, state.panesContent[2], state.spin)}
+        <div class="split-col">
+          ${renderPaneBox(st.panes[2], st.activePane === 3, st.panesContent[3], st.spin, "flex: 1 1 52%")}
+          <div class="split-divider-h"></div>
+          ${renderPaneBox(st.panes[3], st.activePane === 4, st.panesContent[4], st.spin, "flex: 1 1 48%")}
         </div>
       `;
     } else {
-      const p3 = state.panes[2], p4 = state.panes[3];
-      if (state.showSplitBottom) {
-        stageHtml = `
-          <div class="split-col">
-            ${renderPaneBox(p3, state.activePane === 3, state.panesContent[3], state.spin)}
-            ${renderPaneBox(p4, state.activePane === 4, state.panesContent[4], state.spin)}
-          </div>
-        `;
-      } else {
-        stageHtml = `
-          <div class="split-col">
-            ${renderPaneBox(p3, state.activePane === 3, state.panesContent[3], state.spin)}
-          </div>
-        `;
-      }
+      stageHtml = `
+        <div class="split-col">
+          ${renderPaneBox(st.panes[2], st.activePane === 3, st.panesContent[3], st.spin, "flex: 1 1 100%")}
+        </div>
+      `;
+    }
+    if (stageHtml !== lastStageHtml) {
+      paneStage.innerHTML = stageHtml;
+      lastStageHtml = stageHtml;
     }
 
-    const wireHtml = state.wire
-      ? `<div class="wire-pill visible"><span class="wire-tag">${esc(state.wire.tag)}</span>${esc(state.wire.text)}</div>`
-      : `<div class="wire-pill"></div>`;
-    const fullStageHtml = stageHtml + wireHtml;
-    if (fullStageHtml !== lastStageHtml) {
-      paneStage.innerHTML = fullStageHtml;
-      lastStageHtml = fullStageHtml;
+    // Animated pointer for Scene 5 divider drag
+    if (st.pointer) {
+      const stageRect = paneStage.getBoundingClientRect();
+      const bodyRect = paneStage.parentElement.getBoundingClientRect();
+      const px = (stageRect.left - bodyRect.left) + (stageRect.width * st.pointer.xPct / 100);
+      const py = stageRect.height * st.pointer.yPct / 100;
+      demoPointer.style.display = "block";
+      demoPointer.style.left = `${px}px`;
+      demoPointer.style.top = `${py}px`;
+    } else {
+      demoPointer.style.display = "none";
     }
 
     // Keycap toast
-    const toastKey = state.toast ? `${state.toast.keys.join("+")}|${state.toast.label}` : "";
+    const toastKey = st.toast ? `${st.toast.keys.join("+")}|${st.toast.label}` : "";
     if (toastKey !== lastToastKey) {
       lastToastKey = toastKey;
-      if (state.toast) {
-        const keysHtml = state.toast.keys.map(k => `<kbd>${esc(k)}</kbd>`).join("<span>+</span>");
-        keycapToast.innerHTML = `${keysHtml}<span>${esc(state.toast.label)}</span>`;
+      if (st.toast) {
+        const kHtml = st.toast.keys.map(k => `<kbd>${esc(k)}</kbd>`).join("<span>+</span>");
+        keycapToast.innerHTML = `${kHtml}<span>${esc(st.toast.label)}</span>`;
         keycapToast.classList.add("visible");
       } else {
         keycapToast.classList.remove("visible");
       }
     }
 
-    // Status bar
-    const parts = [];
-    if (blockedN > 0) parts.push(`${blockedN} blocked`);
-    if (errN > 0) parts.push(`${errN} error`);
-    if (parts.length === 0) parts.push("all clear");
-    statusSummary.textContent = `ws ${state.activeWs}  pane ${state.activePane}   ${parts.join("  ")}`;
-    prefixIndicator.style.display = state.showPrefix ? "inline-block" : "none";
+    // Mode pill & status bar
+    if (st.modePill) {
+      modeBadge.style.display = "inline-block";
+      modeBadge.dataset.mode = st.modePill.kind;
+      modeBadge.textContent = st.modePill.text;
+    } else {
+      modeBadge.style.display = "none";
+    }
 
-    // Captions
-    captionScene.textContent = state.sceneLabel;
-    captionText.textContent = state.caption;
-  }
+    if (st.modePill && st.modePill.extra) {
+      statusSummary.innerHTML = `<span class="c-bold">${esc(st.modePill.extra)}</span><span class="cursor"></span>`;
+    } else if (st.flashMsg) {
+      statusSummary.innerHTML = `<span class="flash-ok">${esc(st.flashMsg)}</span>`;
+    } else {
+      const parts = [];
+      if (blockedN > 0) parts.push(`<span class="c-amber c-bold">${blockedN} blocked</span>`);
+      if (errN > 0) parts.push(`<span class="c-red c-bold">${errN} error</span>`);
+      if (workN > 0) parts.push(`<span class="c-cyan">${workN} working</span>`);
+      if (parts.length === 0) parts.push(`<span class="c-green">all clear</span>`);
+      statusSummary.innerHTML = parts.join(" &nbsp;");
+    }
 
-  function renderPaneBox(p, focused, htmlContent, spin) {
-    const signal = p.state === "blocked" ? "blocked" : (p.state === "error" && !p.ack ? "error" : "");
-    return `
-      <div class="pane-box ${focused ? "focused" : ""}" data-pane="${p.id}" data-signal="${signal}">
-        <div class="pane-head">
-          <div class="pane-head-left">
-            <span class="pane-id-tag">p${p.id}</span>
-            <span>${esc(p.title)}</span>
-          </div>
-          <span class="pane-badge" data-state="${p.state}">${esc(badgeText(p, spin))}</span>
-        </div>
-        <div class="pane-content">${htmlContent}</div>
-      </div>
-    `;
-  }
+    if (st.modePill && st.modePill.kind === "rename") {
+      statusHint.textContent = "Enter confirm   Esc cancel";
+    } else if (st.modePill && st.modePill.kind === "copy") {
+      statusHint.textContent = "j/k scroll   PgUp/Dn   g/G   /search   y yank   q exit";
+    } else {
+      statusHint.textContent = "Alt+n attn   Alt+1..9 ws   Alt+b sidebar   ^b , rename   ^b [ scroll   ^b d detach";
+    }
 
-  function buildInteractiveRenderState(nowMs) {
-    const spin = SPINNER[Math.floor((nowMs / 100)) % SPINNER.length];
-    const p1 = liveState.panes[0], p2 = liveState.panes[1], p3 = liveState.panes[2], p4 = liveState.panes[3];
-    const panesContent = {
-      1: p1.state === "blocked"
-        ? `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux</span>\n<span class="c-green">✓</span> Updated OSC 7501 handler\n\n<span class="c-amber c-bold">Permission required</span>\n<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>\n\n<span class="c-dim">(Press y or click "Approve Claude" below)</span>`
-        : `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux</span>\n<span class="c-green">✓</span> Approved and applied migration cleanly.\n<span class="c-dim">$ </span><span class="cursor"></span>`,
-      2: `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n<span class="c-green">ok</span> listed=0 picked=15 executed=15 <span class="c-green c-bold">passed=15</span> failed=0\n<span class="c-dim">$ </span>`,
-      3: `<span class="c-dim">$</span> <span class="c-bold">terraform apply</span>\n<span class="c-red c-bold">Error:</span> updating IAM policy worker-exec\n<span class="c-red">  MalformedPolicyDocument:</span> missing Resource\n<span class="c-dim">(${p3.ack ? "acknowledged" : "unacknowledged error — focus or press Alt+n"})</span>`,
-      4: `<span class="c-blue">$ bmux ls --json</span>\n<span class="c-dim">{"Session":{"session_name":"dev","active_ws":${liveState.activeWs},"active_pane":${liveState.activePane}}}</span>\n<span class="c-dim">$ </span><span class="cursor"></span>`
-    };
-    return {
-      t: 0,
-      spin,
-      activeWs: liveState.activeWs,
-      activePane: liveState.activePane,
-      sidebarVisible: liveState.sidebarVisible,
-      showPrefix: false,
-      showSplitBottom: true,
-      sceneMode: "mux",
-      toast: nowMs < liveState.toastUntil ? liveState.toast : null,
-      wire: liveState.wire,
-      sceneLabel: "Interactive",
-      caption: "Use Alt+n (next attention), Alt+1/2 (workspaces), Alt+b (sidebar), or y (approve blocked prompt).",
-      panes: liveState.panes,
-      panesContent
-    };
+    // Telemetry strip
+    const tKey = `${st.telemetry.tag}|${st.telemetry.text}`;
+    if (tKey !== lastTelKey) {
+      lastTelKey = tKey;
+      telTag.textContent = st.telemetry.tag;
+      telSeq.textContent = st.telemetry.text;
+    }
+
+    captionScene.textContent = st.sceneLabel;
+    captionText.textContent = st.caption;
   }
 
   function showLiveToast(keys, label) {
-    liveState.toast = { keys, label };
-    liveState.toastUntil = performance.now() + 1800;
+    live.toast = { keys, label };
+    live.toastUntil = performance.now() + 1800;
   }
 
-  function handleInteractiveAction(act) {
+  function flashLive(msg) {
+    live.flashMsg = msg;
+    live.flashUntil = performance.now() + 2200;
+  }
+
+  function setInteractive(on) {
+    interactive = on;
+    btnInteractive.setAttribute("aria-pressed", String(on));
+    interactiveBar.classList.toggle("visible", on);
+    transportEl.style.opacity = on ? "0.42" : "1";
+    if (on) {
+      playing = false;
+      updateTransportUI();
+    }
+  }
+
+  function handleLiveAction(act) {
     if (!interactive) setInteractive(true);
     if (act === "attn") {
       let bestTier = 0;
-      for (const p of liveState.panes) bestTier = Math.max(bestTier, attentionRank(p));
-      if (bestTier === 0) {
-        showLiveToast(["Alt", "n"], "No panes need attention");
-        return;
-      }
-      const curIdx = liveState.panes.findIndex(p => p.id === liveState.activePane);
-      for (let step = 1; step <= liveState.panes.length; step++) {
-        const cand = liveState.panes[(curIdx + step) % liveState.panes.length];
+      for (const p of live.panes) bestTier = Math.max(bestTier, attentionRank(p));
+      if (bestTier === 0) { showLiveToast(["Alt", "n"], "All panes clear"); return; }
+      const curIdx = live.panes.findIndex(p => p.id === live.activePane);
+      for (let step = 1; step <= live.panes.length; step++) {
+        const cand = live.panes[(curIdx + step) % live.panes.length];
         if (attentionRank(cand) === bestTier) {
-          liveState.activeWs = cand.ws;
-          liveState.activePane = cand.id;
+          live.activeWs = cand.ws;
+          live.activePane = cand.id;
           if (cand.state === "error" || cand.state === "done") cand.ack = true;
           showLiveToast(["Alt", "n"], `Focused pane ${cand.id} (${cand.state})`);
-          liveState.wire = { tag: "FocusNextAttention", text: `{"Focused":{"ws_id":${cand.ws},"pane_id":${cand.id}}}` };
+          live.telemetry = { tag: "FocusNextAttention", text: `{"Focused":{"ws_id":${cand.ws},"pane_id":${cand.id}}}` };
           return;
         }
       }
     } else if (act === "approve") {
-      const p1 = liveState.panes[0];
+      const p1 = live.panes[0];
       p1.state = "done"; p1.kind = ""; p1.msg = "Migration applied"; p1.ack = true;
-      liveState.activeWs = 1; liveState.activePane = 1;
+      live.activeWs = 1; live.activePane = 1;
       showLiveToast(["y", "Enter"], "Claude approved -> done");
-      liveState.wire = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
-    } else if (act === "ws1") {
-      liveState.activeWs = 1; liveState.activePane = 1;
-      showLiveToast(["Alt", "1"], "Workspace 1: backend");
-    } else if (act === "ws2") {
-      liveState.activeWs = 2; liveState.activePane = 3; liveState.panes[2].ack = true;
-      showLiveToast(["Alt", "2"], "Workspace 2: deploy");
+      live.telemetry = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
+    } else if (act === "copy") {
+      live.copyMode = !live.copyMode;
+      live.renameActive = false;
+      if (live.copyMode) {
+        const p = live.panes.find(x => x.id === live.activePane);
+        if (p && p.scrollOff === 0) p.scrollOff = 6;
+        showLiveToast(["Ctrl+b", "["], "Copy mode (j/k scroll, y yank, q exit)");
+      } else {
+        for (const p of live.panes) p.scrollOff = 0;
+        showLiveToast(["q"], "Exited copy mode");
+      }
+    } else if (act === "rename") {
+      live.renameActive = true;
+      live.copyMode = false;
+      live.renameBuf = "";
+      showLiveToast(["Ctrl+b", ","], "Type new workspace name + Enter");
     } else if (act === "sidebar") {
-      liveState.sidebarVisible = !liveState.sidebarVisible;
-      showLiveToast(["Alt", "b"], liveState.sidebarVisible ? "Sidebar shown" : "Sidebar hidden");
+      live.sidebarVisible = !live.sidebarVisible;
+      showLiveToast(["Alt", "b"], live.sidebarVisible ? "Sidebar shown" : "Sidebar hidden");
     } else if (act === "reset") {
-      resetInteractiveState();
-      showLiveToast(["Reset"], "Restored blocked + error demo state");
+      resetLiveState();
+      showLiveToast(["Reset"], "Restored interactive demo state");
     }
   }
 
@@ -1556,47 +1711,38 @@
     btnPlay.textContent = playing ? "❚❚" : "▶";
     btnSpeed.textContent = `${SPEEDS[speedIdx]}x`;
 
-    const activeChapter = currentTime < 11 ? 0 : currentTime < 23 ? 1 : currentTime < 36 ? 2 : 3;
-    chapterBtns.forEach((b, i) => b.classList.toggle("active", i === activeChapter));
+    const ch = currentTime < 12 ? 0 : currentTime < 24 ? 1 : currentTime < 35 ? 2 : currentTime < 47 ? 3 : 4;
+    chapterBtns.forEach((b, i) => b.classList.toggle("active", i === ch));
   }
 
-  function setInteractive(on) {
-    interactive = on;
-    btnInteractive.setAttribute("aria-pressed", String(on));
-    interactiveBar.classList.toggle("visible", on);
-    transportEl.style.opacity = on ? "0.45" : "1";
-    if (on) {
-      playing = false;
-      updateTransportUI();
-    }
-  }
-
-  // Event wiring
+  // Controls wiring
   btnPlay.addEventListener("click", () => {
     if (interactive) setInteractive(false);
     if (currentTime >= DURATION - 0.05) currentTime = 0;
     playing = !playing;
     updateTransportUI();
   });
-
   btnReplay.addEventListener("click", () => {
     if (interactive) setInteractive(false);
     currentTime = 0;
     playing = true;
     updateTransportUI();
   });
-
   btnSpeed.addEventListener("click", () => {
     speedIdx = (speedIdx + 1) % SPEEDS.length;
     updateTransportUI();
   });
-
   btnInteractive.addEventListener("click", () => setInteractive(!interactive));
-
   btnCaptions.addEventListener("click", () => {
     captionsOn = !captionsOn;
     btnCaptions.setAttribute("aria-pressed", String(captionsOn));
     captionBar.classList.toggle("hidden", !captionsOn);
+  });
+  btnTheme.addEventListener("click", () => {
+    lightTheme = !lightTheme;
+    document.documentElement.dataset.theme = lightTheme ? "light" : "dark";
+    btnTheme.setAttribute("aria-pressed", String(lightTheme));
+    btnTheme.textContent = lightTheme ? "Dark theme" : "Light theme";
   });
 
   chapterBtns.forEach(btn => {
@@ -1607,45 +1753,74 @@
       updateTransportUI();
     });
   });
-
   document.querySelectorAll("[data-act]").forEach(btn => {
-    btn.addEventListener("click", () => handleInteractiveAction(btn.dataset.act));
+    btn.addEventListener("click", () => handleLiveAction(btn.dataset.act));
   });
 
-  // Click on sidebar/panes switches to interactive focus
+  // Sidebar & pane mouse interaction
   sbList.addEventListener("click", (e) => {
     const pEl = e.target.closest("[data-pane]");
     const wEl = e.target.closest("[data-ws]");
     if (pEl) {
       if (!interactive) setInteractive(true);
       const pid = Number(pEl.dataset.pane);
-      const p = liveState.panes.find(x => x.id === pid);
+      const p = live.panes.find(x => x.id === pid);
       if (p) {
-        liveState.activeWs = p.ws;
-        liveState.activePane = p.id;
+        live.activeWs = p.ws; live.activePane = p.id;
         if (p.state === "error" || p.state === "done") p.ack = true;
+        live.telemetry = { tag: "MouseClick", text: `{"FocusPane":{"pane_id":${p.id}}}` };
       }
     } else if (wEl) {
       if (!interactive) setInteractive(true);
       const wid = Number(wEl.dataset.ws);
-      liveState.activeWs = wid;
-      const first = liveState.panes.find(x => x.ws === wid);
-      if (first) liveState.activePane = first.id;
+      live.activeWs = wid;
+      const first = live.panes.find(x => x.ws === wid);
+      if (first) live.activePane = first.id;
+      live.telemetry = { tag: "MouseClick", text: `{"FocusWorkspace":{"ws_id":${wid}}}` };
     }
   });
 
-  paneStage.addEventListener("click", (e) => {
+  paneStage.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("[data-divider]")) {
+      if (!interactive) setInteractive(true);
+      draggingDivider = true;
+      paneStage.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      return;
+    }
     const box = e.target.closest(".pane-box[data-pane]");
-    if (!box) return;
-    if (!interactive) setInteractive(true);
-    const pid = Number(box.dataset.pane);
-    const p = liveState.panes.find(x => x.id === pid);
-    if (p) {
-      liveState.activeWs = p.ws;
-      liveState.activePane = p.id;
-      if (p.state === "error" || p.state === "done") p.ack = true;
+    if (box) {
+      if (!interactive) setInteractive(true);
+      const pid = Number(box.dataset.pane);
+      const p = live.panes.find(x => x.id === pid);
+      if (p) {
+        live.activeWs = p.ws; live.activePane = p.id;
+        if (p.state === "error" || p.state === "done") p.ack = true;
+      }
     }
   });
+
+  paneStage.addEventListener("pointermove", (e) => {
+    if (!draggingDivider) return;
+    const rect = paneStage.getBoundingClientRect();
+    const pct = clamp(((e.clientX - rect.left) / rect.width) * 100, 22, 78);
+    live.splitRatio = pct;
+    live.telemetry = { tag: "MouseDrag", text: `{"ResizePane":{"pane_id":1,"axis":"h","ratio":"${Math.round(pct)}/${Math.round(100 - pct)}"}}` };
+  });
+
+  paneStage.addEventListener("pointerup", () => { draggingDivider = false; });
+
+  paneStage.addEventListener("wheel", (e) => {
+    const box = e.target.closest(".pane-box[data-pane]");
+    if (!box || !interactive) return;
+    e.preventDefault();
+    const pid = Number(box.dataset.pane);
+    const p = live.panes.find(x => x.id === pid);
+    if (!p) return;
+    const delta = e.deltaY < 0 ? 3 : -3;
+    p.scrollOff = clamp(p.scrollOff + delta, 0, p.scrollTotal);
+    live.telemetry = { tag: "MouseWheel", text: `{"ScrollPane":{"pane_id":${pid},"delta":${delta}}} -> offset=${p.scrollOff}` };
+  }, { passive: false });
 
   // Timeline scrubbing
   function seekFromPointer(clientX) {
@@ -1655,30 +1830,93 @@
     currentTime = frac * DURATION;
     updateTransportUI();
   }
-
   scrubber.addEventListener("pointerdown", (e) => {
-    dragging = true;
+    draggingScrub = true;
     scrubber.setPointerCapture(e.pointerId);
     seekFromPointer(e.clientX);
   });
-  scrubber.addEventListener("pointermove", (e) => {
-    if (dragging) seekFromPointer(e.clientX);
-  });
-  scrubber.addEventListener("pointerup", () => { dragging = false; });
+  scrubber.addEventListener("pointermove", (e) => { if (draggingScrub) seekFromPointer(e.clientX); });
+  scrubber.addEventListener("pointerup", () => { draggingScrub = false; });
 
-  // Keyboard shortcuts
+  // Keyboard controls (both cinema transport and full interactive bmux shortcuts)
   window.addEventListener("keydown", (e) => {
-    if (e.altKey && (e.key === "n" || e.key === "N")) {
-      e.preventDefault(); handleInteractiveAction("attn"); return;
+    // Inline rename capture in interactive mode
+    if (interactive && live.renameActive) {
+      e.preventDefault();
+      if (e.key === "Escape") {
+        live.renameActive = false; live.renameBuf = "";
+      } else if (e.key === "Enter") {
+        const name = live.renameBuf.trim();
+        if (name) {
+          const ws = live.workspaces.find(w => w.id === live.activeWs);
+          if (ws) ws.name = name;
+          flashLive(`renamed workspace to '${name}'`);
+          live.telemetry = { tag: "RenameWorkspace", text: `{"RenameWorkspace":{"ws_id":${live.activeWs},"name":"${name}"}}` };
+        }
+        live.renameActive = false; live.renameBuf = "";
+      } else if (e.key === "Backspace") {
+        live.renameBuf = live.renameBuf.slice(0, -1);
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+        live.renameBuf += e.key;
+      }
+      return;
     }
-    if (e.altKey && e.key === "1") { e.preventDefault(); handleInteractiveAction("ws1"); return; }
-    if (e.altKey && e.key === "2") { e.preventDefault(); handleInteractiveAction("ws2"); return; }
-    if (e.altKey && (e.key === "b" || e.key === "B")) { e.preventDefault(); handleInteractiveAction("sidebar"); return; }
-    if (interactive && (e.key === "y" || e.key === "Y")) { e.preventDefault(); handleInteractiveAction("approve"); return; }
+
+    // Copy mode keys in interactive mode
+    if (interactive && live.copyMode) {
+      const p = live.panes.find(x => x.id === live.activePane);
+      if (e.key === "q" || e.key === "Escape") {
+        e.preventDefault();
+        live.copyMode = false;
+        if (p) p.scrollOff = 0;
+        showLiveToast(["q"], "Exited copy mode");
+        return;
+      }
+      if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (p) p.scrollOff = clamp(p.scrollOff + 2, 0, p.scrollTotal);
+        return;
+      }
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        if (p) p.scrollOff = clamp(p.scrollOff - 2, 0, p.scrollTotal);
+        return;
+      }
+      if (e.key === "y") {
+        e.preventDefault();
+        live.copyMode = false;
+        if (p) p.scrollOff = 0;
+        flashLive("yanked to clipboard (OSC 52)");
+        live.telemetry = { tag: "OSC 52 -> outer", text: "ESC ] 52 ; c ; <base64-viewport> ESC \\" };
+        showLiveToast(["y"], "Yanked viewport via OSC 52");
+        return;
+      }
+    }
+
+    // Ctrl+b prefix in interactive mode
+    if (interactive && e.ctrlKey && (e.key === "b" || e.key === "B")) {
+      e.preventDefault();
+      live.prefixActive = !live.prefixActive;
+      return;
+    }
+    if (interactive && live.prefixActive) {
+      e.preventDefault();
+      live.prefixActive = false;
+      if (e.key === "[") { handleLiveAction("copy"); return; }
+      if (e.key === ",") { handleLiveAction("rename"); return; }
+      if (e.key === "b") { handleLiveAction("sidebar"); return; }
+      if (e.key === "a") { handleLiveAction("attn"); return; }
+      return;
+    }
+
+    if (e.altKey && (e.key === "n" || e.key === "N")) { e.preventDefault(); handleLiveAction("attn"); return; }
+    if (e.altKey && e.key === "1") { e.preventDefault(); if (!interactive) setInteractive(true); live.activeWs = 1; live.activePane = 1; return; }
+    if (e.altKey && e.key === "2") { e.preventDefault(); if (!interactive) setInteractive(true); live.activeWs = 2; live.activePane = 3; return; }
+    if (e.altKey && (e.key === "b" || e.key === "B")) { e.preventDefault(); handleLiveAction("sidebar"); return; }
+    if (interactive && (e.key === "y" || e.key === "Y")) { e.preventDefault(); handleLiveAction("approve"); return; }
 
     if (e.code === "Space" && !e.altKey && !e.ctrlKey && !e.metaKey) {
-      e.preventDefault();
-      btnPlay.click();
+      e.preventDefault(); btnPlay.click();
     } else if (e.key === "ArrowRight") {
       if (interactive) setInteractive(false);
       currentTime = clamp(currentTime + 3, 0, DURATION);
@@ -1694,12 +1932,11 @@
     }
   });
 
-  // Main animation loop
   function tick(nowMs) {
     const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
     lastFrameMs = nowMs;
 
-    if (!interactive && playing && !dragging) {
+    if (!interactive && playing && !draggingScrub) {
       currentTime += dt * SPEEDS[speedIdx];
       if (currentTime >= DURATION) {
         currentTime = DURATION;
@@ -1708,11 +1945,8 @@
       updateTransportUI();
     }
 
-    const viewState = interactive
-      ? buildInteractiveRenderState(nowMs)
-      : evaluateTimeline(currentTime);
+    const viewState = interactive ? buildLiveViewState(nowMs) : evaluateTimeline(currentTime);
     renderView(viewState);
-
     requestAnimationFrame(tick);
   }
 
