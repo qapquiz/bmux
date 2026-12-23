@@ -53,9 +53,10 @@ priv fn frame_has_working_pane(f: RenderFrame) -> bool {
 pub fn run_attach(
     socket_path: str,
     session_name: str,
-    initial_sidebar: bool,
-) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    sidebar_override: Option<bool>,
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     std.sys.Process.ignore_sigpipe()
+    let cfg = BmuxConfig.load()
 
     match ensure_daemon_running(socket_path, session_name) {
         .Ok(()) => ()
@@ -66,7 +67,7 @@ pub fn run_attach(
     }
 
     let host_opts = terminal.HostOptions {
-        mouse: true,
+        mouse: cfg.mouse,
         kitty: true,
         probes: true,
         inline: 0u16,
@@ -95,13 +96,19 @@ pub fn run_attach(
     let sz0 = host.size()
     let cur_cols: u16 = if sz0.ws_col == 0u16 { 80u16 } else { sz0.ws_col }
     let cur_rows: u16 = if sz0.ws_row == 0u16 { 24u16 } else { sz0.ws_row }
-    let sidebar_visible = initial_sidebar
+    let sidebar_visible = match sidebar_override {
+        .Some(v) => v
+        .None => cfg.sidebar_visible
+    }
+    let sidebar_width = cfg.sidebar_width
+    let term_theme: ui.tokens.Theme = if cfg.theme == "light" { .Light } else { .Dark }
+    let pref_label = prefix_label(cfg.prefix_key)
 
-    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cur_cols, cur_rows)
-    let router = KeyRouter.new()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), term_theme, cur_cols, cur_rows)
+    let router = KeyRouter.with_prefix(cfg.prefix_key)
     let mouse_router = MouseRouter.new()
 
-    if !send_req_nonblock(sock_fd, .Attach { cols: cur_cols, rows: cur_rows, sidebar_visible }) {
+    if !send_req_nonblock(sock_fd, .Attach { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width }) {
         terminal.WakeChannel.close(move wake)
         std.os.close_quiet(std.os.from_raw(sock_fd))
         let _ = host.close()
@@ -138,7 +145,7 @@ pub fn run_attach(
                 cur_rows = nr
                 screen.fit(cur_cols, cur_rows)
                 terminal.invalidate(mut screen.grid)
-                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                 needs_redraw = true
             }
         }
@@ -222,7 +229,7 @@ pub fn run_attach(
                             cur_cols = nc
                             cur_rows = nr
                             screen.fit(cur_cols, cur_rows)
-                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                             needs_redraw = true
                         }
                         ev_guard += 1u64
@@ -267,17 +274,17 @@ pub fn run_attach(
                         }
                         .ToggleSidebar => {
                             sidebar_visible = !sidebar_visible
-                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                             needs_redraw = true
                         }
                         .Forward(data) => {
                             let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
                         }
                         .SplitHorizontal => {
-                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
                         }
                         .SplitVertical => {
-                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "v", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "v", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
                         }
                         .ClosePane => {
                             if latest_frame is .Some(f) {
@@ -287,7 +294,7 @@ pub fn run_attach(
                             }
                         }
                         .NewWorkspace => {
-                            let _ = send_req_nonblock(sock_fd, .CreateWorkspace { name: "", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                            let _ = send_req_nonblock(sock_fd, .CreateWorkspace { name: "", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
                         }
                         .NextWorkspace => {
                             let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: 1i32 })
@@ -358,6 +365,7 @@ pub fn run_attach(
                 render_frame_into_grid(
                     f,
                     router.prefix_active,
+                    pref_label,
                     router.copy_mode,
                     router.search_active,
                     router.search_buf,

@@ -1,0 +1,131 @@
+/// TOML configuration loader (`~/.config/bmux/config.toml` or `$BMUX_CONFIG`).
+namespace bmux
+
+@derive(Eq, Show)
+pub struct BmuxConfig {
+    /// Lowercase ASCII letter for `Ctrl+<prefix_key>` (default `'b'` = 98).
+    pub prefix_key: u8,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub mouse: bool,
+    pub shell: str,
+    pub theme: str,
+}
+
+pub fn BmuxConfig.defaults() -> BmuxConfig {
+    BmuxConfig {
+        prefix_key: 98u8, // 'b' (Ctrl+b)
+        sidebar_visible: true,
+        sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+        mouse: true,
+        shell: "",
+        theme: "dark",
+    }
+}
+
+/// Parses prefix strings such as `"ctrl-b"`, `"ctrl-a"`, `"C-a"`, `"^a"`, or `"a"`..`"z"`.
+pub fn parse_prefix_key(raw: str) -> Option<u8> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let letter: u8 = if s.len() == 1u64 {
+        s.byte(0u64)
+    } else if s.starts_with("^") && s.len() == 2u64 {
+        s.byte(1u64)
+    } else if (s.starts_with("C-") || s.starts_with("c-")) && s.len() == 3u64 {
+        s.byte(2u64)
+    } else if (s.starts_with("ctrl-") || s.starts_with("Ctrl-") || s.starts_with("CTRL-") || s.starts_with("ctrl+") || s.starts_with("Ctrl+")) && s.len() == 6u64 {
+        s.byte(5u64)
+    } else {
+        return .None
+    }
+    let lower = if letter >= 65u8 && letter <= 90u8 { letter + 32u8 } else { letter }
+    if lower >= 97u8 && lower <= 122u8 { .Some(lower) } else { .None }
+}
+
+pub fn prefix_label(prefix_key: u8) -> str {
+    let upper = if prefix_key >= 97u8 && prefix_key <= 122u8 { prefix_key - 32u8 } else { 66u8 }
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte('^')
+    b.push_byte(upper)
+    b.to_str() ?? "^B"
+}
+
+priv fn apply_table(mut cfg: BmuxConfig, tbl: toml.Value) {
+    if tbl.get_str("prefix") is .Some(p) {
+        if parse_prefix_key(p) is .Some(k) {
+            cfg.prefix_key = k
+        }
+    }
+    if tbl.get_bool("sidebar_visible") is .Some(v) {
+        cfg.sidebar_visible = v
+    }
+    if tbl.get_bool("sidebar") is .Some(v) {
+        cfg.sidebar_visible = v
+    }
+    if tbl.get_int("sidebar_width") is .Some(w) {
+        if w >= 16i64 && w <= 48i64 {
+            cfg.sidebar_width = w.to_u16()
+        } else if w < 16i64 && w > 0i64 {
+            cfg.sidebar_width = 16u16
+        } else if w > 48i64 {
+            cfg.sidebar_width = 48u16
+        }
+    }
+    if tbl.get_bool("mouse") is .Some(m) {
+        cfg.mouse = m
+    }
+    if tbl.get_str("shell") is .Some(sh) {
+        cfg.shell = sh
+    }
+    if tbl.get_str("theme") is .Some(th) {
+        if th == "light" || th == "dark" {
+            cfg.theme = th
+        }
+    }
+}
+
+/// Parses a TOML configuration document, supporting both root-level keys and
+/// optional `[ui]`, `[keys]`, and `[shell]` tables.
+pub fn BmuxConfig.parse_toml(src: str) -> Result<BmuxConfig, str> {
+    let doc = toml.parse(src) catch {
+        toml.Error { .. } => return .Err("malformed TOML configuration")
+    }
+    let cfg = BmuxConfig.defaults()
+    apply_table(mut cfg, doc)
+    if doc.get_table("ui") is .Some(ui_tbl) {
+        apply_table(mut cfg, ui_tbl)
+    }
+    if doc.get_table("keys") is .Some(keys_tbl) {
+        apply_table(mut cfg, keys_tbl)
+    }
+    if doc.get_table("shell") is .Some(sh_tbl) {
+        apply_table(mut cfg, sh_tbl)
+    }
+    .Ok(move cfg)
+}
+
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BMUX_CONFIG") is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return .Some("$xdg/bmux/config.toml") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return .Some("$home/.config/bmux/config.toml") }
+    }
+    .None
+}
+
+/// Loads configuration from disk if present, falling back to defaults on missing/invalid file.
+pub fn BmuxConfig.load() -> BmuxConfig needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = default_config_path() else { return BmuxConfig.defaults() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return BmuxConfig.defaults()
+        Malformed => return BmuxConfig.defaults()
+    }
+    match BmuxConfig.parse_toml(text) {
+        .Ok(cfg) => cfg
+        .Err(_) => BmuxConfig.defaults()
+    }
+}

@@ -40,12 +40,14 @@ priv struct ClientConn {
     pub view_cols: u16,
     pub view_rows: u16,
     pub sidebar_visible: bool,
+    pub sidebar_width: u16,
     pub needs_frame: bool,
 }
 
 priv struct Daemon {
     pub socket_path: str,
     pub session_name: str,
+    pub default_shell: str,
     pub listener_fd: i32,
     pub ep_fd: i32,
     pub arch: std.os.CpuArch,
@@ -357,24 +359,24 @@ priv fn convert_vt_attrs(s: vt.Style) -> u16 {
     }
 }
 
-priv fn Daemon.active_view_dims(d: Daemon) -> (u16, u16, bool) {
+priv fn Daemon.active_view_dims(d: Daemon) -> (u16, u16, bool, u16) {
     let i: u64 = 0u64
     let n = d.clients.len()
     while i < n {
         if d.clients[i].attached && !d.clients[i].closed {
-            return (d.clients[i].view_cols, d.clients[i].view_rows, d.clients[i].sidebar_visible)
+            return (d.clients[i].view_cols, d.clients[i].view_rows, d.clients[i].sidebar_visible, d.clients[i].sidebar_width)
         }
         i += 1u64
     }
-    (80u16, 24u16, false)
+    (80u16, 24u16, false, DEFAULT_SIDEBAR_WIDTH)
 }
 
 /// Resizes live PTYs and `vt.Terminal` instances in the active workspace to match the attached layout.
 priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     let .Some(ws_id) = d.model.active_ws else { return }
     let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
-    let (cols, rows, sb_vis) = d.active_view_dims()
-    let (_, stage_rect) = compute_workspace_area(cols, rows, sb_vis)
+    let (cols, rows, sb_vis, sb_w) = d.active_view_dims()
+    let (_, stage_rect) = compute_workspace_area_with(cols, rows, sb_vis, sb_w)
     let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
     let i: u64 = 0u64
     while i < layout_res.panes.len() {
@@ -456,11 +458,12 @@ priv fn Daemon.build_render_frame(
     cols: u16,
     rows: u16,
     sidebar_visible: bool,
+    desired_sb_width: u16,
 ) -> RenderFrame needs { std.sys.Process } {
     d.frame_seq += 1u64
     let seq = d.frame_seq
     let session = d.build_session_snapshot()
-    let (sb_w, stage_rect) = compute_workspace_area(cols, rows, sidebar_visible)
+    let (sb_w, stage_rect) = compute_workspace_area_with(cols, rows, sidebar_visible, desired_sb_width)
 
     let dividers: Vec<Divider> = []
     let pane_frames: Vec<WirePaneFrame> = []
@@ -515,7 +518,8 @@ priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.
                 let c = d.clients[ci].view_cols
                 let r = d.clients[ci].view_rows
                 let sb = d.clients[ci].sidebar_visible
-                let frame = d.build_render_frame(c, r, sb)
+                let sb_w = d.clients[ci].sidebar_width
+                let frame = d.build_render_frame(c, r, sb, sb_w)
                 d.clients[ci].needs_frame = false
                 d.queue_response(ci, .Frame(move frame))
                 d.flush_client(ci)
@@ -565,21 +569,24 @@ priv fn Daemon.handle_request(
             let snap = d.build_session_snapshot()
             d.queue_response(client_idx, .Session(move snap))
         }
-        .Attach { cols, rows, sidebar_visible } => {
+        .Attach { cols, rows, sidebar_visible, sidebar_width } => {
             let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
             let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
+            let eff_sb_w: u16 = if sidebar_width == 0u16 { DEFAULT_SIDEBAR_WIDTH } else { sidebar_width }
             d.clients[client_idx].attached = true
             d.clients[client_idx].view_cols = eff_c
             d.clients[client_idx].view_rows = eff_r
             d.clients[client_idx].sidebar_visible = sidebar_visible
+            d.clients[client_idx].sidebar_width = eff_sb_w
             d.clients[client_idx].needs_frame = true
 
             // Auto-create an initial workspace with a shell if the session has none yet.
             if d.model.workspaces.len() == 0u64 {
-                let (_, stage_rect) = compute_workspace_area(eff_c, eff_r, sidebar_visible)
+                let (_, stage_rect) = compute_workspace_area_with(eff_c, eff_r, sidebar_visible, eff_sb_w)
                 let inner = pane_inner_rect(stage_rect)
-                let (_, pane_id) = d.model.create_workspace("main", "", "")
-                match d.spawn_live_pane(pane_id, "", "", inner.w, inner.h) {
+                let init_cmd = d.default_shell.clone()
+                let (_, pane_id) = d.model.create_workspace("main", init_cmd, "")
+                match d.spawn_live_pane(pane_id, init_cmd, "", inner.w, inner.h) {
                     .Ok(()) => ()
                     .Err(msg) => {
                         let _ = d.model.close_pane(pane_id)
@@ -591,12 +598,14 @@ priv fn Daemon.handle_request(
             d.sync_active_layout_sizes()
             d.dirty_state = true
         }
-        .ResizeClient { cols, rows, sidebar_visible } => {
+        .ResizeClient { cols, rows, sidebar_visible, sidebar_width } => {
             let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
             let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
+            let eff_sb_w: u16 = if sidebar_width == 0u16 { DEFAULT_SIDEBAR_WIDTH } else { sidebar_width }
             d.clients[client_idx].view_cols = eff_c
             d.clients[client_idx].view_rows = eff_r
             d.clients[client_idx].sidebar_visible = sidebar_visible
+            d.clients[client_idx].sidebar_width = eff_sb_w
             d.clients[client_idx].needs_frame = true
             d.sync_active_layout_sizes()
             d.dirty_state = true
@@ -734,8 +743,8 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Error { message: "invalid focus dir '$dir'" })
                 return
             }
-            let (cols, rows, sb_vis) = d.active_view_dims()
-            let (_, stage_rect) = compute_workspace_area(cols, rows, sb_vis)
+            let (cols, rows, sb_vis, sb_w) = d.active_view_dims()
+            let (_, stage_rect) = compute_workspace_area_with(cols, rows, sb_vis, sb_w)
             let next_opt = d.model.focus_direction(stage_rect, fdir)
             if next_opt is .Some(pid) {
                 let _ = d.status.acknowledge(pid)
@@ -1162,6 +1171,7 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             view_cols: 80u16,
             view_rows: 24u16,
             sidebar_visible: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             needs_frame: false,
         })
         guard += 1u64
@@ -1299,9 +1309,11 @@ pub fn run_daemon(
     let arch = std.os.host_cpu()
     let layout = std.os.epoll_layout(arch)
 
+    let cfg = BmuxConfig.load()
     let d = Daemon {
         socket_path: socket_path.clone(),
         session_name: session_name.clone(),
+        default_shell: cfg.shell,
         listener_fd,
         ep_fd,
         arch,

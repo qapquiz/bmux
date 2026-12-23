@@ -139,7 +139,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     }
 
     let grid = terminal.new_grid(100u64, 20u64)
-    render_frame_into_grid(frame, true, false, false, "", "", 0u64, mut grid)
+    render_frame_into_grid(frame, true, "^B", false, false, "", "", 0u64, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux:dev")

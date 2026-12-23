@@ -3,6 +3,7 @@ namespace bmux
 
 @derive(Eq, Show)
 pub struct KeyRouter {
+    pub prefix_key: u8,
     pub prefix_active: bool,
     pub copy_mode: bool,
     pub search_active: bool,
@@ -10,7 +11,13 @@ pub struct KeyRouter {
 }
 
 pub fn KeyRouter.new() -> KeyRouter {
+    KeyRouter.with_prefix(98u8)
+}
+
+pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
+    let pk = if prefix_key >= 97u8 && prefix_key <= 122u8 { prefix_key } else { 98u8 }
     KeyRouter {
+        prefix_key: pk,
         prefix_active: false,
         copy_mode: false,
         search_active: false,
@@ -182,12 +189,21 @@ pub fn encode_key_bytes(code: u32, mods: u8) -> str {
     ""
 }
 
-priv fn is_ctrl_b(code: u32, mods: u8) -> bool {
+priv fn is_prefix_key(prefix_key: u8, code: u32, mods: u8) -> bool {
     let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
     let has_alt = (mods & terminal.MOD_ALT) != 0u8
     if has_alt { return false }
-    if has_ctrl && (code == 98u32 || code == 66u32 || code == 2u32) { return true }
-    code == 2u32 && mods == 0u8
+    let lo = prefix_key.to_u32()
+    let hi = (prefix_key - 32u8).to_u32()
+    let ctrl_code = (prefix_key - 96u8).to_u32()
+    if has_ctrl && (code == lo || code == hi || code == ctrl_code) { return true }
+    code == ctrl_code && mods == 0u8
+}
+
+priv fn prefix_literal_str(prefix_key: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(prefix_key - 96u8)
+    b.to_str() ?? "\x02"
 }
 
 priv fn pop_last_utf8_char(s: str) -> str {
@@ -283,10 +299,10 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 return .Noop
             }
 
-            if is_ctrl_b(code, mods) {
+            if is_prefix_key(r.prefix_key, code, mods) {
                 if r.prefix_active {
                     r.prefix_active = false
-                    return .Forward("\x02")
+                    return .Forward(prefix_literal_str(r.prefix_key))
                 }
                 r.prefix_active = true
                 return .Noop

@@ -222,19 +222,20 @@ pub fn run_cli(
     let (sock_path, sess_name) = resolve_socket_path(socket_override, session_override)
 
     if pos.len() == 0u64 {
-        return run_attach(sock_path, sess_name, true)
+        return run_attach(sock_path, sess_name, .None)
     }
 
     let cmd = pos[0].clone()
 
     if cmd == "attach" || cmd == "a" {
-        let show_sidebar = true
+        let sb_override: Option<bool> = .None
         let ai: u64 = 1u64
         while ai < pos.len() {
-            if pos[ai] == "--no-sidebar" { show_sidebar = false }
+            if pos[ai] == "--no-sidebar" { sb_override = .Some(false) }
+            if pos[ai] == "--sidebar" { sb_override = .Some(true) }
             ai += 1u64
         }
-        return run_attach(sock_path, sess_name, show_sidebar)
+        return run_attach(sock_path, sess_name, sb_override)
     }
 
     if cmd == "__daemon" {

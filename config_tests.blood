@@ -1,0 +1,46 @@
+/// Unit tests for `config.blood` TOML configuration loading.
+namespace bmux
+
+test "BmuxConfig parses flat and sectioned TOML with clamping" {
+    let src = """
+prefix = "ctrl-a"
+mouse = false
+shell = "/bin/zsh"
+
+[ui]
+sidebar_visible = false
+sidebar_width = 32
+theme = "light"
+"""
+    let cfg = match BmuxConfig.parse_toml(src) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cfg.prefix_key == 97u8 // 'a'
+    assert prefix_label(cfg.prefix_key) == "^A"
+    assert !cfg.mouse
+    assert cfg.shell == "/bin/zsh"
+    assert !cfg.sidebar_visible
+    assert cfg.sidebar_width == 32u16
+    assert cfg.theme == "light"
+}
+
+test "BmuxConfig loads from MemFs and clamps sidebar width" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/bmux.toml", "prefix = \"C-x\"\nsidebar_width = 99\n")?
+        let cfg = match BmuxConfig.parse_toml(std.sys.Fs.read_text("/cfg/bmux.toml")?) {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert cfg.prefix_key == 120u8 // 'x'
+        assert prefix_label(cfg.prefix_key) == "^X"
+        assert cfg.sidebar_width == 48u16 // clamped max
+    }
+}

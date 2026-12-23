@@ -107,11 +107,13 @@ pub enum IpcRequest {
         cols: u16,
         rows: u16,
         sidebar_visible: bool,
+        sidebar_width: u16 = 26u16,
     },
     ResizeClient {
         cols: u16,
         rows: u16,
         sidebar_visible: bool,
+        sidebar_width: u16 = 26u16,
     },
     Detach,
     CreateWorkspace {

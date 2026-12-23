@@ -51,19 +51,36 @@ pub struct LayoutResult {
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 26u16
 
-/// Computes `(effective_sidebar_width, pane_stage_rect)` given the full client screen size.
-/// Reserves 1 row at the bottom for the status bar when `total_rows >= 2`, and 1 column
-/// between the sidebar and the pane stage when the sidebar is visible.
-pub fn compute_workspace_area(total_cols: u16, total_rows: u16, sidebar_visible: bool) -> (u16, Rect) {
+/// Computes `(effective_sidebar_width, pane_stage_rect)` given client size and desired sidebar width.
+pub fn compute_workspace_area_with(
+    total_cols: u16,
+    total_rows: u16,
+    sidebar_visible: bool,
+    desired_sb_width: u16,
+) -> (u16, Rect) {
     let main_h: u16 = if total_rows >= 2u16 { total_rows - 1u16 } else { total_rows }
+    let req_w: u16 = if desired_sb_width == 0u16 {
+        DEFAULT_SIDEBAR_WIDTH
+    } else if desired_sb_width < 16u16 {
+        16u16
+    } else if desired_sb_width > 48u16 {
+        48u16
+    } else {
+        desired_sb_width
+    }
     if sidebar_visible && total_cols >= 48u16 {
-        let sb_w: u16 = if total_cols >= 64u16 { DEFAULT_SIDEBAR_WIDTH } else { 20u16 }
+        let sb_w: u16 = if total_cols >= req_w + 30u16 { req_w } else { 20u16 }
         let stage_x = sb_w + 1u16
         let stage_w = if total_cols > stage_x { total_cols - stage_x } else { 1u16 }
         (sb_w, Rect { x: stage_x, y: 0u16, w: stage_w, h: main_h })
     } else {
         (0u16, Rect { x: 0u16, y: 0u16, w: total_cols, h: main_h })
     }
+}
+
+/// Computes `(effective_sidebar_width, pane_stage_rect)` using `DEFAULT_SIDEBAR_WIDTH`.
+pub fn compute_workspace_area(total_cols: u16, total_rows: u16, sidebar_visible: bool) -> (u16, Rect) {
+    compute_workspace_area_with(total_cols, total_rows, sidebar_visible, DEFAULT_SIDEBAR_WIDTH)
 }
 
 /// Returns the inner terminal viewport rect inside a pane box (reserving 1 row for the pane header when `h >= 3`).

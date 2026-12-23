@@ -269,6 +269,7 @@ priv fn render_pane(
 priv fn render_status_bar(
     frame: RenderFrame,
     prefix_active: bool,
+    prefix_str: str,
     copy_mode: bool,
     search_active: bool,
     search_buf: str,
@@ -316,7 +317,7 @@ priv fn render_status_bar(
         }
     } else if prefix_active && col < w {
         let pref_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(122u8, 162u8, 247u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
-        col += terminal.put_str_clipped(mut grid, col, y, w - col, " ^B ", pref_st)
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, " $prefix_str ", pref_st)
     }
 
     if !flash_msg.is_empty() && col < w {
@@ -356,6 +357,7 @@ priv fn render_status_bar(
 pub fn render_frame_into_grid(
     frame: RenderFrame,
     prefix_active: bool,
+    prefix_str: str,
     copy_mode: bool,
     search_active: bool,
     search_buf: str,
@@ -396,5 +398,5 @@ pub fn render_frame_into_grid(
         pi += 1u64
     }
 
-    render_status_bar(frame, prefix_active, copy_mode, search_active, search_buf, flash_msg, mut grid)
+    render_status_bar(frame, prefix_active, prefix_str, copy_mode, search_active, search_buf, flash_msg, mut grid)
 }
