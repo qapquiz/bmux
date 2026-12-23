@@ -1,0 +1,521 @@
+/// OSC 7501 (Program Status Protocol) tracker, lifecycle manager, attention queue,
+/// and outer-terminal OSC 7501 status aggregator.
+namespace bmux
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AgentState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+pub fn AgentState.as_str(s: AgentState) -> str {
+    match s {
+        .Idle => "idle"
+        .Working => "working"
+        .Blocked => "blocked"
+        .Done => "done"
+        .Error => "error"
+    }
+}
+
+pub fn AgentState.parse(s: str) -> Option<AgentState> {
+    if s == "idle" {
+        .Some(.Idle)
+    } else if s == "working" {
+        .Some(.Working)
+    } else if s == "blocked" || s == "waiting" {
+        .Some(.Blocked)
+    } else if s == "done" {
+        .Some(.Done)
+    } else if s == "error" || s == "failed" {
+        .Some(.Error)
+    } else {
+        .None
+    }
+}
+
+/// Priority rank for aggregating multiple records within a pane or across panes.
+pub fn AgentState.rank(s: AgentState) -> u8 {
+    match s {
+        .Idle => 0u8
+        .Done => 1u8
+        .Working => 2u8
+        .Error => 3u8
+        .Blocked => 4u8
+    }
+}
+
+/// Attention priority (0 = does not need user attention).
+pub fn record_attention_rank(state: AgentState, acknowledged: bool) -> u8 {
+    match state {
+        .Blocked => 3u8
+        .Error => if acknowledged { 0u8 } else { 2u8 }
+        .Done => if acknowledged { 0u8 } else { 1u8 }
+        .Working => 0u8
+        .Idle => 0u8
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusRecord {
+    pub id: str,
+    pub state: AgentState,
+    pub kind: str,
+    pub progress: Option<u8>,
+    pub app: str,
+    pub title: str,
+    pub msg: str,
+    pub seq: u64,
+    pub acknowledged: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PaneStatusSummary {
+    pub pane_id: u64,
+    pub state: AgentState,
+    pub kind: str,
+    pub progress: Option<u8>,
+    pub app: str,
+    pub title: str,
+    pub msg: str,
+    pub needs_attention: bool,
+    pub record_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct PaneStatusBucket {
+    pub pane_id: u64,
+    pub records: Vec<StatusRecord>,
+}
+
+@derive(Eq, Show)
+pub struct StatusTracker {
+    pub next_seq: u64,
+    pub buckets: Vec<PaneStatusBucket>,
+}
+
+pub fn StatusTracker.new() -> StatusTracker {
+    StatusTracker {
+        next_seq: 1u64,
+        buckets: [],
+    }
+}
+
+priv fn StatusTracker.find_bucket(t: StatusTracker, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = t.buckets.len()
+    while i < n {
+        if t.buckets[i].pane_id == pane_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn StatusTracker.ensure_bucket(mut t: StatusTracker, pane_id: u64) -> u64 {
+    if t.find_bucket(pane_id) is .Some(idx) {
+        return idx
+    }
+    let idx = t.buckets.len()
+    t.buckets.push(PaneStatusBucket { pane_id, records: [] })
+    idx
+}
+
+pub fn StatusTracker.remove_pane(mut t: StatusTracker, pane_id: u64) {
+    if t.find_bucket(pane_id) is .Some(idx) {
+        let _ = try t.buckets.remove(idx)
+    }
+}
+
+priv fn decode_b64_text(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let bytes = std.enc.base64_decode_vec_with(raw, .Standard, .Lenient) catch {
+        Malformed => return raw.clone()
+    }
+    std.text.from_utf8(bytes) catch {
+        Malformed => raw.clone()
+    }
+}
+
+priv fn kv_value(fields: [vt.KittyKv], key: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = fields.len()
+    while i < n {
+        if fields[i].key == key {
+            return fields[i].value.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn parse_progress_opt(raw: str) -> Option<u8> {
+    if raw.is_empty() { return .None }
+    let v = std.num.parse_u64(raw) catch {
+        Malformed => return .None
+        std.Overflow => return .None
+    }
+    if v <= 100u64 { .Some(v.to_u8()) } else { .None }
+}
+
+priv fn map_vt_state(s: vt.ProgramState) -> Option<AgentState> {
+    match s {
+        .Idle => .Some(.Idle)
+        .Working => .Some(.Working)
+        .Waiting => .Some(.Blocked)
+        .Done => .Some(.Done)
+        .Failed => .Some(.Error)
+        .Clear => .None
+    }
+}
+
+priv fn upsert_record(mut records: Vec<StatusRecord>, move rec: StatusRecord) {
+    let i: u64 = 0u64
+    let n: u64 = records.len()
+    while i < n {
+        if records[i].id == rec.id {
+            records[i] = move rec
+            return
+        }
+        i += 1u64
+    }
+    records.push(move rec)
+}
+
+priv fn clear_records_by_id(mut records: Vec<StatusRecord>, id: str) {
+    if id.is_empty() {
+        records.clear()
+        return
+    }
+    let prefix = "$id/"
+    let i: u64 = records.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let rid = records[idx].id.clone()
+        if rid == id || rid.starts_with(prefix) {
+            let _ = try records.remove(idx)
+        }
+        i = idx
+    }
+}
+
+/// Applies a parsed OSC 7501 `vt.ProgramStatus` report to `pane_id`.
+/// Returns `true` if the pane's status changed.
+pub fn StatusTracker.apply_vt_report(
+    mut t: StatusTracker,
+    pane_id: u64,
+    state: vt.ProgramState,
+    fields: [vt.KittyKv],
+) -> bool {
+    let id = kv_value(fields, "id")
+    let mapped = map_vt_state(state)
+    match mapped {
+        .None => {
+            let .Some(b_idx) = t.find_bucket(pane_id) else { return false }
+            let before = t.buckets[b_idx].records.len()
+            clear_records_by_id(mut t.buckets[b_idx].records, id)
+            t.buckets[b_idx].records.len() != before
+        }
+        .Some(agent_state) => {
+            let kind = if agent_state == .Blocked { kv_value(fields, "kind") } else { "" }
+            let progress: Option<u8> = if agent_state == .Working || agent_state == .Blocked {
+                parse_progress_opt(kv_value(fields, "progress"))
+            } else {
+                .None
+            }
+            let app = kv_value(fields, "app")
+            let title = decode_b64_text(kv_value(fields, "title"))
+            let msg = decode_b64_text(kv_value(fields, "msg"))
+            let seq = t.next_seq
+            t.next_seq += 1u64
+            let b_idx = t.ensure_bucket(pane_id)
+            upsert_record(
+                mut t.buckets[b_idx].records,
+                StatusRecord {
+                    id,
+                    state: agent_state,
+                    kind,
+                    progress,
+                    app,
+                    title,
+                    msg,
+                    seq,
+                    acknowledged: false,
+                },
+            )
+            true
+        }
+    }
+}
+
+/// CLI fallback (`bmux status set`) to set or clear a pane's status directly.
+pub fn StatusTracker.set_manual(
+    mut t: StatusTracker,
+    pane_id: u64,
+    id: str,
+    state_opt: Option<AgentState>,
+    kind: str,
+    progress: Option<u8>,
+    app: str,
+    title: str,
+    msg: str,
+) -> bool {
+    match state_opt {
+        .None => {
+            let .Some(b_idx) = t.find_bucket(pane_id) else { return false }
+            let before = t.buckets[b_idx].records.len()
+            clear_records_by_id(mut t.buckets[b_idx].records, id)
+            t.buckets[b_idx].records.len() != before
+        }
+        .Some(agent_state) => {
+            let clean_kind = if agent_state == .Blocked { kind.clone() } else { "" }
+            let clean_prog: Option<u8> = if agent_state == .Working || agent_state == .Blocked {
+                match progress {
+                    .Some(p) => if p <= 100u8 { .Some(p) } else { .Some(100u8) }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let seq = t.next_seq
+            t.next_seq += 1u64
+            let b_idx = t.ensure_bucket(pane_id)
+            upsert_record(
+                mut t.buckets[b_idx].records,
+                StatusRecord {
+                    id: id.clone(),
+                    state: agent_state,
+                    kind: clean_kind,
+                    progress: clean_prog,
+                    app: app.clone(),
+                    title: title.clone(),
+                    msg: msg.clone(),
+                    seq,
+                    acknowledged: false,
+                },
+            )
+            true
+        }
+    }
+}
+
+/// Clears transient active states (`working`, `blocked`) per OSC 7501 lifetime rules
+/// when a shell prompt returns (OSC 133 PromptStart) or the child process exits.
+/// Completion states (`done`, `error`) persist until acknowledged or cleared.
+pub fn StatusTracker.clear_active_on_boundary(mut t: StatusTracker, pane_id: u64) -> bool {
+    let .Some(b_idx) = t.find_bucket(pane_id) else { return false }
+    let changed = false
+    let i: u64 = t.buckets[b_idx].records.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let st = t.buckets[b_idx].records[idx].state
+        if st == .Working || st == .Blocked {
+            let _ = try t.buckets[b_idx].records.remove(idx)
+            changed = true
+        }
+        i = idx
+    }
+    changed
+}
+
+/// Marks `done` and `error` records on `pane_id` as acknowledged (e.g., when user focuses the pane).
+pub fn StatusTracker.acknowledge(mut t: StatusTracker, pane_id: u64) -> bool {
+    let .Some(b_idx) = t.find_bucket(pane_id) else { return false }
+    let changed = false
+    let i: u64 = 0u64
+    let n: u64 = t.buckets[b_idx].records.len()
+    while i < n {
+        let st = t.buckets[b_idx].records[i].state
+        if (st == .Done || st == .Error) && !t.buckets[b_idx].records[i].acknowledged {
+            t.buckets[b_idx].records[i].acknowledged = true
+            changed = true
+        }
+        i += 1u64
+    }
+    changed
+}
+
+pub fn StatusTracker.records_for(t: StatusTracker, pane_id: u64) -> Vec<StatusRecord> {
+    let .Some(b_idx) = t.find_bucket(pane_id) else { return [] }
+    t.buckets[b_idx].records.clone()
+}
+
+/// Computes the effective display summary for `pane_id`.
+pub fn StatusTracker.summarize_pane(t: StatusTracker, pane_id: u64) -> PaneStatusSummary {
+    let empty = PaneStatusSummary {
+        pane_id,
+        state: .Idle,
+        kind: "",
+        progress: .None,
+        app: "",
+        title: "",
+        msg: "",
+        needs_attention: false,
+        record_count: 0u64,
+    }
+    let .Some(b_idx) = t.find_bucket(pane_id) else { return empty }
+    let count = t.buckets[b_idx].records.len()
+    if count == 0u64 { return empty }
+
+    let best_idx: u64 = 0u64
+    let best_rank: u8 = t.buckets[b_idx].records[0].state.rank()
+    let best_seq: u64 = t.buckets[b_idx].records[0].seq
+    let any_attention = record_attention_rank(
+        t.buckets[b_idx].records[0].state,
+        t.buckets[b_idx].records[0].acknowledged,
+    ) > 0u8
+
+    let i: u64 = 1u64
+    while i < count {
+        let rec = t.buckets[b_idx].records[i].clone()
+        let r = rec.state.rank()
+        if record_attention_rank(rec.state, rec.acknowledged) > 0u8 {
+            any_attention = true
+        }
+        if r > best_rank || (r == best_rank && rec.seq > best_seq) {
+            best_idx = i
+            best_rank = r
+            best_seq = rec.seq
+        }
+        i += 1u64
+    }
+
+    let win = t.buckets[b_idx].records[best_idx].clone()
+    PaneStatusSummary {
+        pane_id,
+        state: win.state,
+        kind: win.kind,
+        progress: win.progress,
+        app: win.app,
+        title: win.title,
+        msg: win.msg,
+        needs_attention: any_attention,
+        record_count: count,
+    }
+}
+
+priv fn StatusTracker.pane_attention_score(t: StatusTracker, pane_id: u64) -> (u8, u64) {
+    let .Some(b_idx) = t.find_bucket(pane_id) else { return (0u8, 0u64) }
+    let best_rank: u8 = 0u8
+    let best_seq: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = t.buckets[b_idx].records.len()
+    while i < n {
+        let r = record_attention_rank(
+            t.buckets[b_idx].records[i].state,
+            t.buckets[b_idx].records[i].acknowledged,
+        )
+        let sq = t.buckets[b_idx].records[i].seq
+        if r > best_rank || (r == best_rank && sq > best_seq) {
+            best_rank = r
+            best_seq = sq
+        }
+        i += 1u64
+    }
+    (best_rank, best_seq)
+}
+
+/// Picks the next pane needing attention (`blocked` > unacked `error` > unacked `done`),
+/// rotating past `current_pane` among panes of equal highest attention tier.
+pub fn StatusTracker.next_attention_pane(
+    t: StatusTracker,
+    ordered_panes: [u64],
+    current_pane: Option<u64>,
+) -> Option<u64> {
+    let n = ordered_panes.len()
+    if n == 0u64 { return .None }
+
+    let max_tier: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let (tier, _) = t.pane_attention_score(ordered_panes[i])
+        if tier > max_tier { max_tier = tier }
+        i += 1u64
+    }
+    if max_tier == 0u8 { return .None }
+
+    let start_pos: u64 = 0u64
+    if current_pane is .Some(cur) {
+        let j: u64 = 0u64
+        while j < n {
+            if ordered_panes[j] == cur {
+                start_pos = (j + 1u64) % n
+                break
+            }
+            j += 1u64
+        }
+    }
+
+    let step: u64 = 0u64
+    while step < n {
+        let idx = (start_pos + step) % n
+        let pid = ordered_panes[idx]
+        let (tier, _) = t.pane_attention_score(pid)
+        if tier == max_tier {
+            return .Some(pid)
+        }
+        step += 1u64
+    }
+    .None
+}
+
+/// Formats an aggregated OSC 7501 escape sequence to forward upward to the outer host terminal.
+pub fn StatusTracker.format_outer_osc7501(t: StatusTracker, ordered_panes: [u64]) -> str {
+    let best_opt: Option<PaneStatusSummary> = .None
+    let best_prio: u8 = 0u8
+
+    let i: u64 = 0u64
+    let n: u64 = ordered_panes.len()
+    while i < n {
+        let sum = t.summarize_pane(ordered_panes[i])
+        let prio: u8 = match sum.state {
+            .Blocked => 4u8
+            .Error => if sum.needs_attention { 3u8 } else { 0u8 }
+            .Working => 2u8
+            .Done => if sum.needs_attention { 1u8 } else { 0u8 }
+            .Idle => 0u8
+        }
+        if prio > best_prio {
+            best_prio = prio
+            best_opt = .Some(move sum)
+        }
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_byte(0x1Bu8)
+    out.push_str("]7501;")
+    match best_opt {
+        .None => {
+            out.push_str("state=clear")
+        }
+        .Some(sum) => {
+            out.push_str("state=")
+            out.push_str(sum.state.as_str())
+            if sum.state == .Blocked && !sum.kind.is_empty() {
+                out.push_str(":kind=")
+                out.push_str(sum.kind)
+            }
+            if sum.progress is .Some(p) {
+                out.push_str(":progress=")
+                out.push_u64(p.to_u64())
+            }
+            out.push_str(":app=")
+            if sum.app.is_empty() {
+                out.push_str("bmux")
+            } else {
+                out.push_str(sum.app)
+            }
+            if !sum.msg.is_empty() {
+                let encoded = std.enc.base64_str(std.bytes.of_str(sum.msg).view_of(), .Standard)
+                out.push_str(":msg=")
+                out.push_str(encoded)
+            }
+        }
+    }
+    out.push_byte(0x1Bu8)
+    out.push_byte('\\')
+    out.to_str() ?? ""
+}

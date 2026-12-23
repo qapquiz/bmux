@@ -1,0 +1,111 @@
+/// Unix-socket IPC client, socket path resolution, and auto-daemon startup.
+namespace bmux
+
+/// Resolves the target Unix socket path:
+/// 1. Explicit `socket_override` if non-empty
+/// 2. `$BMUX_SOCKET` when `session_override` is empty
+/// 3. `$XDG_RUNTIME_DIR/bmux/<session>.sock`, else `/tmp/bmux-<uid>/<session>.sock`
+pub fn resolve_socket_path(socket_override: str, session_override: str) -> (str, str) needs { std.sys.Env } {
+    let sess = if !session_override.is_empty() {
+        session_override.clone()
+    } else {
+        std.sys.Env.var("BMUX_SESSION") ?? "default"
+    }
+    if !socket_override.is_empty() {
+        return (socket_override.clone(), sess)
+    }
+    if session_override.is_empty() {
+        if std.sys.Env.var("BMUX_SOCKET") is .Some(env_sock) {
+            if !env_sock.is_empty() {
+                return (env_sock, sess)
+            }
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return ("$xdg/bmux/$sess.sock", sess)
+        }
+    }
+    let uid = std.os.current_euid() ?? 0u32
+    ("/tmp/bmux-$uid/$sess.sock", sess)
+}
+
+/// Sends one `IpcRequest` to the daemon at `socket_path` and reads one `IpcResponse`.
+pub fn ipc_call(socket_path: str, req: IpcRequest) -> Result<IpcResponse, str> needs { std.os.Libc } {
+    let fd = std.os.unix_connect(socket_path) catch {
+        std.os.Errno { code } => return .Err("cannot connect to bmux daemon at $socket_path (errno $code)")
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer std.os.close_quiet(std.os.from_raw(raw_fd))
+
+    let frame = encode_request_frame(req)
+    std.os.write_raw_all(raw_fd, frame.view_of()) catch {
+        std.os.Errno { code } => return .Err("failed writing IPC request (errno $code)")
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch: [u8; 4096] = [0u8; 4096]
+    while true {
+        if take_line_frame(mut in_buf) is .Some(line) {
+            let resp = decode_response_line(line.view_of()) catch {
+                std.json.Bad { .. } => return .Err("malformed JSON response from daemon")
+            }
+            return .Ok(move resp)
+        }
+        let n = std.os.Libc.read(raw_fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Err("failed reading IPC response (errno $code)")
+            }
+        }
+        if n <= 0i64 {
+            return .Err("daemon closed connection before replying")
+        }
+        in_buf.push_bytes(scratch[0u64..n.to_u64()])
+        if in_buf.len() > MAX_IPC_FRAME_BYTES {
+            return .Err("IPC response exceeded size limit")
+        }
+    }
+    .Err("unreachable")
+}
+
+pub fn daemon_is_alive(socket_path: str) -> bool needs { std.os.Libc } {
+    match ipc_call(socket_path, .Ping) {
+        .Ok(resp) => resp is .Pong { .. }
+        .Err(_) => false
+    }
+}
+
+/// Ensures a daemon is listening on `socket_path`, spawning `bmux __daemon` detached if needed.
+pub fn ensure_daemon_running(
+    socket_path: str,
+    session_name: str,
+) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if daemon_is_alive(socket_path) {
+        return .Ok(())
+    }
+    let self_bin = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return .Err("cannot determine bmux executable path")
+    }
+    let argv: Vec<str> = [
+        self_bin.clone(),
+        "__daemon",
+        "--socket",
+        socket_path.clone(),
+        "--session",
+        session_name.clone(),
+    ]
+    let _ = spawn_detached_process(self_bin, argv) catch {
+        std.os.Errno { code } => return .Err("failed to spawn daemon (errno $code)")
+    }
+
+    let tries: u64 = 0u64
+    while tries < 100u64 {
+        if daemon_is_alive(socket_path) {
+            return .Ok(())
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        tries += 1u64
+    }
+    .Err("timed out waiting for bmux daemon on $socket_path")
+}

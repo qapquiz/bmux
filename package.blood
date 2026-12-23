@@ -1,0 +1,24 @@
+Package {
+    name: "bmux"
+    version: "0.0.1"
+    entry: "bmux.main"
+    ffi: Ffi {
+        symbols: [
+            "posix_openpt",
+            "grantpt",
+            "unlockpt",
+            "ptsname_r",
+            "ioctl",
+            "fork",
+            "setsid",
+            "dup2",
+            "close",
+            "chdir",
+            "chmod",
+        ]
+    }
+    deps: [
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

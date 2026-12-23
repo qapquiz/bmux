@@ -1,0 +1,1724 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bmux — Agent-aware terminal multiplexer</title>
+<style>
+  :root {
+    --studio: #131822;
+    --studio-edge: #1b2230;
+    --term-bg: #171e2b;
+    --term-pane: #151b26;
+    --sidebar-bg: #1b2333;
+    --chrome-bg: #20293b;
+    --border: #2b374c;
+    --border-soft: #232d40;
+    --ink: #e6eef9;
+    --ink-dim: #8ea1bc;
+    --ink-faint: #5c6e89;
+    --blocked: #f0a830;
+    --blocked-bg: rgba(240, 168, 48, 0.14);
+    --error: #e85d6b;
+    --error-bg: rgba(232, 93, 107, 0.14);
+    --working: #4bc2c5;
+    --working-bg: rgba(75, 194, 197, 0.13);
+    --done: #56c288;
+    --done-bg: rgba(86, 194, 136, 0.13);
+    --focus: #7aa2f7;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--studio);
+    color: var(--ink);
+    font-family: var(--sans);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 24px 28px;
+  }
+
+  .stage-shell {
+    width: 100%;
+    max-width: 1120px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Quiet top bar */
+  .topbar {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .brand p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--ink-dim);
+  }
+
+  .mode-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--chrome-bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .btn:hover {
+    border-color: #415270;
+    background: #253045;
+  }
+
+  .btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .btn[aria-pressed="true"] {
+    background: rgba(122, 162, 247, 0.16);
+    border-color: var(--focus);
+    color: #dce8ff;
+  }
+
+  /* Cinema viewport frame */
+  .cinema-frame {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9.4;
+    min-height: 490px;
+    background: var(--term-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 60px rgba(4, 7, 13, 0.55);
+  }
+
+  /* Outer host terminal chrome (Ghostty/Contour receiving forwarded OSC 7501) */
+  .window-bar {
+    height: 36px;
+    background: var(--chrome-bg);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    flex-shrink: 0;
+    gap: 12px;
+  }
+
+  .traffic {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: #33415a;
+  }
+
+  .window-title {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-dim);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .outer-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 2px 9px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--ink-dim);
+    transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+  }
+
+  .outer-badge[data-state="blocked"] {
+    background: var(--blocked-bg);
+    border-color: rgba(240, 168, 48, 0.55);
+    color: var(--blocked);
+  }
+
+  .outer-badge[data-state="error"] {
+    background: var(--error-bg);
+    border-color: rgba(232, 93, 107, 0.55);
+    color: var(--error);
+  }
+
+  .outer-badge[data-state="working"] {
+    background: var(--working-bg);
+    border-color: rgba(75, 194, 197, 0.5);
+    color: var(--working);
+  }
+
+  .outer-badge[data-state="done"] {
+    background: var(--done-bg);
+    border-color: rgba(86, 194, 136, 0.5);
+    color: var(--done);
+  }
+
+  .outer-hint {
+    font-size: 11px;
+    color: var(--ink-faint);
+    white-space: nowrap;
+  }
+
+  /* Main multiplexer area */
+  .mux-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+  }
+
+  /* Left sidebar */
+  .sidebar {
+    width: 248px;
+    flex-shrink: 0;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow: hidden;
+    transition: width 180ms ease, border-color 180ms ease;
+  }
+
+  .sidebar.collapsed {
+    width: 0;
+    border-right-color: transparent;
+  }
+
+  .sb-header {
+    padding: 10px 12px 8px;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--ink-dim);
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .sb-session {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .sb-list {
+    padding: 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    flex: 1;
+  }
+
+  .ws-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .ws-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    border-radius: 5px;
+    color: var(--ink-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .ws-row.active {
+    background: rgba(122, 162, 247, 0.12);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .ws-idx {
+    color: var(--ink-faint);
+    margin-right: 6px;
+  }
+
+  .pane-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px 8px 5px 16px;
+    border-radius: 5px;
+    border-left: 2px solid transparent;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .pane-item.active {
+    background: rgba(255, 255, 255, 0.05);
+    border-left-color: var(--focus);
+  }
+
+  .pane-item[data-attn="blocked"] {
+    border-left-color: var(--blocked);
+    background: rgba(240, 168, 48, 0.07);
+  }
+
+  .pane-item[data-attn="error"] {
+    border-left-color: var(--error);
+    background: rgba(232, 93, 107, 0.07);
+  }
+
+  .pane-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pane-label {
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pane-badge {
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .pane-badge[data-state="idle"] { color: var(--ink-faint); }
+  .pane-badge[data-state="working"] { color: var(--working); background: var(--working-bg); }
+  .pane-badge[data-state="blocked"] { color: var(--blocked); background: var(--blocked-bg); font-weight: 600; }
+  .pane-badge[data-state="error"] { color: var(--error); background: var(--error-bg); font-weight: 600; }
+  .pane-badge[data-state="done"] { color: var(--done); background: var(--done-bg); }
+
+  .pane-msg {
+    font-size: 11px;
+    color: var(--ink-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .prog-track {
+    height: 3px;
+    background: #253146;
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: 3px;
+  }
+
+  .prog-fill {
+    height: 100%;
+    background: var(--working);
+    border-radius: 2px;
+  }
+
+  .sb-footer {
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-soft);
+    font-size: 11px;
+    color: var(--ink-faint);
+    line-height: 1.5;
+  }
+
+  /* Right pane compositor */
+  .pane-stage {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--term-pane);
+    position: relative;
+  }
+
+  .split-row {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .split-col {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .pane-box {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-soft);
+    background: var(--term-pane);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .pane-box.focused {
+    border-color: var(--focus);
+    box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.25);
+  }
+
+  .pane-box[data-signal="blocked"] {
+    border-color: var(--blocked);
+    box-shadow: inset 0 0 0 1px rgba(240, 168, 48, 0.35);
+  }
+
+  .pane-box[data-signal="error"] {
+    border-color: var(--error);
+    box-shadow: inset 0 0 0 1px rgba(232, 93, 107, 0.3);
+  }
+
+  .pane-head {
+    height: 24px;
+    padding: 0 10px;
+    background: #1a2231;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-dim);
+    flex-shrink: 0;
+    gap: 8px;
+  }
+
+  .pane-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .pane-id-tag {
+    color: var(--ink-faint);
+  }
+
+  .pane-box.focused .pane-head {
+    background: #1f2a3e;
+    color: var(--ink);
+  }
+
+  .pane-content {
+    flex: 1;
+    min-height: 0;
+    padding: 9px 11px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: hidden;
+    color: #d6e2f2;
+  }
+
+  .c-dim { color: var(--ink-faint); }
+  .c-muted { color: var(--ink-dim); }
+  .c-cyan { color: var(--working); }
+  .c-green { color: var(--done); }
+  .c-amber { color: var(--blocked); }
+  .c-red { color: var(--error); }
+  .c-blue { color: var(--focus); }
+  .c-bold { font-weight: 600; color: var(--ink); }
+
+  .cursor {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    background: var(--focus);
+    vertical-align: -2px;
+    margin-left: 1px;
+  }
+
+  /* OSC 7501 wire packet pill floating cleanly inside stage bottom-right */
+  .wire-pill {
+    position: absolute;
+    right: 12px;
+    bottom: 10px;
+    max-width: calc(100% - 24px);
+    background: rgba(19, 25, 36, 0.94);
+    border: 1px solid #354764;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-dim);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 150ms ease, transform 150ms ease;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .wire-pill.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .wire-pill .wire-tag {
+    color: var(--working);
+    font-weight: 600;
+    margin-right: 7px;
+  }
+
+  /* Keycap overlay for user actions during demo */
+  .keycap-toast {
+    position: absolute;
+    left: 50%;
+    top: 14px;
+    transform: translateX(-50%) translateY(-4px);
+    background: rgba(20, 26, 38, 0.95);
+    border: 1px solid #425677;
+    border-radius: 7px;
+    padding: 6px 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--ink);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease, transform 150ms ease;
+    z-index: 5;
+  }
+
+  .keycap-toast.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  kbd {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #273349;
+    border: 1px solid #405272;
+    color: var(--ink);
+  }
+
+  /* Bottom multiplexer status bar */
+  .mux-statusbar {
+    height: 26px;
+    background: #111620;
+    border-top: 1px solid var(--border);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-dim);
+    flex-shrink: 0;
+    gap: 12px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .sb-left, .sb-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .pill-session {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .pill-prefix {
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: rgba(122, 162, 247, 0.2);
+    color: var(--focus);
+    font-weight: 600;
+  }
+
+  /* Architecture view inside Scene 4 right pane */
+  .arch-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .arch-box {
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 7px 10px;
+    background: #1a2232;
+  }
+
+  .arch-box.highlight {
+    border-color: rgba(75, 194, 197, 0.55);
+    background: rgba(75, 194, 197, 0.08);
+  }
+
+  .arch-title {
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 2px;
+  }
+
+  .arch-sub {
+    font-size: 11px;
+    color: var(--ink-dim);
+  }
+
+  .arch-arrow {
+    text-align: center;
+    color: var(--ink-faint);
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  /* Caption strip */
+  .caption-bar {
+    min-height: 38px;
+    padding: 8px 14px;
+    background: var(--studio-edge);
+    border: 1px solid var(--border-soft);
+    border-radius: 7px;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .caption-bar.hidden {
+    display: none;
+  }
+
+  .caption-scene {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--working);
+    flex-shrink: 0;
+  }
+
+  .caption-text {
+    flex: 1;
+    color: #dbe6f5;
+  }
+
+  /* Video player transport bar */
+  .transport {
+    background: var(--studio-edge);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .transport-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .play-btn {
+    width: 34px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--chrome-bg);
+    color: var(--ink);
+    cursor: pointer;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .play-btn:hover { background: #263248; }
+
+  .time-readout {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-dim);
+    min-width: 82px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scrubber-wrap {
+    flex: 1;
+    position: relative;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  .scrubber-track {
+    width: 100%;
+    height: 5px;
+    background: #273349;
+    border-radius: 3px;
+    position: relative;
+    overflow: visible;
+  }
+
+  .scrubber-fill {
+    height: 100%;
+    background: var(--focus);
+    border-radius: 3px;
+    width: 0%;
+    pointer-events: none;
+  }
+
+  .scrubber-thumb {
+    position: absolute;
+    top: 50%;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--ink);
+    border: 2px solid var(--focus);
+    transform: translate(-50%, -50%);
+    left: 0%;
+    pointer-events: none;
+  }
+
+  .chapter-tick {
+    position: absolute;
+    top: -3px;
+    width: 2px;
+    height: 11px;
+    background: var(--studio);
+    pointer-events: none;
+  }
+
+  .chapters {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .chapter-btn {
+    text-align: left;
+    border: 1px solid var(--border-soft);
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--ink-dim);
+    border-radius: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+    font-family: var(--sans);
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  }
+
+  .chapter-btn:hover {
+    border-color: #3c4d6b;
+    color: var(--ink);
+  }
+
+  .chapter-btn.active {
+    border-color: var(--focus);
+    background: rgba(122, 162, 247, 0.12);
+    color: var(--ink);
+  }
+
+  .chapter-time {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-faint);
+  }
+
+  /* Interactive sandbox banner */
+  .interactive-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-radius: 7px;
+    background: rgba(122, 162, 247, 0.1);
+    border: 1px solid rgba(122, 162, 247, 0.35);
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+
+  .interactive-bar.visible {
+    display: flex;
+  }
+
+  .action-chips {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 820px) {
+    .cinema-frame { aspect-ratio: auto; min-height: 540px; }
+    .sidebar { width: 185px; }
+    .chapters { grid-template-columns: repeat(2, 1fr); }
+    .outer-hint { display: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="stage-shell">
+  <header class="topbar">
+    <div class="brand">
+      <h1>bmux</h1>
+      <p>Agent-aware terminal multiplexer in Blood with native OSC 7501 status</p>
+    </div>
+    <div class="mode-controls">
+      <button id="btnInteractive" class="btn" aria-pressed="false" title="Switch between video demo and live interactive controls (I)">Try controls</button>
+      <button id="btnCaptions" class="btn" aria-pressed="true" title="Toggle captions (C)">Captions</button>
+    </div>
+  </header>
+
+  <main class="cinema-frame" aria-label="bmux demo viewport">
+    <div class="window-bar">
+      <div class="traffic" aria-hidden="true">
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+      </div>
+      <div class="window-title">
+        <span>ghostty — bmux</span>
+        <span id="outerBadge" class="outer-badge" data-state="working">working 42%</span>
+      </div>
+      <div class="outer-hint" id="outerHint">outer OSC 7501 forwarded</div>
+    </div>
+
+    <div class="mux-body">
+      <aside id="sidebar" class="sidebar" aria-label="Workspaces and panes">
+        <div class="sb-header">
+          <span class="sb-session">session: dev</span>
+          <span id="sbAttnCount">0 waiting</span>
+        </div>
+        <div id="sbList" class="sb-list"></div>
+        <div class="sb-footer">
+          <div><kbd>Alt+n</kbd> next attention</div>
+          <div><kbd>Alt+1..2</kbd> workspace &nbsp;<kbd>Alt+b</kbd> sidebar</div>
+        </div>
+      </aside>
+
+      <section id="paneStage" class="pane-stage" aria-label="Terminal panes"></section>
+
+      <div id="keycapToast" class="keycap-toast" aria-live="polite"></div>
+    </div>
+
+    <div class="mux-statusbar">
+      <div class="sb-left">
+        <span class="pill-session">bmux:dev</span>
+        <span id="statusSummary">2 workspaces  4 panes</span>
+        <span id="prefixIndicator" class="pill-prefix" style="display:none">^B</span>
+      </div>
+      <div class="sb-right">
+        <span id="statusRight">prefix Ctrl+b   Alt+h/j/k/l focus   Alt+n attention</span>
+      </div>
+    </div>
+  </main>
+
+  <div id="captionBar" class="caption-bar" aria-live="polite">
+    <span id="captionScene" class="caption-scene">01 / OSC 7501</span>
+    <span id="captionText" class="caption-text"></span>
+  </div>
+
+  <div id="interactiveBar" class="interactive-bar">
+    <span>Interactive mode: click any pane/workspace, or trigger actions directly.</span>
+    <div class="action-chips">
+      <button class="btn" data-act="attn">Alt+n Next attention</button>
+      <button class="btn" data-act="approve">Approve Claude (y)</button>
+      <button class="btn" data-act="ws1">Alt+1 backend</button>
+      <button class="btn" data-act="ws2">Alt+2 deploy</button>
+      <button class="btn" data-act="sidebar">Alt+b Sidebar</button>
+      <button class="btn" data-act="reset">Reset demo state</button>
+    </div>
+  </div>
+
+  <div id="transport" class="transport">
+    <div class="transport-row">
+      <button id="btnPlay" class="play-btn" aria-label="Play or pause (Space)">❚❚</button>
+      <span id="timeReadout" class="time-readout">0:00 / 0:48</span>
+      <div id="scrubber" class="scrubber-wrap" role="slider" aria-label="Demo timeline" aria-valuemin="0" aria-valuemax="48" aria-valuenow="0" tabindex="0">
+        <div class="scrubber-track">
+          <div id="scrubberFill" class="scrubber-fill"></div>
+          <div id="scrubberThumb" class="scrubber-thumb"></div>
+          <span class="chapter-tick" style="left:22.9%"></span>
+          <span class="chapter-tick" style="left:47.9%"></span>
+          <span class="chapter-tick" style="left:75.0%"></span>
+        </div>
+      </div>
+      <button id="btnSpeed" class="btn" title="Playback speed">1x</button>
+      <button id="btnReplay" class="btn" title="Restart from 0:00">Replay</button>
+    </div>
+    <div class="chapters">
+      <button class="chapter-btn" data-seek="0"><span>1. Live OSC 7501</span><span class="chapter-time">0:00</span></button>
+      <button class="chapter-btn" data-seek="11"><span>2. Attention jump</span><span class="chapter-time">0:11</span></button>
+      <button class="chapter-btn" data-seek="23"><span>3. CLI &amp; JSON wait</span><span class="chapter-time">0:23</span></button>
+      <button class="chapter-btn" data-seek="36"><span>4. Blood architecture</span><span class="chapter-time">0:36</span></button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const DURATION = 48.0;
+  const SPEEDS = [1, 1.5, 2, 0.75];
+  const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+  // DOM refs
+  const sbList = document.getElementById("sbList");
+  const sbAttnCount = document.getElementById("sbAttnCount");
+  const sidebarEl = document.getElementById("sidebar");
+  const paneStage = document.getElementById("paneStage");
+  const outerBadge = document.getElementById("outerBadge");
+  const outerHint = document.getElementById("outerHint");
+  const keycapToast = document.getElementById("keycapToast");
+  const statusSummary = document.getElementById("statusSummary");
+  const prefixIndicator = document.getElementById("prefixIndicator");
+  const captionBar = document.getElementById("captionBar");
+  const captionScene = document.getElementById("captionScene");
+  const captionText = document.getElementById("captionText");
+  const btnPlay = document.getElementById("btnPlay");
+  const btnSpeed = document.getElementById("btnSpeed");
+  const btnReplay = document.getElementById("btnReplay");
+  const btnInteractive = document.getElementById("btnInteractive");
+  const btnCaptions = document.getElementById("btnCaptions");
+  const interactiveBar = document.getElementById("interactiveBar");
+  const transportEl = document.getElementById("transport");
+  const timeReadout = document.getElementById("timeReadout");
+  const scrubber = document.getElementById("scrubber");
+  const scrubberFill = document.getElementById("scrubberFill");
+  const scrubberThumb = document.getElementById("scrubberThumb");
+  const chapterBtns = Array.from(document.querySelectorAll(".chapter-btn"));
+
+  let playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let currentTime = 0;
+  let speedIdx = 0;
+  let interactive = false;
+  let captionsOn = true;
+  let lastFrameMs = performance.now();
+  let dragging = false;
+  let lastSbHtml = "";
+  let lastStageHtml = "";
+  let lastToastKey = "";
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function fmtTime(sec) {
+    const s = Math.floor(clamp(sec, 0, DURATION));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r < 10 ? "0" : ""}${r}`;
+  }
+  function typeSlice(text, start, end, t) {
+    if (t <= start) return "";
+    if (t >= end) return text;
+    const ratio = (t - start) / (end - start);
+    return text.slice(0, Math.floor(text.length * ratio));
+  }
+
+  // Deterministic state synthesizer for any video timestamp t in [0, DURATION]
+  function evaluateTimeline(t) {
+    const spin = SPINNER[Math.floor(t * 10) % SPINNER.length];
+
+    // Base panes across 2 workspaces
+    const p1 = { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "working", kind: "", progress: null, msg: "Editing token.blood", ack: false };
+    const p2 = { id: 2, ws: 1, app: "blood", title: "blood test", state: "working", kind: "", progress: 22, msg: "Running 15 tests", ack: false };
+    const p3 = { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "working", kind: "", progress: 40, msg: "Planning 4 resources", ack: false };
+    const p4 = { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "", ack: false };
+
+    let activeWs = 1;
+    let activePane = 2;
+    let sidebarVisible = true;
+    let showPrefix = false;
+    let showSplitBottom = false;
+    let sceneMode = "mux"; // "mux" | "arch"
+    let toast = null; // { keys: [...], label: "" }
+    let wire = null;  // { tag: "OSC 7501", text: "..." }
+    let sceneLabel = "01 / Live OSC 7501";
+    let caption = "Agents emit structured OSC 7501 status directly through their PTY. No regex scraping or fragile title hacks.";
+
+    // --- SCENE 1: 0..11s ---
+    if (t < 11) {
+      const prog2 = Math.round(clamp(18 + (t / 7.2) * 82, 18, 100));
+      if (t < 7.2) {
+        p2.progress = prog2;
+        p2.msg = `Running tests (${prog2}%)`;
+      } else {
+        p2.state = "done";
+        p2.progress = null;
+        p2.msg = "15 passed, 0 failed";
+        p2.ack = true;
+      }
+
+      if (t >= 1.2 && t < 5.0) {
+        wire = {
+          tag: "OSC 7501 <- pane 2",
+          text: `ESC ] 7501 ; state=working:progress=${prog2}:app=blood ESC \\`
+        };
+      }
+
+      if (t >= 5.5) {
+        p1.state = "blocked";
+        p1.kind = "permission";
+        p1.msg = "Approve deploy to prod?";
+        caption = "When Claude hits a permission prompt, OSC 7501 flags pane 1 amber and forwards the badge up to the host terminal.";
+        if (t < 10.6) {
+          wire = {
+            tag: "OSC 7501 <- pane 1",
+            text: "ESC ] 7501 ; state=blocked:kind=permission:app=claude:msg=QXBwcm92ZSBkZXBsb3kgdG8gcHJvZD8= ESC \\"
+          };
+        }
+      }
+
+      if (t >= 8.5) {
+        p3.state = "error";
+        p3.progress = null;
+        p3.msg = "IAM policy mismatch (exit 1)";
+      }
+    }
+    // --- SCENE 2: 11..23s ---
+    else if (t < 23) {
+      sceneLabel = "02 / Attention queue";
+      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
+      p3.state = "error"; p3.progress = null; p3.msg = "IAM policy mismatch (exit 1)";
+      p1.state = "blocked"; p1.kind = "permission"; p1.msg = "Approve deploy to prod?";
+
+      if (t < 12.2) {
+        activeWs = 1; activePane = 2;
+        caption = "Two panes need attention across different workspaces. Blocked permissions always outrank background errors.";
+      } else if (t < 15.6) {
+        activeWs = 1; activePane = 1;
+        if (t < 14.0) toast = { keys: ["Alt", "n"], label: "Jump to next attention (blocked)" };
+        caption = "Pressing Alt+n jumps straight to the highest-priority blocked pane so you can unblock the agent immediately.";
+      } else if (t < 19.2) {
+        activeWs = 1; activePane = 1;
+        const pct = Math.round(clamp(((t - 15.6) / 3.2) * 100, 15, 100));
+        if (t < 17.0) toast = { keys: ["y", "Enter"], label: "Approve permission" };
+        if (t < 18.8) {
+          p1.state = "working"; p1.kind = ""; p1.progress = pct; p1.msg = "Applying migration...";
+          wire = { tag: "OSC 7501 <- pane 1", text: `ESC ] 7501 ; state=working:progress=${pct}:app=claude ESC \\` };
+        } else {
+          p1.state = "done"; p1.kind = ""; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
+          wire = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
+        }
+        caption = "Once approved, Claude streams progress back through OSC 7501 and settles into done.";
+      } else {
+        p1.state = "done"; p1.kind = ""; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
+        activeWs = 2; activePane = 3;
+        p3.ack = true;
+        if (t < 21.4) toast = { keys: ["Alt", "n"], label: "Jump across workspace -> deploy (error)" };
+        caption = "Pressing Alt+n again switches directly to workspace 2 and acknowledges the terraform error.";
+      }
+    }
+    // --- SCENE 3: 23..36s ---
+    else if (t < 36) {
+      sceneLabel = "03 / CLI & JSON control";
+      p1.state = "done"; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
+      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
+      p3.state = "error"; p3.progress = null; p3.msg = "IAM policy mismatch"; p3.ack = true;
+      activeWs = 2;
+      activePane = 4;
+      showSplitBottom = t >= 24.4;
+
+      if (t >= 23.2 && t < 24.4) {
+        showPrefix = true;
+        toast = { keys: ["Ctrl+b", "-"], label: "Vertical split (prefix mode)" };
+        caption = "Ctrl+b opens prefix commands for splits, layouts, and detach — without colliding with apps inside panes.";
+      } else if (t < 30.5) {
+        p4.state = "working"; p4.msg = "Querying daemon JSON API";
+        caption = "Every pane receives BMUX_SOCKET, BMUX_SESSION, and BMUX_PANE so agents can inspect and drive sibling panes.";
+      } else {
+        if (t < 33.4) {
+          p3.state = "working"; p3.progress = Math.round(clamp(((t - 30.5) / 2.8) * 100, 10, 100)); p3.msg = "Re-running apply";
+          p4.state = "working"; p4.msg = "Waiting for pane 3...";
+          wire = { tag: "Unix IPC", text: '{"WaitStatus":{"pane_id":3,"states":["done","error"],"timeout_ms":30000}}' };
+          caption = "bmux wait blocks on the epoll daemon until a target pane reaches done, blocked, or error — zero polling loops.";
+        } else {
+          p3.state = "done"; p3.progress = null; p3.msg = "Apply complete (4 added)"; p3.ack = false;
+          p4.state = "done"; p4.msg = "Wait resolved (exit 0)"; p4.ack = true;
+          wire = { tag: "Unix IPC", text: '{"WaitResult":{"pane_id":3,"matched":true,"summary":{"state":"Done"}}}' };
+          caption = "The moment OSC 7501 reports done, bmux wait wakes immediately with structured JSON.";
+        }
+      }
+    }
+    // --- SCENE 4: 36..48s ---
+    else {
+      sceneLabel = "04 / Blood architecture";
+      sceneMode = "arch";
+      p1.state = "done"; p1.progress = null; p1.msg = "Migration applied"; p1.ack = true;
+      p2.state = "done"; p2.progress = null; p2.msg = "15 passed, 0 failed"; p2.ack = true;
+      p3.state = "done"; p3.progress = null; p3.msg = "Apply complete"; p3.ack = true;
+      p4.state = "idle"; p4.msg = "Ready";
+      activeWs = 1;
+      activePane = 1;
+      if (t < 41.5) {
+        wire = { tag: "OSC 7501 query", text: "ESC ] 7501 ; ?:states=idle,working,done,blocked,error:kinds=permission,question,auth ESC \\" };
+        caption = "bmux replies to OSC 7501 capability queries automatically and clears active states on OSC 133 prompt return.";
+      } else {
+        caption = "Built in Blood with a zero-C POSIX PTY, SIMD pkg/vt emulator, and epoll Unix daemon. Click Try controls to explore.";
+      }
+    }
+
+    const panes = [p1, p2, p3, p4];
+    const panesContent = buildPaneContent(t, spin, p1, p2, p3, p4);
+
+    return {
+      t, spin, activeWs, activePane, sidebarVisible, showPrefix, showSplitBottom,
+      sceneMode, toast, wire, sceneLabel, caption, panes, panesContent
+    };
+  }
+
+  function buildPaneContent(t, spin, p1, p2, p3, p4) {
+    // Pane 1: Claude agent
+    let c1 = `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux (main)</span>\n`;
+    c1 += `<span class="c-dim">▸ Reading status.blood, daemon.blood</span>\n`;
+    c1 += `<span class="c-green">✓</span> Updated OSC 7501 handler &amp; unit tests\n`;
+    if (t >= 5.5 && t < 15.6) {
+      c1 += `\n<span class="c-amber c-bold">Permission required</span>\n`;
+      c1 += `<span class="c-amber">│</span> Run <span class="c-bold">./scripts/deploy-staging.sh --apply</span>\n`;
+      c1 += `<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>`;
+    } else if (t >= 15.6 && t < 18.8) {
+      c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> <span class="c-bold">y</span>\n`;
+      c1 += `<span class="c-cyan">${spin}</span> Applying database migration (${p1.progress || 50}%)...\n`;
+      c1 += `<span class="c-dim">  + 0042_agent_audit_log.sql</span>`;
+    } else if (t >= 18.8) {
+      c1 += `\n<span class="c-dim">Approve deploy to prod? [y/N]</span> y\n`;
+      c1 += `<span class="c-green">✓</span> Migration applied cleanly in 1.8s\n`;
+      c1 += `<span class="c-dim">$ </span><span class="cursor"></span>`;
+    } else {
+      c1 += `<span class="c-cyan">${spin}</span> Refactoring token parser in <span class="c-bold">token.blood</span>...`;
+    }
+
+    // Pane 2: blood test
+    let c2 = `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n`;
+    c2 += `<span class="c-dim">query-v2 test scope=workspace</span>\n`;
+    if (p2.state === "working") {
+      const doneCount = Math.min(14, Math.floor(((p2.progress || 20) / 100) * 15));
+      c2 += `<span class="c-cyan">${spin}</span> executing ${doneCount}/15 tests...\n`;
+      c2 += `<span class="c-green">  pass</span> layout.horizontal and vertical splits\n`;
+      c2 += `<span class="c-green">  pass</span> status.OSC 133 prompt boundary\n`;
+      c2 += `<span class="c-green">  pass</span> pty.streams OSC 7501 into vt.Terminal`;
+    } else {
+      c2 += `<span class="c-green">ok</span> listed=0 picked=15 executed=15 <span class="c-green c-bold">passed=15</span> failed=0\n`;
+      c2 += `<span class="c-dim">   cached=9  elapsed=0.41s</span>\n\n`;
+      c2 += `<span class="c-dim">$ </span>`;
+    }
+
+    // Pane 3: terraform in workspace 2
+    let c3 = `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
+    if (t < 8.5) {
+      c3 += `<span class="c-cyan">${spin}</span> Refreshing state...\n`;
+      c3 += `  aws_iam_role.worker: Reading...`;
+    } else if (t < 30.5) {
+      c3 += `<span class="c-red c-bold">Error:</span> updating IAM policy <span class="c-bold">worker-exec</span>\n`;
+      c3 += `<span class="c-red">  MalformedPolicyDocument:</span> statement 2 missing Resource\n`;
+      c3 += `<span class="c-dim">  exit status 1 (OSC 7501 state=error persisted)</span>`;
+    } else if (t < 33.4) {
+      c3 += `<span class="c-dim">$</span> <span class="c-bold">terraform apply -auto-approve</span>\n`;
+      c3 += `<span class="c-cyan">${spin}</span> aws_iam_role_policy.worker: Modifying... (${p3.progress || 50}%)`;
+    } else {
+      c3 += `<span class="c-green">aws_iam_role_policy.worker: Modifications complete</span>\n`;
+      c3 += `<span class="c-green c-bold">Apply complete!</span> Resources: 4 added, 0 changed, 0 destroyed.\n`;
+      c3 += `<span class="c-dim">$ </span>`;
+    }
+
+    // Pane 4: CLI control plane in Scene 3
+    const cmd1 = `$ echo "session=$BMUX_SESSION pane=$BMUX_PANE"`;
+    const cmd2 = `$ bmux status --pane 1 --json`;
+    const cmd3 = `$ bmux wait --pane 3 --state done,error --timeout 30 --json`;
+    let c4 = "";
+    if (t >= 24.4) {
+      c4 += `<span class="c-blue">${esc(typeSlice(cmd1, 24.5, 25.8, t))}</span>`;
+      if (t >= 26.0) c4 += `\n<span class="c-muted">session=dev pane=4</span>\n`;
+      if (t >= 26.6) c4 += `<span class="c-blue">${esc(typeSlice(cmd2, 26.6, 27.8, t))}</span>`;
+      if (t >= 28.0) {
+        c4 += `\n<span class="c-dim">{"StatusList":{"panes":[{"pane_id":1,"summary":{"state":"Done","app":"claude"}}],</span>`;
+        c4 += `\n<span class="c-dim">  "outer_osc7501":"\\u001b]7501;state=clear\\u001b\\\\"}}</span>\n`;
+      }
+      if (t >= 29.3) c4 += `<span class="c-blue">${esc(typeSlice(cmd3, 29.3, 30.5, t))}</span>`;
+      if (t >= 30.6 && t < 33.4) {
+        c4 += `\n<span class="c-cyan">${spin}</span> <span class="c-muted">waiting on daemon epoll for pane 3...</span>`;
+      } else if (t >= 33.4) {
+        c4 += `\n<span class="c-green">{"WaitResult":{"pane_id":3,"matched":true,"timed_out":false,"summary":{"state":"Done"}}}</span>`;
+      }
+    }
+
+    return { 1: c1, 2: c2, 3: c3, 4: c4 };
+  }
+
+  // Interactive sandbox state (mutable copy when "Try controls" is on)
+  let liveState = null;
+  function resetInteractiveState() {
+    liveState = {
+      activeWs: 1,
+      activePane: 2,
+      sidebarVisible: true,
+      panes: [
+        { id: 1, ws: 1, app: "claude", title: "claude — refactor auth", state: "blocked", kind: "permission", progress: null, msg: "Approve deploy to prod?", ack: false },
+        { id: 2, ws: 1, app: "blood", title: "blood test", state: "done", kind: "", progress: null, msg: "15 passed, 0 failed", ack: true },
+        { id: 3, ws: 2, app: "terraform", title: "terraform apply", state: "error", kind: "", progress: null, msg: "IAM policy mismatch", ack: false },
+        { id: 4, ws: 2, app: "bmux-cli", title: "agent orchestrator", state: "idle", kind: "", progress: null, msg: "Ready ($BMUX_PANE=4)", ack: true }
+      ],
+      toast: null,
+      toastUntil: 0,
+      wire: { tag: "Interactive", text: "Try Alt+n, Alt+1/2, Alt+b, or click Approve Claude (y)" }
+    };
+  }
+  resetInteractiveState();
+
+  function attentionRank(p) {
+    if (p.state === "blocked") return 3;
+    if (p.state === "error" && !p.ack) return 2;
+    if (p.state === "done" && !p.ack) return 1;
+    return 0;
+  }
+
+  function aggregateOuter(panes) {
+    let best = null;
+    let bestScore = 0;
+    for (const p of panes) {
+      let sc = 0;
+      if (p.state === "blocked") sc = 4;
+      else if (p.state === "error" && !p.ack) sc = 3;
+      else if (p.state === "working") sc = 2;
+      else if (p.state === "done" && !p.ack) sc = 1;
+      if (sc > bestScore) { bestScore = sc; best = p; }
+    }
+    return best;
+  }
+
+  function badgeText(p, spin) {
+    if (p.state === "blocked") return `● blocked${p.kind ? ":" + p.kind : ""}!`;
+    if (p.state === "error") return `✖ error${p.ack ? "" : "!"}`;
+    if (p.state === "working") return `${spin} ${p.progress != null ? p.progress + "%" : "working"}`;
+    if (p.state === "done") return `✔ done${p.ack ? "" : "!"}`;
+    return "○ idle";
+  }
+
+  function renderView(state) {
+    // Outer host terminal OSC 7501 badge
+    const outer = aggregateOuter(state.panes);
+    if (!outer) {
+      outerBadge.dataset.state = "idle";
+      outerBadge.textContent = "idle";
+      outerHint.textContent = "OSC 7501: state=clear";
+    } else {
+      outerBadge.dataset.state = outer.state;
+      outerBadge.textContent = outer.state === "blocked"
+        ? `blocked:${outer.kind || "input"} (${outer.app})`
+        : outer.state === "working"
+        ? `working${outer.progress != null ? " " + outer.progress + "%" : ""} (${outer.app})`
+        : `${outer.state} (${outer.app})`;
+      outerHint.textContent = `outer OSC 7501 <- pane ${outer.id}`;
+    }
+
+    // Sidebar visibility + attention count
+    sidebarEl.classList.toggle("collapsed", !state.sidebarVisible);
+    const blockedN = state.panes.filter(p => p.state === "blocked").length;
+    const errN = state.panes.filter(p => p.state === "error" && !p.ack).length;
+    const attnTotal = blockedN + errN;
+    sbAttnCount.textContent = attnTotal > 0 ? `${attnTotal} attention` : "all clear";
+    sbAttnCount.style.color = blockedN > 0 ? "var(--blocked)" : errN > 0 ? "var(--error)" : "var(--done)";
+
+    // Sidebar tree
+    const workspaces = [
+      { id: 1, name: "backend" },
+      { id: 2, name: "deploy" }
+    ];
+    let sbHtml = "";
+    for (const ws of workspaces) {
+      const isWsActive = state.activeWs === ws.id;
+      const wsPanes = state.panes.filter(p => p.ws === ws.id);
+      sbHtml += `<div class="ws-block">`;
+      sbHtml += `<div class="ws-row ${isWsActive ? "active" : ""}" data-ws="${ws.id}">`;
+      sbHtml += `<span><span class="ws-idx">${ws.id}</span>${esc(ws.name)}</span>`;
+      sbHtml += `<span class="c-dim">${wsPanes.length}p</span></div>`;
+      for (const p of wsPanes) {
+        const isActive = state.activePane === p.id && isWsActive;
+        const attn = p.state === "blocked" ? "blocked" : (p.state === "error" && !p.ack ? "error" : "");
+        sbHtml += `<div class="pane-item ${isActive ? "active" : ""}" data-pane="${p.id}" data-attn="${attn}">`;
+        sbHtml += `<div class="pane-item-top">`;
+        sbHtml += `<span class="pane-label">p${p.id} ${esc(p.app)}</span>`;
+        sbHtml += `<span class="pane-badge" data-state="${p.state}">${esc(badgeText(p, state.spin))}</span>`;
+        sbHtml += `</div>`;
+        if (p.msg) sbHtml += `<div class="pane-msg">${esc(p.msg)}</div>`;
+        if (p.state === "working" && p.progress != null) {
+          sbHtml += `<div class="prog-track"><div class="prog-fill" style="width:${p.progress}%"></div></div>`;
+        }
+        sbHtml += `</div>`;
+      }
+      sbHtml += `</div>`;
+    }
+    if (sbHtml !== lastSbHtml) {
+      sbList.innerHTML = sbHtml;
+      lastSbHtml = sbHtml;
+    }
+
+    // Right stage
+    let stageHtml = "";
+    if (state.sceneMode === "arch") {
+      stageHtml = `
+        <div class="split-row">
+          <div class="pane-box focused">
+            <div class="pane-head">
+              <div class="pane-head-left"><span class="pane-id-tag">p1</span><span>bmux — real CLI &amp; OSC 7501 handshake</span></div>
+              <span class="pane-badge" data-state="done">✔ verified</span>
+            </div>
+            <div class="pane-content"><span class="c-dim">$</span> <span class="c-bold">bmux ls</span>
+<span class="c-muted">session: dev (pid 39831)</span>
+  * ws 1: backend
+      &gt; pane 1 <span class="c-green">[done]</span> claude — Migration applied
+        pane 2 <span class="c-green">[done]</span> blood — 15 passed, 0 failed
+    ws 2: deploy
+        pane 3 <span class="c-green">[done]</span> terraform — Apply complete
+
+<span class="c-dim"># Automatic OSC 7501 capability negotiation</span>
+<span class="c-cyan">child -&gt;</span> ESC ] 7501 ; ? ESC \\
+<span class="c-green">bmux  -&gt;</span> ESC ] 7501 ; ?:states=idle,working,done,blocked,error:
+           kinds=permission,question,auth ESC \\
+
+<span class="c-dim"># OSC 133 shell prompt boundary</span>
+<span class="c-muted">PromptStart clears transient working/blocked;</span>
+<span class="c-muted">done and error persist until focused or cleared.</span></div>
+          </div>
+          <div class="pane-box">
+            <div class="pane-head">
+              <div class="pane-head-left"><span class="pane-id-tag">arch</span><span>Blood v0.0.19 runtime stack</span></div>
+              <span class="c-cyan">zero external C</span>
+            </div>
+            <div class="pane-content">
+              <div class="arch-stack">
+                <div class="arch-box">
+                  <div class="arch-title">CLI / JSON Control Plane &amp; pkg/terminal TUI</div>
+                  <div class="arch-sub">Newline-delimited @derive(std.Json) over 0600 Unix socket (UID-checked)</div>
+                </div>
+                <div class="arch-arrow">▼</div>
+                <div class="arch-box highlight">
+                  <div class="arch-title">Single-process epoll daemon (daemon.blood)</div>
+                  <div class="arch-sub">Multiplexes listener, IPC clients, blocking wait queues, and PTY FDs</div>
+                </div>
+                <div class="arch-arrow">▼</div>
+                <div class="arch-box">
+                  <div class="arch-title">PosixPty + pkg/vt SIMD emulator + StatusTracker</div>
+                  <div class="arch-sub">Pure-Blood PTY syscalls, paged scrollback, native OSC 7501 &amp; OSC 133</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (state.activeWs === 1) {
+      const p1 = state.panes[0], p2 = state.panes[1];
+      stageHtml = `
+        <div class="split-row">
+          ${renderPaneBox(p1, state.activePane === 1, state.panesContent[1], state.spin)}
+          ${renderPaneBox(p2, state.activePane === 2, state.panesContent[2], state.spin)}
+        </div>
+      `;
+    } else {
+      const p3 = state.panes[2], p4 = state.panes[3];
+      if (state.showSplitBottom) {
+        stageHtml = `
+          <div class="split-col">
+            ${renderPaneBox(p3, state.activePane === 3, state.panesContent[3], state.spin)}
+            ${renderPaneBox(p4, state.activePane === 4, state.panesContent[4], state.spin)}
+          </div>
+        `;
+      } else {
+        stageHtml = `
+          <div class="split-col">
+            ${renderPaneBox(p3, state.activePane === 3, state.panesContent[3], state.spin)}
+          </div>
+        `;
+      }
+    }
+
+    const wireHtml = state.wire
+      ? `<div class="wire-pill visible"><span class="wire-tag">${esc(state.wire.tag)}</span>${esc(state.wire.text)}</div>`
+      : `<div class="wire-pill"></div>`;
+    const fullStageHtml = stageHtml + wireHtml;
+    if (fullStageHtml !== lastStageHtml) {
+      paneStage.innerHTML = fullStageHtml;
+      lastStageHtml = fullStageHtml;
+    }
+
+    // Keycap toast
+    const toastKey = state.toast ? `${state.toast.keys.join("+")}|${state.toast.label}` : "";
+    if (toastKey !== lastToastKey) {
+      lastToastKey = toastKey;
+      if (state.toast) {
+        const keysHtml = state.toast.keys.map(k => `<kbd>${esc(k)}</kbd>`).join("<span>+</span>");
+        keycapToast.innerHTML = `${keysHtml}<span>${esc(state.toast.label)}</span>`;
+        keycapToast.classList.add("visible");
+      } else {
+        keycapToast.classList.remove("visible");
+      }
+    }
+
+    // Status bar
+    const parts = [];
+    if (blockedN > 0) parts.push(`${blockedN} blocked`);
+    if (errN > 0) parts.push(`${errN} error`);
+    if (parts.length === 0) parts.push("all clear");
+    statusSummary.textContent = `ws ${state.activeWs}  pane ${state.activePane}   ${parts.join("  ")}`;
+    prefixIndicator.style.display = state.showPrefix ? "inline-block" : "none";
+
+    // Captions
+    captionScene.textContent = state.sceneLabel;
+    captionText.textContent = state.caption;
+  }
+
+  function renderPaneBox(p, focused, htmlContent, spin) {
+    const signal = p.state === "blocked" ? "blocked" : (p.state === "error" && !p.ack ? "error" : "");
+    return `
+      <div class="pane-box ${focused ? "focused" : ""}" data-pane="${p.id}" data-signal="${signal}">
+        <div class="pane-head">
+          <div class="pane-head-left">
+            <span class="pane-id-tag">p${p.id}</span>
+            <span>${esc(p.title)}</span>
+          </div>
+          <span class="pane-badge" data-state="${p.state}">${esc(badgeText(p, spin))}</span>
+        </div>
+        <div class="pane-content">${htmlContent}</div>
+      </div>
+    `;
+  }
+
+  function buildInteractiveRenderState(nowMs) {
+    const spin = SPINNER[Math.floor((nowMs / 100)) % SPINNER.length];
+    const p1 = liveState.panes[0], p2 = liveState.panes[1], p3 = liveState.panes[2], p4 = liveState.panes[3];
+    const panesContent = {
+      1: p1.state === "blocked"
+        ? `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux</span>\n<span class="c-green">✓</span> Updated OSC 7501 handler\n\n<span class="c-amber c-bold">Permission required</span>\n<span class="c-amber">└</span> Approve deploy to prod? <span class="c-bold">[y/N]</span> <span class="cursor"></span>\n\n<span class="c-dim">(Press y or click "Approve Claude" below)</span>`
+        : `<span class="c-cyan">claude</span> <span class="c-dim">~/src/bmux</span>\n<span class="c-green">✓</span> Approved and applied migration cleanly.\n<span class="c-dim">$ </span><span class="cursor"></span>`,
+      2: `<span class="c-dim">$</span> <span class="c-bold">blood test</span>\n<span class="c-green">ok</span> listed=0 picked=15 executed=15 <span class="c-green c-bold">passed=15</span> failed=0\n<span class="c-dim">$ </span>`,
+      3: `<span class="c-dim">$</span> <span class="c-bold">terraform apply</span>\n<span class="c-red c-bold">Error:</span> updating IAM policy worker-exec\n<span class="c-red">  MalformedPolicyDocument:</span> missing Resource\n<span class="c-dim">(${p3.ack ? "acknowledged" : "unacknowledged error — focus or press Alt+n"})</span>`,
+      4: `<span class="c-blue">$ bmux ls --json</span>\n<span class="c-dim">{"Session":{"session_name":"dev","active_ws":${liveState.activeWs},"active_pane":${liveState.activePane}}}</span>\n<span class="c-dim">$ </span><span class="cursor"></span>`
+    };
+    return {
+      t: 0,
+      spin,
+      activeWs: liveState.activeWs,
+      activePane: liveState.activePane,
+      sidebarVisible: liveState.sidebarVisible,
+      showPrefix: false,
+      showSplitBottom: true,
+      sceneMode: "mux",
+      toast: nowMs < liveState.toastUntil ? liveState.toast : null,
+      wire: liveState.wire,
+      sceneLabel: "Interactive",
+      caption: "Use Alt+n (next attention), Alt+1/2 (workspaces), Alt+b (sidebar), or y (approve blocked prompt).",
+      panes: liveState.panes,
+      panesContent
+    };
+  }
+
+  function showLiveToast(keys, label) {
+    liveState.toast = { keys, label };
+    liveState.toastUntil = performance.now() + 1800;
+  }
+
+  function handleInteractiveAction(act) {
+    if (!interactive) setInteractive(true);
+    if (act === "attn") {
+      let bestTier = 0;
+      for (const p of liveState.panes) bestTier = Math.max(bestTier, attentionRank(p));
+      if (bestTier === 0) {
+        showLiveToast(["Alt", "n"], "No panes need attention");
+        return;
+      }
+      const curIdx = liveState.panes.findIndex(p => p.id === liveState.activePane);
+      for (let step = 1; step <= liveState.panes.length; step++) {
+        const cand = liveState.panes[(curIdx + step) % liveState.panes.length];
+        if (attentionRank(cand) === bestTier) {
+          liveState.activeWs = cand.ws;
+          liveState.activePane = cand.id;
+          if (cand.state === "error" || cand.state === "done") cand.ack = true;
+          showLiveToast(["Alt", "n"], `Focused pane ${cand.id} (${cand.state})`);
+          liveState.wire = { tag: "FocusNextAttention", text: `{"Focused":{"ws_id":${cand.ws},"pane_id":${cand.id}}}` };
+          return;
+        }
+      }
+    } else if (act === "approve") {
+      const p1 = liveState.panes[0];
+      p1.state = "done"; p1.kind = ""; p1.msg = "Migration applied"; p1.ack = true;
+      liveState.activeWs = 1; liveState.activePane = 1;
+      showLiveToast(["y", "Enter"], "Claude approved -> done");
+      liveState.wire = { tag: "OSC 7501 <- pane 1", text: "ESC ] 7501 ; state=done:app=claude ESC \\" };
+    } else if (act === "ws1") {
+      liveState.activeWs = 1; liveState.activePane = 1;
+      showLiveToast(["Alt", "1"], "Workspace 1: backend");
+    } else if (act === "ws2") {
+      liveState.activeWs = 2; liveState.activePane = 3; liveState.panes[2].ack = true;
+      showLiveToast(["Alt", "2"], "Workspace 2: deploy");
+    } else if (act === "sidebar") {
+      liveState.sidebarVisible = !liveState.sidebarVisible;
+      showLiveToast(["Alt", "b"], liveState.sidebarVisible ? "Sidebar shown" : "Sidebar hidden");
+    } else if (act === "reset") {
+      resetInteractiveState();
+      showLiveToast(["Reset"], "Restored blocked + error demo state");
+    }
+  }
+
+  function updateTransportUI() {
+    const pct = (currentTime / DURATION) * 100;
+    scrubberFill.style.width = `${pct}%`;
+    scrubberThumb.style.left = `${pct}%`;
+    scrubber.setAttribute("aria-valuenow", currentTime.toFixed(1));
+    timeReadout.textContent = `${fmtTime(currentTime)} / ${fmtTime(DURATION)}`;
+    btnPlay.textContent = playing ? "❚❚" : "▶";
+    btnSpeed.textContent = `${SPEEDS[speedIdx]}x`;
+
+    const activeChapter = currentTime < 11 ? 0 : currentTime < 23 ? 1 : currentTime < 36 ? 2 : 3;
+    chapterBtns.forEach((b, i) => b.classList.toggle("active", i === activeChapter));
+  }
+
+  function setInteractive(on) {
+    interactive = on;
+    btnInteractive.setAttribute("aria-pressed", String(on));
+    interactiveBar.classList.toggle("visible", on);
+    transportEl.style.opacity = on ? "0.45" : "1";
+    if (on) {
+      playing = false;
+      updateTransportUI();
+    }
+  }
+
+  // Event wiring
+  btnPlay.addEventListener("click", () => {
+    if (interactive) setInteractive(false);
+    if (currentTime >= DURATION - 0.05) currentTime = 0;
+    playing = !playing;
+    updateTransportUI();
+  });
+
+  btnReplay.addEventListener("click", () => {
+    if (interactive) setInteractive(false);
+    currentTime = 0;
+    playing = true;
+    updateTransportUI();
+  });
+
+  btnSpeed.addEventListener("click", () => {
+    speedIdx = (speedIdx + 1) % SPEEDS.length;
+    updateTransportUI();
+  });
+
+  btnInteractive.addEventListener("click", () => setInteractive(!interactive));
+
+  btnCaptions.addEventListener("click", () => {
+    captionsOn = !captionsOn;
+    btnCaptions.setAttribute("aria-pressed", String(captionsOn));
+    captionBar.classList.toggle("hidden", !captionsOn);
+  });
+
+  chapterBtns.forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (interactive) setInteractive(false);
+      currentTime = Number(btn.dataset.seek);
+      playing = true;
+      updateTransportUI();
+    });
+  });
+
+  document.querySelectorAll("[data-act]").forEach(btn => {
+    btn.addEventListener("click", () => handleInteractiveAction(btn.dataset.act));
+  });
+
+  // Click on sidebar/panes switches to interactive focus
+  sbList.addEventListener("click", (e) => {
+    const pEl = e.target.closest("[data-pane]");
+    const wEl = e.target.closest("[data-ws]");
+    if (pEl) {
+      if (!interactive) setInteractive(true);
+      const pid = Number(pEl.dataset.pane);
+      const p = liveState.panes.find(x => x.id === pid);
+      if (p) {
+        liveState.activeWs = p.ws;
+        liveState.activePane = p.id;
+        if (p.state === "error" || p.state === "done") p.ack = true;
+      }
+    } else if (wEl) {
+      if (!interactive) setInteractive(true);
+      const wid = Number(wEl.dataset.ws);
+      liveState.activeWs = wid;
+      const first = liveState.panes.find(x => x.ws === wid);
+      if (first) liveState.activePane = first.id;
+    }
+  });
+
+  paneStage.addEventListener("click", (e) => {
+    const box = e.target.closest(".pane-box[data-pane]");
+    if (!box) return;
+    if (!interactive) setInteractive(true);
+    const pid = Number(box.dataset.pane);
+    const p = liveState.panes.find(x => x.id === pid);
+    if (p) {
+      liveState.activeWs = p.ws;
+      liveState.activePane = p.id;
+      if (p.state === "error" || p.state === "done") p.ack = true;
+    }
+  });
+
+  // Timeline scrubbing
+  function seekFromPointer(clientX) {
+    const rect = scrubber.getBoundingClientRect();
+    const frac = clamp((clientX - rect.left) / rect.width, 0, 1);
+    if (interactive) setInteractive(false);
+    currentTime = frac * DURATION;
+    updateTransportUI();
+  }
+
+  scrubber.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    scrubber.setPointerCapture(e.pointerId);
+    seekFromPointer(e.clientX);
+  });
+  scrubber.addEventListener("pointermove", (e) => {
+    if (dragging) seekFromPointer(e.clientX);
+  });
+  scrubber.addEventListener("pointerup", () => { dragging = false; });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if (e.altKey && (e.key === "n" || e.key === "N")) {
+      e.preventDefault(); handleInteractiveAction("attn"); return;
+    }
+    if (e.altKey && e.key === "1") { e.preventDefault(); handleInteractiveAction("ws1"); return; }
+    if (e.altKey && e.key === "2") { e.preventDefault(); handleInteractiveAction("ws2"); return; }
+    if (e.altKey && (e.key === "b" || e.key === "B")) { e.preventDefault(); handleInteractiveAction("sidebar"); return; }
+    if (interactive && (e.key === "y" || e.key === "Y")) { e.preventDefault(); handleInteractiveAction("approve"); return; }
+
+    if (e.code === "Space" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      btnPlay.click();
+    } else if (e.key === "ArrowRight") {
+      if (interactive) setInteractive(false);
+      currentTime = clamp(currentTime + 3, 0, DURATION);
+      updateTransportUI();
+    } else if (e.key === "ArrowLeft") {
+      if (interactive) setInteractive(false);
+      currentTime = clamp(currentTime - 3, 0, DURATION);
+      updateTransportUI();
+    } else if (e.key === "c" || e.key === "C") {
+      btnCaptions.click();
+    } else if (e.key === "i" || e.key === "I") {
+      setInteractive(!interactive);
+    }
+  });
+
+  // Main animation loop
+  function tick(nowMs) {
+    const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
+    lastFrameMs = nowMs;
+
+    if (!interactive && playing && !dragging) {
+      currentTime += dt * SPEEDS[speedIdx];
+      if (currentTime >= DURATION) {
+        currentTime = DURATION;
+        playing = false;
+      }
+      updateTransportUI();
+    }
+
+    const viewState = interactive
+      ? buildInteractiveRenderState(nowMs)
+      : evaluateTimeline(currentTime);
+    renderView(viewState);
+
+    requestAnimationFrame(tick);
+  }
+
+  updateTransportUI();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

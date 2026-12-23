@@ -1,0 +1,216 @@
+/// Framed JSON IPC protocol shared between the bmux daemon, CLI control plane, and TUI clients.
+namespace bmux
+
+pub const MAX_IPC_FRAME_BYTES: u64 = 4_194_304u64
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceView {
+    pub id: u64,
+    pub name: str,
+    pub active_pane: Option<u64>,
+    pub pane_ids: Vec<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PaneView {
+    pub id: u64,
+    pub workspace_id: u64,
+    pub title: str,
+    pub cwd: str,
+    pub command: str,
+    pub alive: bool,
+    pub exit_code: Option<u32>,
+    pub rows: u64,
+    pub cols: u64,
+    pub status: PaneStatusSummary,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionSnapshot {
+    pub session_name: str,
+    pub pid: u32,
+    pub active_ws: Option<u64>,
+    pub active_pane: Option<u64>,
+    pub attention_pane: Option<u64>,
+    pub outer_osc7501: str,
+    pub workspaces: Vec<WorkspaceView>,
+    pub panes: Vec<PaneView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PaneStatusDetail {
+    pub pane_id: u64,
+    pub workspace_id: u64,
+    pub summary: PaneStatusSummary,
+    pub records: Vec<StatusRecord>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IpcRequest {
+    Ping,
+    KillServer,
+    ListSession,
+    CreateWorkspace {
+        name: str,
+        command: str,
+        cwd: str,
+        cols: u16,
+        rows: u16,
+    },
+    RenameWorkspace {
+        ws_id: u64,
+        name: str,
+    },
+    FocusWorkspace {
+        ws_id: u64,
+    },
+    CloseWorkspace {
+        ws_id: u64,
+    },
+    SplitPane {
+        target_pane: Option<u64>,
+        axis: str,
+        command: str,
+        cwd: str,
+        cols: u16,
+        rows: u16,
+    },
+    FocusPane {
+        pane_id: u64,
+    },
+    FocusNextAttention,
+    ResizePane {
+        pane_id: u64,
+        axis: str,
+        delta_permille: i32,
+    },
+    ClosePane {
+        pane_id: u64,
+    },
+    SendInput {
+        pane_id: Option<u64>,
+        data: str,
+        enter: bool,
+    },
+    ReadPane {
+        pane_id: Option<u64>,
+        lines: u64,
+        scrollback: bool,
+    },
+    GetStatus {
+        pane_id: Option<u64>,
+    },
+    SetStatus {
+        pane_id: Option<u64>,
+        id: str,
+        state: str,
+        kind: str,
+        progress: Option<u8>,
+        app: str,
+        title: str,
+        msg: str,
+    },
+    WaitStatus {
+        pane_id: Option<u64>,
+        states: Vec<str>,
+        timeout_ms: u64,
+    },
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IpcResponse {
+    Ok,
+    Error {
+        message: str,
+    },
+    Pong {
+        pid: u32,
+        session: str,
+    },
+    Session(SessionSnapshot),
+    WorkspaceCreated {
+        ws_id: u64,
+        pane_id: u64,
+    },
+    PaneCreated {
+        pane_id: u64,
+        ws_id: u64,
+    },
+    Focused {
+        ws_id: Option<u64>,
+        pane_id: Option<u64>,
+    },
+    PaneText {
+        pane_id: u64,
+        rows: u64,
+        cols: u64,
+        scrollback_len: u64,
+        cursor_row: u64,
+        cursor_col: u64,
+        lines: Vec<str>,
+    },
+    StatusList {
+        panes: Vec<PaneStatusDetail>,
+        outer_osc7501: str,
+    },
+    WaitResult {
+        pane_id: u64,
+        matched: bool,
+        timed_out: bool,
+        summary: PaneStatusSummary,
+    },
+}
+
+pub fn encode_request_frame(req: IpcRequest) -> std.bytes.Bytes {
+    let text = std.json.encode(req)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte('\n')
+    out
+}
+
+pub fn encode_response_frame(resp: IpcResponse) -> std.bytes.Bytes {
+    let text = std.json.encode(resp)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte('\n')
+    out
+}
+
+pub fn decode_request_line(line: [u8]) -> IpcRequest fails { std.json.Bad } {
+    std.json.decode_bytes<IpcRequest>(line)?
+}
+
+pub fn decode_response_line(line: [u8]) -> IpcResponse fails { std.json.Bad } {
+    std.json.decode_bytes<IpcResponse>(line)?
+}
+
+/// Extracts one `\n`-terminated frame from `buf`, shifting remaining bytes to the front.
+pub fn take_line_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let raw = buf.view_of()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '\n' {
+            let line: Vec<u8> = Vec.with_capacity<u8>(i)
+            let j: u64 = 0u64
+            while j < i {
+                line.push(raw[j])
+                j += 1u64
+            }
+            let rem_start = i + 1u64
+            let rem_len = n - rem_start
+            if rem_len == 0u64 {
+                buf.clear()
+            } else {
+                let tail = std.bytes.Bytes.with_capacity(rem_len)
+                tail.push_bytes(raw[rem_start..n])
+                buf.clear()
+                buf.push_bytes(tail.view_of())
+            }
+            return .Some(move line)
+        }
+        i += 1u64
+    }
+    .None
+}

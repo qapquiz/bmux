@@ -1,0 +1,9 @@
+/// Entrypoint for the `bmux` agent-aware terminal multiplexer.
+namespace bmux
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.EpollSys, BmuxSys } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

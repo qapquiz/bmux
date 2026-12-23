@@ -1,0 +1,939 @@
+/// Unix-socket daemon multiplexing PTYs, VT emulators, OSC 7501 status tracking,
+/// and CLI/TUI IPC clients in a single `epoll` event loop.
+namespace bmux
+
+priv const TAG_LISTENER: u64 = 0u64
+priv const TAG_KIND_SHIFT: u64 = 56u64
+priv const TAG_KIND_PTY: u64 = 1u64
+priv const TAG_KIND_CLIENT: u64 = 2u64
+priv const TAG_ID_MASK: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+priv fn make_pty_tag(pane_id: u64) -> u64 {
+    (TAG_KIND_PTY << TAG_KIND_SHIFT) | (pane_id & TAG_ID_MASK)
+}
+
+priv fn make_client_tag(client_id: u64) -> u64 {
+    (TAG_KIND_CLIENT << TAG_KIND_SHIFT) | (client_id & TAG_ID_MASK)
+}
+
+priv struct LivePane {
+    pub id: u64,
+    pub pty: PosixPty,
+    pub term: vt.Terminal,
+}
+
+priv struct PendingWait {
+    pub pane_id: u64,
+    pub states: Vec<AgentState>,
+    pub deadline_ns: u64,
+}
+
+priv struct ClientConn {
+    pub id: u64,
+    pub fd: i32,
+    pub in_buf: std.bytes.Bytes,
+    pub out_buf: std.bytes.Bytes,
+    pub close_after_flush: bool,
+    pub closed: bool,
+    pub wait_req: Option<PendingWait>,
+}
+
+priv struct Daemon {
+    pub socket_path: str,
+    pub session_name: str,
+    pub listener_fd: i32,
+    pub ep_fd: i32,
+    pub arch: std.os.CpuArch,
+    pub model: SessionModel,
+    pub status: StatusTracker,
+    pub live_panes: Vec<LivePane>,
+    pub clients: Vec<ClientConn>,
+    pub next_client_id: u64,
+    pub running: bool,
+}
+
+priv fn Daemon.find_live_pane(d: Daemon, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = d.live_panes.len()
+    while i < n {
+        if d.live_panes[i].id == pane_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn Daemon.find_client(d: Daemon, client_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = d.clients.len()
+    while i < n {
+        if d.clients[i].id == client_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn Daemon.epoll_add(d: Daemon, fd: i32, events: u32, tag: u64) needs { std.os.EpollSys } {
+    if fd < 0i32 { return }
+    let _ = std.os.ep_ctl(d.ep_fd, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(d.arch, events, tag))
+}
+
+priv fn Daemon.epoll_mod(d: Daemon, fd: i32, events: u32, tag: u64) needs { std.os.EpollSys } {
+    if fd < 0i32 { return }
+    let _ = std.os.ep_ctl(d.ep_fd, std.os.EPOLL_CTL_MOD, fd, std.os.ep_entry_for(d.arch, events, tag))
+}
+
+priv fn Daemon.epoll_del(d: Daemon, fd: i32) needs { std.os.EpollSys } {
+    if fd < 0i32 { return }
+    let _ = std.os.ep_ctl(d.ep_fd, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(d.arch, 0u32, 0u64))
+}
+
+priv fn Daemon.ordered_pane_ids(d: Daemon) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wi: u64 = 0u64
+    let wn = d.model.workspaces.len()
+    while wi < wn {
+        let ids = d.model.workspaces[wi].layout.pane_ids()
+        let pi: u64 = 0u64
+        while pi < ids.len() {
+            out.push(ids[pi])
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    out
+}
+
+priv fn Daemon.spawn_live_pane(
+    mut d: Daemon,
+    pane_id: u64,
+    command: str,
+    cwd: str,
+    cols: u16,
+    rows: u16,
+) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.os.EpollSys } {
+    let eff_cols: u16 = if cols == 0u16 { 80u16 } else { cols }
+    let eff_rows: u16 = if rows == 0u16 { 24u16 } else { rows }
+    let pane_str = "$pane_id"
+    let extras: [(str, str); 5] = [
+        ("BMUX_SOCKET", d.socket_path.clone()),
+        ("BMUX_SESSION", d.session_name.clone()),
+        ("BMUX_PANE", pane_str),
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ]
+    let pty = PosixPty.spawn(command, cwd, eff_cols, eff_rows, extras) catch {
+        std.os.Errno { code } => return .Err("failed to spawn PTY (errno $code)")
+    }
+    let master_fd = pty.master_fd
+    let term = vt.Terminal.new(eff_rows.to_u64(), eff_cols.to_u64())
+    d.epoll_add(master_fd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_pty_tag(pane_id))
+    d.live_panes.push(LivePane { id: pane_id, pty, term })
+    .Ok(())
+}
+
+priv fn Daemon.kill_live_pane(mut d: Daemon, pane_id: u64) needs { BmuxSys, std.sys.ProcSys, std.os.EpollSys } {
+    let .Some(idx) = d.find_live_pane(pane_id) else { return }
+    let fd = d.live_panes[idx].pty.master_fd
+    d.epoll_del(fd)
+    d.live_panes[idx].pty.kill_and_close()
+    let _ = try d.live_panes.remove(idx)
+    d.status.remove_pane(pane_id)
+}
+
+priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.sys.Process } {
+    let ws_views: Vec<WorkspaceView> = []
+    let wi: u64 = 0u64
+    let wn = d.model.workspaces.len()
+    while wi < wn {
+        let ws = d.model.workspaces[wi].clone()
+        ws_views.push(WorkspaceView {
+            id: ws.id,
+            name: ws.name,
+            active_pane: ws.active_pane,
+            pane_ids: ws.layout.pane_ids(),
+        })
+        wi += 1u64
+    }
+
+    let pane_views: Vec<PaneView> = []
+    let pi: u64 = 0u64
+    let pn = d.model.panes.len()
+    while pi < pn {
+        let pm = d.model.panes[pi].clone()
+        let rows: u64 = 24u64
+        let cols: u64 = 80u64
+        if d.find_live_pane(pm.id) is .Some(lidx) {
+            rows = d.live_panes[lidx].term.rows()
+            cols = d.live_panes[lidx].term.cols()
+        }
+        let summary = d.status.summarize_pane(pm.id)
+        pane_views.push(PaneView {
+            id: pm.id,
+            workspace_id: pm.workspace_id,
+            title: pm.title,
+            cwd: pm.cwd,
+            command: pm.command,
+            alive: pm.alive,
+            exit_code: pm.exit_code,
+            rows,
+            cols,
+            status: summary,
+        })
+        pi += 1u64
+    }
+
+    let ordered = d.ordered_pane_ids()
+    let active_pane = d.model.active_pane_id()
+    let attention_pane = d.status.next_attention_pane(ordered.view_of(), .None)
+    let outer = d.status.format_outer_osc7501(ordered.view_of())
+
+    SessionSnapshot {
+        session_name: d.session_name.clone(),
+        pid: std.sys.Process.pid(),
+        active_ws: d.model.active_ws,
+        active_pane,
+        attention_pane,
+        outer_osc7501: outer,
+        workspaces: ws_views,
+        panes: pane_views,
+    }
+}
+
+priv fn Daemon.queue_response(mut d: Daemon, client_idx: u64, resp: IpcResponse) needs { std.os.EpollSys } {
+    let frame = encode_response_frame(resp)
+    d.clients[client_idx].out_buf.push_bytes(frame.view_of())
+    let fd = d.clients[client_idx].fd
+    let cid = d.clients[client_idx].id
+    d.epoll_mod(fd, std.os.EPOLLIN | std.os.EPOLLOUT | std.os.EPOLLHUP | std.os.EPOLLERR, make_client_tag(cid))
+}
+
+priv fn Daemon.flush_client(mut d: Daemon, client_idx: u64) needs { std.os.Libc, std.os.EpollSys } {
+    let fd = d.clients[client_idx].fd
+    if fd < 0i32 || d.clients[client_idx].closed { return }
+    let len = d.clients[client_idx].out_buf.len()
+    if len == 0u64 { return }
+
+    let raw = d.clients[client_idx].out_buf.view_of()
+    let written = std.os.Libc.write(fd, raw) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return }
+            d.clients[client_idx].closed = true
+            return
+        }
+    }
+    if written <= 0i64 {
+        d.clients[client_idx].closed = true
+        return
+    }
+    let w = written.to_u64()
+    if w >= len {
+        d.clients[client_idx].out_buf.clear()
+        let cid = d.clients[client_idx].id
+        d.epoll_mod(fd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_client_tag(cid))
+        if d.clients[client_idx].close_after_flush {
+            d.clients[client_idx].closed = true
+        }
+    } else {
+        let rem_len = len - w
+        let tail = std.bytes.Bytes.with_capacity(rem_len)
+        tail.push_bytes(d.clients[client_idx].out_buf.view_of()[w..len])
+        d.clients[client_idx].out_buf.clear()
+        d.clients[client_idx].out_buf.push_bytes(tail.view_of())
+    }
+}
+
+priv fn state_matches(target: AgentState, wanted: [AgentState]) -> bool {
+    let i: u64 = 0u64
+    let n = wanted.len()
+    while i < n {
+        if wanted[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Daemon.evaluate_waits(mut d: Daemon) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+    let now_ns = std.sys.Clock.now()
+    let ci: u64 = 0u64
+    while ci < d.clients.len() {
+        if d.clients[ci].closed {
+            ci += 1u64
+            continue
+        }
+        let resolved: Option<IpcResponse> = .None
+        if d.clients[ci].wait_req is .Some(w) {
+            let pid = w.pane_id
+            let sum = d.status.summarize_pane(pid)
+            let pane_exists = d.model.find_pane_index(pid) is .Some(_)
+            if !pane_exists {
+                resolved = .Some(.Error { message: "pane $pid no longer exists" })
+            } else if state_matches(sum.state, w.states.view_of()) {
+                resolved = .Some(.WaitResult {
+                    pane_id: pid,
+                    matched: true,
+                    timed_out: false,
+                    summary: sum,
+                })
+            } else if w.deadline_ns > 0u64 && now_ns >= w.deadline_ns {
+                resolved = .Some(.WaitResult {
+                    pane_id: pid,
+                    matched: false,
+                    timed_out: true,
+                    summary: sum,
+                })
+            }
+        }
+        if resolved is .Some(resp) {
+            d.clients[ci].wait_req = .None
+            d.queue_response(ci, resp)
+            d.flush_client(ci)
+        }
+        ci += 1u64
+    }
+}
+
+priv fn Daemon.resolve_pane_target(d: Daemon, pane_opt: Option<u64>) -> Result<u64, str> {
+    match pane_opt {
+        .Some(pid) => {
+            if d.model.find_pane_index(pid) is .None {
+                return .Err("pane $pid not found")
+            }
+            .Ok(pid)
+        }
+        .None => {
+            match d.model.active_pane_id() {
+                .Some(pid) => .Ok(pid)
+                .None => .Err("no active pane")
+            }
+        }
+    }
+}
+
+priv fn parse_split_axis(s: str) -> Option<SplitAxis> {
+    if s == "h" || s == "horizontal" || s == "right" {
+        .Some(.Horizontal)
+    } else if s == "v" || s == "vertical" || s == "down" {
+        .Some(.Vertical)
+    } else {
+        .None
+    }
+}
+
+priv fn Daemon.handle_request(
+    mut d: Daemon,
+    client_idx: u64,
+    req: IpcRequest,
+) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    match req {
+        .Ping => {
+            d.queue_response(client_idx, .Pong {
+                pid: std.sys.Process.pid(),
+                session: d.session_name.clone(),
+            })
+        }
+        .KillServer => {
+            d.clients[client_idx].close_after_flush = true
+            d.queue_response(client_idx, .Ok)
+            d.flush_client(client_idx)
+            d.running = false
+        }
+        .ListSession => {
+            let snap = d.build_session_snapshot()
+            d.queue_response(client_idx, .Session(move snap))
+        }
+        .CreateWorkspace { name, command, cwd, cols, rows } => {
+            let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
+            match d.spawn_live_pane(pane_id, command, cwd, cols, rows) {
+                .Ok(()) => {
+                    d.queue_response(client_idx, .WorkspaceCreated { ws_id, pane_id })
+                }
+                .Err(msg) => {
+                    let _ = d.model.close_pane(pane_id)
+                    d.queue_response(client_idx, .Error { message: msg })
+                }
+            }
+        }
+        .RenameWorkspace { ws_id, name } => {
+            if d.model.rename_workspace(ws_id, name) {
+                d.queue_response(client_idx, .Ok)
+            } else {
+                d.queue_response(client_idx, .Error { message: "workspace $ws_id not found or empty name" })
+            }
+        }
+        .FocusWorkspace { ws_id } => {
+            if d.model.focus_workspace(ws_id) {
+                let ap = d.model.active_pane_id()
+                if ap is .Some(pid) {
+                    let _ = d.status.acknowledge(pid)
+                }
+                d.queue_response(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
+            } else {
+                d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
+            }
+        }
+        .CloseWorkspace { ws_id } => {
+            let removed = d.model.close_workspace(ws_id)
+            if removed.len() == 0u64 {
+                d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
+            } else {
+                let i: u64 = 0u64
+                while i < removed.len() {
+                    d.kill_live_pane(removed[i])
+                    i += 1u64
+                }
+                d.queue_response(client_idx, .Ok)
+            }
+        }
+        .SplitPane { target_pane, axis, command, cwd, cols, rows } => {
+            let .Some(sp_axis) = parse_split_axis(axis) else {
+                d.queue_response(client_idx, .Error { message: "invalid split axis '$axis' (expected h or v)" })
+                return
+            }
+            let target_id = match d.resolve_pane_target(target_pane) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(new_id) = d.model.split_pane(target_id, sp_axis, command, cwd) else {
+                d.queue_response(client_idx, .Error { message: "failed to split pane $target_id" })
+                return
+            }
+            let ws_id: u64 = match d.model.find_pane_index(new_id) {
+                .Some(idx) => d.model.panes[idx].workspace_id
+                .None => 0u64
+            }
+            match d.spawn_live_pane(new_id, command, cwd, cols, rows) {
+                .Ok(()) => {
+                    d.queue_response(client_idx, .PaneCreated { pane_id: new_id, ws_id })
+                }
+                .Err(msg) => {
+                    let _ = d.model.close_pane(new_id)
+                    d.queue_response(client_idx, .Error { message: msg })
+                }
+            }
+        }
+        .FocusPane { pane_id } => {
+            if d.model.focus_pane(pane_id) {
+                let _ = d.status.acknowledge(pane_id)
+                d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pane_id) })
+            } else {
+                d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
+            }
+        }
+        .FocusNextAttention => {
+            let ordered = d.ordered_pane_ids()
+            let cur = d.model.active_pane_id()
+            match d.status.next_attention_pane(ordered.view_of(), cur) {
+                .Some(pid) => {
+                    let _ = d.model.focus_pane(pid)
+                    let _ = d.status.acknowledge(pid)
+                    d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pid) })
+                }
+                .None => {
+                    d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .None })
+                }
+            }
+        }
+        .ResizePane { pane_id, axis, delta_permille } => {
+            let .Some(sp_axis) = parse_split_axis(axis) else {
+                d.queue_response(client_idx, .Error { message: "invalid axis '$axis'" })
+                return
+            }
+            if d.model.resize_pane(pane_id, sp_axis, delta_permille) {
+                d.queue_response(client_idx, .Ok)
+            } else {
+                d.queue_response(client_idx, .Error { message: "cannot resize pane $pane_id along $axis" })
+            }
+        }
+        .ClosePane { pane_id } => {
+            if d.model.close_pane(pane_id) {
+                d.kill_live_pane(pane_id)
+                d.queue_response(client_idx, .Ok)
+            } else {
+                d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
+            }
+        }
+        .SendInput { pane_id, data, enter } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
+                return
+            }
+            if !data.is_empty() {
+                let bytes = std.bytes.of_str(data)
+                let _ = d.live_panes[lidx].pty.write_bytes(bytes.view_of())
+            }
+            if enter {
+                let _ = d.live_panes[lidx].pty.write_bytes(b"\r")
+            }
+            d.queue_response(client_idx, .Ok)
+        }
+        .ReadPane { pane_id, lines, scrollback } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
+                return
+            }
+            let rows = d.live_panes[lidx].term.rows()
+            let cols = d.live_panes[lidx].term.cols()
+            let sb_len = d.live_panes[lidx].term.scrollback_len()
+            let cur = d.live_panes[lidx].term.cursor()
+            let out_lines: Vec<str> = []
+
+            if scrollback {
+                let total = sb_len + rows
+                let start: u64 = if lines > 0u64 && lines < total { total - lines } else { 0u64 }
+                let idx = start
+                while idx < total {
+                    if idx < sb_len {
+                        out_lines.push(d.live_panes[lidx].term.scrollback_row_text(idx))
+                    } else {
+                        out_lines.push(d.live_panes[lidx].term.row_text(idx - sb_len))
+                    }
+                    idx += 1u64
+                }
+            } else {
+                let start: u64 = if lines > 0u64 && lines < rows { rows - lines } else { 0u64 }
+                let r = start
+                while r < rows {
+                    out_lines.push(d.live_panes[lidx].term.row_text(r))
+                    r += 1u64
+                }
+            }
+            d.queue_response(client_idx, .PaneText {
+                pane_id: pid,
+                rows,
+                cols,
+                scrollback_len: sb_len,
+                cursor_row: cur.row,
+                cursor_col: cur.col,
+                lines: out_lines,
+            })
+        }
+        .GetStatus { pane_id } => {
+            let ordered = d.ordered_pane_ids()
+            let outer = d.status.format_outer_osc7501(ordered.view_of())
+            let details: Vec<PaneStatusDetail> = []
+            match pane_id {
+                .Some(pid) => {
+                    let .Some(pidx) = d.model.find_pane_index(pid) else {
+                        d.queue_response(client_idx, .Error { message: "pane $pid not found" })
+                        return
+                    }
+                    details.push(PaneStatusDetail {
+                        pane_id: pid,
+                        workspace_id: d.model.panes[pidx].workspace_id,
+                        summary: d.status.summarize_pane(pid),
+                        records: d.status.records_for(pid),
+                    })
+                }
+                .None => {
+                    let i: u64 = 0u64
+                    while i < d.model.panes.len() {
+                        let pid = d.model.panes[i].id
+                        let wsid = d.model.panes[i].workspace_id
+                        details.push(PaneStatusDetail {
+                            pane_id: pid,
+                            workspace_id: wsid,
+                            summary: d.status.summarize_pane(pid),
+                            records: d.status.records_for(pid),
+                        })
+                        i += 1u64
+                    }
+                }
+            }
+            d.queue_response(client_idx, .StatusList { panes: details, outer_osc7501: outer })
+        }
+        .SetStatus { pane_id, id, state, kind, progress, app, title, msg } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(v) => v
+                .Err(err_msg) => {
+                    d.queue_response(client_idx, .Error { message: err_msg })
+                    return
+                }
+            }
+            if state == "clear" {
+                let _ = d.status.set_manual(pid, id, .None, "", .None, "", "", "")
+                d.queue_response(client_idx, .Ok)
+            } else {
+                let .Some(st) = AgentState.parse(state) else {
+                    d.queue_response(client_idx, .Error { message: "invalid state '$state'" })
+                    return
+                }
+                let _ = d.status.set_manual(pid, id, .Some(st), kind, progress, app, title, msg)
+                d.queue_response(client_idx, .Ok)
+            }
+            d.evaluate_waits()
+        }
+        .WaitStatus { pane_id, states, timeout_ms } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(v) => v
+                .Err(err_msg) => {
+                    d.queue_response(client_idx, .Error { message: err_msg })
+                    return
+                }
+            }
+            let parsed_states: Vec<AgentState> = []
+            let i: u64 = 0u64
+            while i < states.len() {
+                let .Some(st) = AgentState.parse(states[i]) else {
+                    let bad = states[i].clone()
+                    d.queue_response(client_idx, .Error { message: "invalid wait state '$bad'" })
+                    return
+                }
+                parsed_states.push(st)
+                i += 1u64
+            }
+            if parsed_states.len() == 0u64 {
+                parsed_states.push(.Blocked)
+                parsed_states.push(.Done)
+                parsed_states.push(.Error)
+            }
+            let sum = d.status.summarize_pane(pid)
+            if state_matches(sum.state, parsed_states.view_of()) {
+                d.queue_response(client_idx, .WaitResult {
+                    pane_id: pid,
+                    matched: true,
+                    timed_out: false,
+                    summary: sum,
+                })
+                return
+            }
+            let deadline_ns: u64 = if timeout_ms > 0u64 {
+                std.sys.Clock.now() + timeout_ms * 1_000_000u64
+            } else {
+                0u64
+            }
+            d.clients[client_idx].wait_req = .Some(PendingWait {
+                pane_id: pid,
+                states: parsed_states,
+                deadline_ns,
+            })
+        }
+    }
+}
+
+priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.sys.ProcSys, std.os.EpollSys } {
+    let .Some(idx) = d.find_live_pane(pane_id) else { return }
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let evs: Vec<vt.Event> = []
+    let rounds: u64 = 0u64
+    while rounds < 16u64 {
+        scratch.clear()
+        let n = d.live_panes[idx].pty.read_some(mut scratch)
+        if n == 0u64 { break }
+        d.live_panes[idx].term.feed(scratch.view_of())
+        evs.clear()
+        d.live_panes[idx].term.drain_events(mut evs)
+        let ei: u64 = 0u64
+        while ei < evs.len() {
+            match evs[ei] {
+                .Reply(rep) => {
+                    let _ = d.live_panes[idx].pty.write_bytes(rep.view_of())
+                }
+                .Title(t) => {
+                    let _ = d.model.set_pane_title(pane_id, t)
+                }
+                .Cwd(c) => {
+                    let _ = d.model.set_pane_cwd(pane_id, c)
+                }
+                .PromptMark(pe) => {
+                    if pe is .PromptStart {
+                        let _ = d.status.clear_active_on_boundary(pane_id)
+                    }
+                }
+                .OscExt(ox) => {
+                    if ox is .ProgramStatus { status, .. } {
+                        if status is .Report { state, fields } {
+                            let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())
+                        }
+                    }
+                }
+                _ => ()
+            }
+            ei += 1u64
+        }
+        rounds += 1u64
+    }
+
+    if d.live_panes[idx].pty.eof {
+        let fd = d.live_panes[idx].pty.master_fd
+        d.epoll_del(fd)
+    }
+    if d.live_panes[idx].pty.try_wait() is .Some(code) {
+        let _ = d.model.mark_pane_exited(pane_id, .Some(code))
+        let _ = d.status.clear_active_on_boundary(pane_id)
+    }
+}
+
+priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
+    let i: u64 = 0u64
+    while i < d.live_panes.len() {
+        if !d.live_panes[i].pty.exited {
+            let pid = d.live_panes[i].id
+            if d.live_panes[i].pty.try_wait() is .Some(code) {
+                let _ = d.model.mark_pane_exited(pid, .Some(code))
+                let _ = d.status.clear_active_on_boundary(pid)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSys } {
+    let my_uid = std.os.current_euid()
+    let guard: u64 = 0u64
+    while guard < 32u64 {
+        let listener = std.os.from_raw(d.listener_fd)
+        let accepted = std.os.unix_accept(listener) catch {
+            std.os.Errno { .. } => {
+                let _ = std.os.into_raw(move listener)
+                break
+            }
+        }
+        let _ = std.os.into_raw(move listener)
+
+        // Enforce same-UID peer credential check on Unix socket.
+        let allowed = true
+        if my_uid is .Some(expected_uid) {
+            let peer = std.os.unix_peer(accepted) catch {
+                std.os.Errno { .. } => {
+                    std.os.close_quiet(move accepted)
+                    guard += 1u64
+                    continue
+                }
+            }
+            if peer.uid() != expected_uid {
+                allowed = false
+            }
+        }
+        if !allowed {
+            std.os.close_quiet(move accepted)
+            guard += 1u64
+            continue
+        }
+        let _ = try std.os.set_nonblocking(accepted)
+        let cfd = std.os.into_raw(move accepted)
+        let cid = d.next_client_id
+        d.next_client_id += 1u64
+        d.epoll_add(cfd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_client_tag(cid))
+        d.clients.push(ClientConn {
+            id: cid,
+            fd: cfd,
+            in_buf: std.bytes.Bytes.new(),
+            out_buf: std.bytes.Bytes.new(),
+            close_after_flush: false,
+            closed: false,
+            wait_req: .None,
+        })
+        guard += 1u64
+    }
+}
+
+priv fn Daemon.read_client(
+    mut d: Daemon,
+    client_id: u64,
+) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    let .Some(cidx) = d.find_client(client_id) else { return }
+    let fd = d.clients[cidx].fd
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let loops: u64 = 0u64
+    while loops < 16u64 {
+        let n = std.os.Libc.read(fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { break }
+                d.clients[cidx].closed = true
+                return
+            }
+        }
+        if n <= 0i64 {
+            d.clients[cidx].closed = true
+            break
+        }
+        d.clients[cidx].in_buf.push_bytes(scratch[0u64..n.to_u64()])
+        if d.clients[cidx].in_buf.len() > MAX_IPC_FRAME_BYTES {
+            d.clients[cidx].closed = true
+            return
+        }
+        loops += 1u64
+    }
+
+    while true {
+        let .Some(cidx2) = d.find_client(client_id) else { return }
+        let .Some(line) = take_line_frame(mut d.clients[cidx2].in_buf) else { break }
+        if line.len() == 0u64 { continue }
+        let req = decode_request_line(line.view_of()) catch {
+            std.json.Bad { .. } => {
+                d.queue_response(cidx2, .Error { message: "malformed JSON request" })
+                d.flush_client(cidx2)
+                continue
+            }
+        }
+        d.handle_request(cidx2, req)
+        if d.find_client(client_id) is .Some(cidx3) {
+            d.flush_client(cidx3)
+        }
+    }
+}
+
+priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSys } {
+    let i: u64 = d.clients.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        if d.clients[idx].closed {
+            let fd = d.clients[idx].fd
+            d.epoll_del(fd)
+            std.os.close_quiet(std.os.from_raw(fd))
+            let _ = try d.clients.remove(idx)
+        }
+        i = idx
+    }
+}
+
+priv fn Daemon.shutdown(mut d: Daemon) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.os.EpollSys } {
+    while d.live_panes.len() > 0u64 {
+        let pid = d.live_panes[0].id
+        d.kill_live_pane(pid)
+    }
+    let i: u64 = 0u64
+    while i < d.clients.len() {
+        let fd = d.clients[i].fd
+        d.epoll_del(fd)
+        std.os.close_quiet(std.os.from_raw(fd))
+        i += 1u64
+    }
+    d.clients.clear()
+    if d.listener_fd >= 0i32 {
+        d.epoll_del(d.listener_fd)
+        std.os.close_quiet(std.os.from_raw(d.listener_fd))
+        d.listener_fd = -1i32
+    }
+    if d.ep_fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(d.ep_fd))
+        d.ep_fd = -1i32
+    }
+    std.os.unlink_quiet(d.socket_path)
+}
+
+/// Runs the bmux daemon event loop until `KillServer` is received.
+pub fn run_daemon(
+    socket_path: str,
+    session_name: str,
+) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+
+    // Ensure parent directory exists with 0700 permissions.
+    let parent_dir = std.path.parent(socket_path) catch { NotFound => "" }
+    if !parent_dir.is_empty() {
+        std.sys.Fs.make_dir_all(parent_dir) catch {
+            std.sys.IoError { .. } => return .Err("failed to create socket directory '$parent_dir'")
+        }
+        chmod_path_quiet(parent_dir, 448u32) // 0700
+    }
+
+    // Refuse to clobber a live daemon; unlink stale socket file if connect fails.
+    let live_probe = try std.os.unix_connect(socket_path)
+    match move live_probe {
+        .Ok(probe_fd) => {
+            std.os.close_quiet(move probe_fd)
+            return .Err("daemon already listening on $socket_path")
+        }
+        .Err(_) => {
+            std.os.unlink_quiet(socket_path)
+        }
+    }
+
+    let listener = std.os.unix_listen(socket_path, 64i32) catch {
+        std.os.Errno { code } => return .Err("unix_listen failed on $socket_path (errno $code)")
+    }
+    chmod_path_quiet(socket_path, 384u32) // 0600
+    let _ = try std.os.set_nonblocking(listener)
+    let listener_fd = std.os.into_raw(move listener)
+
+    let ep_fd = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(std.os.from_raw(listener_fd))
+            std.os.unlink_quiet(socket_path)
+            return .Err("epoll_create1 failed (errno $code)")
+        }
+    }
+
+    let arch = std.os.host_cpu()
+    let layout = std.os.epoll_layout(arch)
+
+    let d = Daemon {
+        socket_path: socket_path.clone(),
+        session_name: session_name.clone(),
+        listener_fd,
+        ep_fd,
+        arch,
+        model: SessionModel.new(session_name),
+        status: StatusTracker.new(),
+        live_panes: [],
+        clients: [],
+        next_client_id: 1u64,
+        running: true,
+    }
+    d.epoll_add(listener_fd, std.os.EPOLLIN, TAG_LISTENER)
+
+    let evs = std.os.EpollEvents { words: [0u32; 256] }
+    while d.running {
+        let ready = std.os.EpollSys.epoll_wait(d.ep_fd, mut evs, 64i32, 25i32) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { 0i32 } else { break }
+            }
+        }
+        let ei: i32 = 0i32
+        while ei < ready {
+            let idx = ei.to_u64()
+            let flags = std.os.ep_event_flags(evs, layout, idx)
+            let tag = std.os.ep_event_data(evs, layout, idx)
+            if tag == TAG_LISTENER {
+                d.accept_clients()
+            } else {
+                let kind = tag >> TAG_KIND_SHIFT
+                let id = tag & TAG_ID_MASK
+                if kind == TAG_KIND_PTY {
+                    d.drain_pty(id)
+                } else if kind == TAG_KIND_CLIENT {
+                    if (flags & std.os.EPOLLIN) != 0u32 {
+                        d.read_client(id)
+                    }
+                    if (flags & std.os.EPOLLOUT) != 0u32 {
+                        if d.find_client(id) is .Some(cidx) {
+                            d.flush_client(cidx)
+                        }
+                    }
+                    if (flags & (std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+                        if d.find_client(id) is .Some(cidx) {
+                            if d.clients[cidx].out_buf.len() == 0u64 {
+                                d.clients[cidx].closed = true
+                            }
+                        }
+                    }
+                }
+            }
+            ei += 1i32
+        }
+        d.poll_exited_panes()
+        d.evaluate_waits()
+        d.reap_closed_clients()
+    }
+
+    d.shutdown()
+    .Ok(())
+}

@@ -1,0 +1,64 @@
+/// Unit tests for `protocol.blood` JSON IPC framing and serialization.
+namespace bmux
+
+test "IPC request and response round-trip through newline framing" {
+    let req = IpcRequest.SetStatus {
+        pane_id: .Some(3u64),
+        id: "build/test",
+        state: "blocked",
+        kind: "permission",
+        progress: .Some(75u8),
+        app: "claude",
+        title: "Approval",
+        msg: "Run deploy?",
+    }
+    let frame = encode_request_frame(req)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(frame.view_of())
+    buf.push_str("partial")
+
+    let .Some(line) = take_line_frame(mut buf) else {
+        assert false
+        return
+    }
+    let decoded = decode_request_line(line.view_of()) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert decoded == req
+    assert (buf.to_str() ?? "") == "partial"
+
+    let resp = IpcResponse.WaitResult {
+        pane_id: 3u64,
+        matched: true,
+        timed_out: false,
+        summary: PaneStatusSummary {
+            pane_id: 3u64,
+            state: .Blocked,
+            kind: "permission",
+            progress: .Some(75u8),
+            app: "claude",
+            title: "Approval",
+            msg: "Run deploy?",
+            needs_attention: true,
+            record_count: 1u64,
+        },
+    }
+    let rframe = encode_response_frame(resp)
+    let rbuf = std.bytes.Bytes.new()
+    rbuf.push_bytes(rframe.view_of())
+    let .Some(rline) = take_line_frame(mut rbuf) else {
+        assert false
+        return
+    }
+    let rdec = decode_response_line(rline.view_of()) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert rdec == resp
+    assert rbuf.len() == 0u64
+}

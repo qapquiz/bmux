@@ -1,0 +1,101 @@
+/// Unit tests for `layout.blood`.
+namespace bmux
+
+test "single pane layout fills area with no dividers" {
+    let t = LayoutTree.single(1u64)
+    let res = t.compute(Rect.new(20u16, 0u16, 100u16, 40u16))
+    assert res.panes.len() == 1u64
+    assert res.dividers.len() == 0u64
+    assert res.panes[0] == PanePlacement { pane_id: 1u64, rect: Rect.new(20u16, 0u16, 100u16, 40u16) }
+}
+
+test "horizontal and vertical splits produce disjoint rects and dividers" {
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(2u64, 3u64, .Vertical)
+
+    let ids = t.pane_ids()
+    assert ids.len() == 3u64
+    assert ids[0] == 1u64
+    assert ids[1] == 2u64
+    assert ids[2] == 3u64
+
+    let res = t.compute(Rect.new(0u16, 0u16, 101u16, 41u16))
+    assert res.panes.len() == 3u64
+    assert res.dividers.len() == 2u64
+
+    // Pane 1: left half (50 cols), divider at x=50, right half (50 cols)
+    assert res.panes[0].rect == Rect.new(0u16, 0u16, 50u16, 41u16)
+    // Pane 2: top-right (50x20), divider at y=20, Pane 3: bottom-right (50x20)
+    assert res.panes[1].rect == Rect.new(51u16, 0u16, 50u16, 20u16)
+    assert res.panes[2].rect == Rect.new(51u16, 21u16, 50u16, 20u16)
+
+    assert res.dividers[0] == Divider { axis: .Horizontal, x: 50u16, y: 0u16, len: 41u16 }
+    assert res.dividers[1] == Divider { axis: .Vertical, x: 51u16, y: 20u16, len: 50u16 }
+}
+
+test "directional focus navigates across nested splits" {
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(2u64, 3u64, .Vertical)
+    let res = t.compute(Rect.new(0u16, 0u16, 101u16, 41u16))
+    let view = res.panes.view_of()
+
+    assert focus_in_direction(view, 1u64, .Right) == .Some(2u64)
+    assert focus_in_direction(view, 1u64, .Left) is .None
+    assert focus_in_direction(view, 2u64, .Down) == .Some(3u64)
+    assert focus_in_direction(view, 3u64, .Up) == .Some(2u64)
+    assert focus_in_direction(view, 3u64, .Left) == .Some(1u64)
+    assert focus_in_direction(view, 2u64, .Left) == .Some(1u64)
+}
+
+test "resize adjusts enclosing split ratio and clamps safely" {
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+
+    // Grow pane 1 by +200 permille -> 700/300
+    assert t.resize(1u64, .Horizontal, 200i32)
+    let r1 = t.compute(Rect.new(0u16, 0u16, 101u16, 20u16))
+    assert r1.panes[0].rect.w == 70u16
+    assert r1.panes[1].rect.w == 30u16
+
+    // Growing pane 2 shrinks first's ratio -> 700 - 1000 clamped to 100
+    assert t.resize(2u64, .Horizontal, 1000i32)
+    let r2 = t.compute(Rect.new(0u16, 0u16, 101u16, 20u16))
+    assert r2.panes[0].rect.w == 10u16
+    assert r2.panes[1].rect.w == 90u16
+
+    // Axis with no split returns false
+    assert !t.resize(1u64, .Vertical, 100i32)
+}
+
+test "closing a pane promotes its sibling and empties cleanly on last pane" {
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(2u64, 3u64, .Vertical)
+
+    assert t.close(2u64) == .Some(3u64)
+    assert !t.contains(2u64)
+    assert t.contains(1u64)
+    assert t.contains(3u64)
+
+    assert t.close(1u64) == .Some(3u64)
+    let ids = t.pane_ids()
+    assert ids.len() == 1u64
+    assert ids[0] == 3u64
+
+    assert t.close(3u64) is .None
+    assert t.first_pane() is .None
+    assert t.pane_ids().len() == 0u64
+}
+
+test "degenerate tiny area does not trap or underflow" {
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(2u64, 3u64, .Vertical)
+
+    let tiny = t.compute(Rect.new(0u16, 0u16, 2u16, 1u16))
+    assert tiny.panes.len() == 3u64
+    let zero = t.compute(Rect.new(0u16, 0u16, 0u16, 0u16))
+    assert zero.panes.len() == 0u64
+}

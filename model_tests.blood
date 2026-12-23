@@ -1,0 +1,54 @@
+/// Unit tests for `model.blood`.
+namespace bmux
+
+test "workspace creation, splitting, focusing, and closing" {
+    let m = SessionModel.new("default")
+    let (ws1, p1) = m.create_workspace("agents", "/bin/bash", "/tmp")
+    assert ws1 == 1u64
+    assert p1 == 1u64
+    assert m.active_ws == .Some(1u64)
+    assert m.active_pane_id() == .Some(1u64)
+
+    let .Some(p2) = m.split_pane(p1, .Horizontal, "claude", "/tmp") else {
+        assert false
+        return
+    }
+    assert p2 == 2u64
+    assert m.active_pane_id() == .Some(2u64)
+
+    let (ws2, p3) = m.create_workspace("", "/bin/bash", "/home")
+    assert ws2 == 2u64
+    assert p3 == 3u64
+    assert m.workspaces[1].name == "ws-2"
+    assert m.focus_workspace_index(0u64) == .Some(1u64)
+    assert m.active_ws == .Some(1u64)
+
+    // Focus pane in another workspace switches active workspace too
+    assert m.focus_pane(p3)
+    assert m.active_ws == .Some(2u64)
+    assert m.active_pane_id() == .Some(3u64)
+
+    // Directional focus inside ws1
+    assert m.focus_pane(p2)
+    assert m.focus_direction(Rect.new(0u16, 0u16, 100u16, 40u16), .Left) == .Some(p1)
+    assert m.active_pane_id() == .Some(p1)
+
+    // Closing last pane of ws2 removes ws2
+    assert m.close_pane(p3)
+    assert m.workspaces.len() == 1u64
+    assert m.panes.len() == 2u64
+}
+
+test "closing workspace removes all owned panes and updates active workspace" {
+    let m = SessionModel.new("dev")
+    let (ws1, p1) = m.create_workspace("one", "sh", "/")
+    let _ = m.split_pane(p1, .Vertical, "sh", "/")
+    let (ws2, _) = m.create_workspace("two", "sh", "/")
+
+    assert m.active_ws == .Some(ws2)
+    let removed = m.close_workspace(ws1)
+    assert removed.len() == 2u64
+    assert m.workspaces.len() == 1u64
+    assert m.panes.len() == 1u64
+    assert m.active_ws == .Some(ws2)
+}

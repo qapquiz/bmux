@@ -1,0 +1,104 @@
+/// Unit tests for OSC 7501 `status.blood` including integration with `vt.Terminal`.
+namespace bmux
+
+test "vt.Terminal parses OSC 7501 query and report into status tracker" {
+    let term = vt.Terminal.new(24u64, 80u64)
+    let tracker = StatusTracker.new()
+
+    // Feed an OSC 7501 feature query — vt should emit an automatic Reply event.
+    term.feed_str("\x1b]7501;?\x1b\\")
+    let evs: Vec<vt.Event> = []
+    term.drain_events(mut evs)
+    assert evs.len() == 1u64
+    assert evs[0] is .Reply(_)
+
+    // Feed a blocked permission report with base64 message ("Allow rm -rf?").
+    let msg_b64 = std.enc.base64_str(std.bytes.of_str("Allow rm -rf?").view_of(), .Standard)
+    term.feed_str("\x1b]7501;state=blocked:kind=permission:app=claude:msg=$msg_b64\x1b\\")
+    let evs2: Vec<vt.Event> = []
+    term.drain_events(mut evs2)
+    assert evs2.len() == 1u64
+    let applied = false
+    if evs2[0] is .OscExt(ox) {
+        if ox is .ProgramStatus { status, .. } {
+            if status is .Report { state, fields } {
+                applied = tracker.apply_vt_report(1u64, state, fields.view_of())
+            }
+        }
+    }
+    assert applied
+
+    let sum = tracker.summarize_pane(1u64)
+    assert sum.state == .Blocked
+    assert sum.kind == "permission"
+    assert sum.app == "claude"
+    assert sum.msg == "Allow rm -rf?"
+    assert sum.needs_attention
+}
+
+test "OSC 133 prompt boundary clears working and blocked but preserves done and error" {
+    let tracker = StatusTracker.new()
+    assert tracker.set_manual(1u64, "task/build", .Some(.Working), "", .Some(50u8), "cargo", "", "building")
+    assert tracker.set_manual(1u64, "task/perm", .Some(.Blocked), "permission", .None, "claude", "", "approve?")
+    assert tracker.set_manual(1u64, "task/lint", .Some(.Done), "", .None, "blood", "", "passed")
+
+    assert tracker.clear_active_on_boundary(1u64)
+    let recs = tracker.records_for(1u64)
+    assert recs.len() == 1u64
+    assert recs[0].id == "task/lint"
+    assert recs[0].state == .Done
+
+    // Acknowledging clears needs_attention while keeping the Done badge
+    assert tracker.summarize_pane(1u64).needs_attention
+    assert tracker.acknowledge(1u64)
+    assert !tracker.summarize_pane(1u64).needs_attention
+    assert tracker.summarize_pane(1u64).state == .Done
+}
+
+test "hierarchical id clear removes child sub-records" {
+    let tracker = StatusTracker.new()
+    assert tracker.set_manual(1u64, "build", .Some(.Working), "", .Some(10u8), "make", "", "root")
+    assert tracker.set_manual(1u64, "build/test", .Some(.Working), "", .Some(20u8), "make", "", "child")
+    assert tracker.set_manual(1u64, "other", .Some(.Done), "", .None, "make", "", "keep")
+
+    assert tracker.set_manual(1u64, "build", .None, "", .None, "", "", "")
+    let recs = tracker.records_for(1u64)
+    assert recs.len() == 1u64
+    assert recs[0].id == "other"
+}
+
+test "attention queue prioritizes blocked over error over done and rotates" {
+    let tracker = StatusTracker.new()
+    let _ = tracker.set_manual(1u64, "", .Some(.Done), "", .None, "a", "", "done")
+    let _ = tracker.set_manual(2u64, "", .Some(.Error), "", .None, "b", "", "err")
+    let _ = tracker.set_manual(3u64, "", .Some(.Blocked), "question", .None, "c", "", "q1")
+    let _ = tracker.set_manual(4u64, "", .Some(.Blocked), "permission", .None, "d", "", "p2")
+
+    let panes: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+    assert tracker.next_attention_pane(panes, .None) == .Some(3u64)
+    assert tracker.next_attention_pane(panes, .Some(3u64)) == .Some(4u64)
+    assert tracker.next_attention_pane(panes, .Some(4u64)) == .Some(3u64)
+
+    // Clear both blocked panes -> error pane 2 wins
+    let _ = tracker.clear_active_on_boundary(3u64)
+    let _ = tracker.clear_active_on_boundary(4u64)
+    assert tracker.next_attention_pane(panes, .None) == .Some(2u64)
+
+    // Acknowledge error pane 2 -> unacked done pane 1 wins
+    let _ = tracker.acknowledge(2u64)
+    assert tracker.next_attention_pane(panes, .None) == .Some(1u64)
+}
+
+test "outer OSC 7501 formatter aggregates session state and emits clear when idle" {
+    let tracker = StatusTracker.new()
+    let panes: [u64; 2] = [1u64, 2u64]
+    assert tracker.format_outer_osc7501(panes) == "\x1b]7501;state=clear\x1b\\"
+
+    let _ = tracker.set_manual(1u64, "", .Some(.Working), "", .Some(42u8), "codex", "", "running")
+    let seq1 = tracker.format_outer_osc7501(panes)
+    assert seq1.contains("state=working:progress=42:app=codex:msg=")
+
+    let _ = tracker.set_manual(2u64, "", .Some(.Blocked), "auth", .None, "ssh", "", "passphrase")
+    let seq2 = tracker.format_outer_osc7501(panes)
+    assert seq2.contains("state=blocked:kind=auth:app=ssh:msg=")
+}
