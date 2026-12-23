@@ -359,25 +359,32 @@ priv fn convert_vt_attrs(s: vt.Style) -> u16 {
     }
 }
 
-priv fn Daemon.active_view_dims(d: Daemon) -> (u16, u16, bool, u16) {
+priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
+    let stages: Vec<Rect> = []
     let i: u64 = 0u64
     let n = d.clients.len()
     while i < n {
         if d.clients[i].attached && !d.clients[i].closed {
-            return (d.clients[i].view_cols, d.clients[i].view_rows, d.clients[i].sidebar_visible, d.clients[i].sidebar_width)
+            let (_, st) = compute_workspace_area_with(
+                d.clients[i].view_cols,
+                d.clients[i].view_rows,
+                d.clients[i].sidebar_visible,
+                d.clients[i].sidebar_width,
+            )
+            stages.push(st)
         }
         i += 1u64
     }
-    (80u16, 24u16, false, DEFAULT_SIDEBAR_WIDTH)
+    negotiate_stage_dims(stages.view_of())
 }
 
-/// Resizes live PTYs and `vt.Terminal` instances in the active workspace to match the attached layout.
+/// Resizes live PTYs and `vt.Terminal` instances in the active workspace to match the
+/// negotiated multi-client stage dimensions (smallest attached client width & height).
 priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     let .Some(ws_id) = d.model.active_ws else { return }
     let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
-    let (cols, rows, sb_vis, sb_w) = d.active_view_dims()
-    let (_, stage_rect) = compute_workspace_area_with(cols, rows, sb_vis, sb_w)
-    let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
+    let (stage_w, stage_h) = d.negotiated_stage_dims()
+    let layout_res = d.model.workspaces[ws_idx].layout.compute(Rect.new(0u16, 0u16, stage_w, stage_h))
     let i: u64 = 0u64
     while i < layout_res.panes.len() {
         let pl = layout_res.panes[i]
@@ -463,7 +470,11 @@ priv fn Daemon.build_render_frame(
     d.frame_seq += 1u64
     let seq = d.frame_seq
     let session = d.build_session_snapshot()
-    let (sb_w, stage_rect) = compute_workspace_area_with(cols, rows, sidebar_visible, desired_sb_width)
+    let (sb_w, raw_stage) = compute_workspace_area_with(cols, rows, sidebar_visible, desired_sb_width)
+    let (neg_w, neg_h) = d.negotiated_stage_dims()
+    let eff_w = if neg_w < raw_stage.w { neg_w } else { raw_stage.w }
+    let eff_h = if neg_h < raw_stage.h { neg_h } else { raw_stage.h }
+    let stage_rect = Rect.new(raw_stage.x, raw_stage.y, eff_w, eff_h)
 
     let dividers: Vec<Divider> = []
     let pane_frames: Vec<WirePaneFrame> = []
@@ -614,6 +625,8 @@ priv fn Daemon.handle_request(
             d.clients[client_idx].attached = false
             d.clients[client_idx].close_after_flush = true
             d.queue_response(client_idx, .Ok)
+            d.sync_active_layout_sizes()
+            d.dirty_state = true
         }
         .CreateWorkspace { name, command, cwd, cols, rows } => {
             let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
@@ -743,8 +756,8 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Error { message: "invalid focus dir '$dir'" })
                 return
             }
-            let (cols, rows, sb_vis, sb_w) = d.active_view_dims()
-            let (_, stage_rect) = compute_workspace_area_with(cols, rows, sb_vis, sb_w)
+            let (stage_w, stage_h) = d.negotiated_stage_dims()
+            let stage_rect = Rect.new(0u16, 0u16, stage_w, stage_h)
             let next_opt = d.model.focus_direction(stage_rect, fdir)
             if next_opt is .Some(pid) {
                 let _ = d.status.acknowledge(pid)
@@ -1224,17 +1237,23 @@ priv fn Daemon.read_client(
     }
 }
 
-priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSys } {
+priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { BmuxSys, std.os.Libc, std.os.EpollSys } {
+    let reaped_attached = false
     let i: u64 = d.clients.len()
     while i > 0u64 {
         let idx = i - 1u64
         if d.clients[idx].closed {
+            if d.clients[idx].attached { reaped_attached = true }
             let fd = d.clients[idx].fd
             d.epoll_del(fd)
             std.os.close_quiet(std.os.from_raw(fd))
             let _ = try d.clients.remove(idx)
         }
         i = idx
+    }
+    if reaped_attached {
+        d.sync_active_layout_sizes()
+        d.dirty_state = true
     }
 }
 
@@ -1271,12 +1290,13 @@ pub fn run_daemon(
     std.sys.Process.ignore_sigpipe()
 
     // Ensure parent directory exists with 0700 permissions.
-    let parent_dir = std.path.parent(socket_path) catch { NotFound => "" }
-    if !parent_dir.is_empty() {
-        std.sys.Fs.make_dir_all(parent_dir) catch {
-            std.sys.IoError { .. } => return .Err("failed to create socket directory '$parent_dir'")
+    if (try std.path.parent(socket_path)) is .Ok(parent_dir) {
+        if !parent_dir.is_empty() {
+            std.sys.Fs.make_dir_all(parent_dir) catch {
+                std.sys.IoError { .. } => return .Err("failed to create socket directory '$parent_dir'")
+            }
+            chmod_path_quiet(parent_dir, 448u32) // 0700
         }
-        chmod_path_quiet(parent_dir, 448u32) // 0700
     }
 
     // Refuse to clobber a live daemon; unlink stale socket file if connect fails.

@@ -262,8 +262,16 @@ pub fn run_attach(
                     let prev_copy = router.copy_mode
                     let prev_search = router.search_active
                     let prev_sbuf = router.search_buf.clone()
+                    let prev_ren = router.rename_active
+                    let prev_rbuf = router.rename_buf.clone()
                     let cmd = router.handle_event(ev, screen.rx.view_of())
-                    if router.prefix_active != prev_prefix || router.copy_mode != prev_copy || router.search_active != prev_search || router.search_buf != prev_sbuf {
+                    if router.prefix_active != prev_prefix
+                        || router.copy_mode != prev_copy
+                        || router.search_active != prev_search
+                        || router.search_buf != prev_sbuf
+                        || router.rename_active != prev_ren
+                        || router.rename_buf != prev_rbuf
+                    {
                         needs_redraw = true
                     }
                     match cmd {
@@ -336,6 +344,16 @@ pub fn run_attach(
                             let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
                             needs_redraw = true
                         }
+                        .RenameActiveWorkspace(new_name) => {
+                            if latest_frame is .Some(f) {
+                                if f.session.active_ws is .Some(ws_id) {
+                                    let _ = send_req_nonblock(sock_fd, .RenameWorkspace { ws_id, name: new_name.clone() })
+                                    flash_msg = "renamed workspace to '$new_name'"
+                                    flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                                }
+                            }
+                            needs_redraw = true
+                        }
                     }
                     ev_guard += 1u64
                 }
@@ -369,6 +387,8 @@ pub fn run_attach(
                     router.copy_mode,
                     router.search_active,
                     router.search_buf,
+                    router.rename_active,
+                    router.rename_buf,
                     flash_msg,
                     spin_tick,
                     mut screen.grid,

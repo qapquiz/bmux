@@ -72,10 +72,26 @@ pub fn compute_workspace_area_with(
         let sb_w: u16 = if total_cols >= req_w + 30u16 { req_w } else { 20u16 }
         let stage_x = sb_w + 1u16
         let stage_w = if total_cols > stage_x { total_cols - stage_x } else { 1u16 }
-        (sb_w, Rect { x: stage_x, y: 0u16, w: stage_w, h: main_h })
+        (sb_w, Rect.new(stage_x, 0u16, stage_w, main_h))
     } else {
-        (0u16, Rect { x: 0u16, y: 0u16, w: total_cols, h: main_h })
+        (0u16, Rect.new(0u16, 0u16, total_cols, main_h))
     }
+}
+
+/// Negotiates shared pane-stage dimensions across multiple attached clients using the
+/// smallest width and smallest height so no client clips any pane.
+pub fn negotiate_stage_dims(stages: [Rect]) -> (u16, u16) {
+    if stages.len() == 0u64 { return (80u16, 23u16) }
+    let min_w = stages[0].w
+    let min_h = stages[0].h
+    let i: u64 = 1u64
+    let n = stages.len()
+    while i < n {
+        if stages[i].w > 0u16 && stages[i].w < min_w { min_w = stages[i].w }
+        if stages[i].h > 0u16 && stages[i].h < min_h { min_h = stages[i].h }
+        i += 1u64
+    }
+    (if min_w == 0u16 { 1u16 } else { min_w }, if min_h == 0u16 { 1u16 } else { min_h })
 }
 
 /// Computes `(effective_sidebar_width, pane_stage_rect)` using `DEFAULT_SIDEBAR_WIDTH`.

@@ -117,7 +117,10 @@ pub fn SessionModel.focus_workspace_index(mut m: SessionModel, index: u64) -> Op
 pub fn SessionModel.active_pane_id(m: SessionModel) -> Option<u64> {
     let .Some(ws_id) = m.active_ws else { return .None }
     let .Some(idx) = m.find_ws_index(ws_id) else { return .None }
-    m.workspaces[idx].active_pane
+    match m.workspaces[idx].active_pane {
+        .Some(pid) => if m.workspaces[idx].layout.contains(pid) { .Some(pid) } else { m.workspaces[idx].layout.first_pane() }
+        .None => m.workspaces[idx].layout.first_pane()
+    }
 }
 
 /// Splits `target_pane` along `axis`, returning the newly allocated pane ID.

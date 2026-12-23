@@ -273,6 +273,8 @@ priv fn render_status_bar(
     copy_mode: bool,
     search_active: bool,
     search_buf: str,
+    rename_active: bool,
+    rename_buf: str,
     flash_msg: str,
     mut grid: terminal.Grid,
 ) {
@@ -308,7 +310,12 @@ priv fn render_status_bar(
     let sess_txt = " bmux:${frame.session.session_name} "
     col += terminal.put_str_clipped(mut grid, col, y, w - col, sess_txt, sess_st)
 
-    if copy_mode && col < w {
+    if rename_active && col < w {
+        let ren_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(240u8, 168u8, 48u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, " RENAME ", ren_st)
+        let s_st = terminal.style_fg_bg(fg_hi, bg)
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, " $rename_buf", s_st)
+    } else if copy_mode && col < w {
         let copy_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(75u8, 194u8, 197u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " COPY ", copy_st)
         if search_active && col < w {
@@ -320,10 +327,10 @@ priv fn render_status_bar(
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " $prefix_str ", pref_st)
     }
 
-    if !flash_msg.is_empty() && col < w {
+    if !flash_msg.is_empty() && !rename_active && col < w {
         let fl_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
         col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $flash_msg", fl_st)
-    } else if !copy_mode {
+    } else if !copy_mode && !rename_active {
         if blocked_n > 0u64 && col < w {
             let blk_st = terminal.style_full(terminal.rgb(240u8, 168u8, 48u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
             col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $blocked_n blocked", blk_st)
@@ -342,10 +349,12 @@ priv fn render_status_bar(
         }
     }
 
-    let hint = if copy_mode {
+    let hint = if rename_active {
+        "Enter confirm  Esc cancel "
+    } else if copy_mode {
         "j/k scroll  PgUp/Dn  g/G  /search  y yank  q exit "
     } else {
-        "Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b [ scroll  ^b d detach "
+        "Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b , rename  ^b [ scroll  ^b d detach "
     }
     if w > col + hint.len() + 2u64 {
         let _ = terminal.put_str_clipped(mut grid, w - hint.len(), y, hint.len(), hint, base_st)
@@ -361,6 +370,8 @@ pub fn render_frame_into_grid(
     copy_mode: bool,
     search_active: bool,
     search_buf: str,
+    rename_active: bool,
+    rename_buf: str,
     flash_msg: str,
     spin_tick: u64,
     mut grid: terminal.Grid,
@@ -398,5 +409,5 @@ pub fn render_frame_into_grid(
         pi += 1u64
     }
 
-    render_status_bar(frame, prefix_active, prefix_str, copy_mode, search_active, search_buf, flash_msg, mut grid)
+    render_status_bar(frame, prefix_active, prefix_str, copy_mode, search_active, search_buf, rename_active, rename_buf, flash_msg, mut grid)
 }

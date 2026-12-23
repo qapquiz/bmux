@@ -8,10 +8,8 @@ pub struct KeyRouter {
     pub copy_mode: bool,
     pub search_active: bool,
     pub search_buf: str,
-}
-
-pub fn KeyRouter.new() -> KeyRouter {
-    KeyRouter.with_prefix(98u8)
+    pub rename_active: bool,
+    pub rename_buf: str,
 }
 
 pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
@@ -22,6 +20,8 @@ pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
         copy_mode: false,
         search_active: false,
         search_buf: "",
+        rename_active: false,
+        rename_buf: "",
     }
 }
 
@@ -46,6 +46,7 @@ pub enum KeyCommand {
     ScrollPane { mode: str, delta: i64 },
     SearchScrollback(str),
     YankViewport,
+    RenameActiveWorkspace(str),
 }
 
 priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
@@ -234,6 +235,33 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 return .Noop
             }
 
+            // Inline workspace rename prompt (`Ctrl+b ,`)
+            if r.rename_active {
+                let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                if code == terminal.KEY_ESCAPE {
+                    r.rename_active = false
+                    r.rename_buf = ""
+                    return .Noop
+                }
+                if code == terminal.KEY_ENTER {
+                    let name = r.rename_buf.trim()
+                    r.rename_active = false
+                    r.rename_buf = ""
+                    return if name.is_empty() { .Noop } else { .RenameActiveWorkspace(move name) }
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    r.rename_buf = pop_last_utf8_char(r.rename_buf)
+                    return .Noop
+                }
+                if !has_ctrl && code >= 32u32 && code <= 0x10FFFFu32 && (code < 0xE000u32 || code > 0xF8FFu32) {
+                    let b = std.bytes.Bytes.with_capacity(4u64)
+                    push_utf8_scalar(mut b, code)
+                    let ch = b.to_str() ?? ""
+                    r.rename_buf.push(ch)
+                }
+                return .Noop
+            }
+
             // Copy / scrollback mode intercepts all keys until `q` / `Esc` / `y`.
             if r.copy_mode {
                 let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
@@ -315,6 +343,11 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                     r.search_active = false
                     r.search_buf = ""
                     return .EnterCopyMode
+                }
+                if code == 44u32 { // , opens inline workspace rename prompt
+                    r.rename_active = true
+                    r.rename_buf = ""
+                    return .Noop
                 }
                 if code == 100u32 || code == 68u32 { return .Detach } // d
                 if code == 37u32 || code == 124u32 { return .SplitHorizontal } // % or |

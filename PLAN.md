@@ -31,20 +31,22 @@
 
 | File | Responsibility | Status |
 |---|---|---|
-| `package.blood` | Blood manifest (`vt`, `terminal` deps; `ffi.symbols` for POSIX PTY/process syscalls) | Done |
-| `layout.blood` + `layout_tests.blood` | Pure binary split tree (`LayoutTree`), `Rect` geometry, `Divider`s, clamping resize, geometric `focus_in_direction` | Done |
+| `package.blood` | Blood manifest (`vt`, `terminal`, `toml` deps; `ffi.symbols` for POSIX PTY/process syscalls) | Done |
+| `layout.blood` + `layout_tests.blood` | Pure binary split tree (`LayoutTree`), `Rect` geometry, `Divider`s, clamping resize, geometric `focus_in_direction`, multi-client `negotiate_stage_dims` | Done |
 | `model.blood` + `model_tests.blood` | Pure `SessionModel` (`WorkspaceMeta`, `PaneMeta`, split/close/focus/rename) | Done |
 | `status.blood` + `status_tests.blood` | Pure `StatusTracker` (OSC 7501 records, hierarchical `id`, base64 decode, OSC 133/exit boundary clearing, attention queue, outer OSC 7501 formatter) | Done |
-| `protocol.blood` + `protocol_tests.blood` | `@derive(std.Json)` newline-delimited IPC `IpcRequest`/`IpcResponse` (including `Attach`, `ResizeClient`, `Detach`, `FocusDirection`, `FocusWorkspaceIndex`, `CycleWorkspace`, `RenderFrame` styled runs) | Done |
+| `config.blood` + `config_tests.blood` | TOML config loader (`$BMUX_CONFIG`, XDG, `~/.config/bmux/config.toml`) for custom prefix, sidebar visibility/width, mouse, theme, and default shell | Done |
+| `protocol.blood` + `protocol_tests.blood` | `@derive(std.Json)` newline-delimited IPC `IpcRequest`/`IpcResponse` (including `Attach`, `ResizeClient`, `Detach`, `FocusDirection`, `FocusWorkspaceIndex`, `CycleWorkspace`, `ScrollPane`, `SearchPane`, `YankPane`, `RenderFrame`) | Done |
 | `pty_posix.blood` + `pty_posix_tests.blood` | Pure-Blood, zero-C POSIX PTY (`posix_openpt`, `ptsname_r`, `TIOCSWINSZ`, `TIOCSCTTY`, pre-fork envp/argv prep) + `spawn_detached_process` | Done |
-| `daemon.blood` | Single-process `epoll` daemon multiplexing listener, IPC clients, streaming attach clients, and PTY FDs; owns live PTYs + `vt.Terminal`s; dynamic layout-driven PTY/VT resizing; `PendingWait` subscriptions | Done |
+| `daemon.blood` | Single-process `epoll` daemon multiplexing listener, IPC clients, streaming attach clients, and PTY FDs; owns live PTYs + `vt.Terminal`s; multi-client negotiated PTY/VT resizing; `PendingWait` subscriptions | Done |
 | `client.blood` | Socket path resolution, `ipc_call`, `daemon_is_alive`, `ensure_daemon_running` | Done |
 | `cli.blood` | CLI parser & human/`--json` renderer (`attach` / default no-arg attach, `new`, `ls`, `ws`, `pane`, `send`, `read`, `status`, `wait`, `attention`, `kill-server`, `__daemon`) | Done |
 | `main.blood` | Thin entrypoint wiring `Host`, `Libc`, `ProcSys`, `EpollSys`, `ExitCleanup`, `terminal.HostSys`, `terminal.TermWakeCtlSys`, `BmuxSys` | Done |
 | `demo.html` | Self-contained single-page video demo & interactive showcase (4-scene 48s timeline + live controls) | Done |
-| `keymap.blood` + `keymap_tests.blood` | `Ctrl+b` prefix state machine (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `a`, `H`/`J`/`K`/`L`, arrows, `Ctrl+b` literal), direct `Alt` chords (`Alt+1..9`, `Alt+h/j/k/l`, `Alt+n`, `Alt+b`), VT key & paste encoder | Done |
-| `render.blood` + `render_tests.blood` | `pkg/terminal` compositor: left sidebar with OSC 7501 badges/progress/msgs, split dividers, per-pane headers, clipped styled VT row blitter, active cursor routing, bottom status bar (`^B` prefix + attention counters) | Done |
-| `attach.blood` | Interactive TUI attach loop (`terminal.Host` raw alt-screen + `ExitCleanup`, `WakeChannel.wait_host` multiplexing TTY + SIGWINCH + daemon Unix socket, `terminal.Screen` diff presentation, upward outer OSC 7501 forwarding + `state=clear` on detach) | Done |
+| `keymap.blood` + `keymap_tests.blood` | Configurable `Ctrl+<key>` prefix router (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `a`, `,` inline rename, `[` copy/scroll/search/yank mode, `H`/`J`/`K`/`L`, arrows, literal double-prefix), direct `Alt` chords, VT key & paste encoder | Done |
+| `mouse.blood` + `mouse_tests.blood` | Pure mouse router: click sidebar workspaces/panes or split panes to focus, wheel scroll for scrollback, drag split dividers to resize | Done |
+| `render.blood` + `render_tests.blood` | `pkg/terminal` compositor: left sidebar with OSC 7501 badges/progress/msgs, split dividers, per-pane headers (incl. scrollback offset), clipped styled VT row blitter, active cursor routing, status bar (`^B`/`^A`, `COPY`, `/search`, `RENAME`, flash) | Done |
+| `attach.blood` | Interactive TUI attach loop (`terminal.Host` raw alt-screen + mouse + `ExitCleanup`, `WakeChannel.wait_host`, `terminal.Screen`, OSC 52 clipboard yank, upward outer OSC 7501 forwarding + `state=clear` on detach) | Done |
 
 ### Important Technical Notes for Next Agents
 1. **Why `pty_posix.blood` instead of `pkg/pty`:** On Debian 13 arm64 (this machine), `/usr/include/aarch64-linux-gnu/asm/bitsperlong.h` symlinks into `/usr/lib/linux/uapi/arm64/...`, which Blood's external-package C include sandbox refuses. Using `extern service BmuxSys` directly avoids C compilation altogether and links cleanly.
@@ -84,12 +86,12 @@
   - Wired `bmux` (no args) and `bmux attach [--no-sidebar]` with `terminal.Host` raw alt-screen + `ExitCleanup`, `WakeChannel.wait_host` multiplexing host TTY + SIGWINCH + daemon Unix socket, `terminal.Screen` diff rendering, and upward outer OSC 7501 forwarding (emitting `state=clear` on detach).
   - Verified with 8-step live interactive PTY E2E test (`attach`, typing, `Ctrl+b %`, live OSC 7501 badge + outer forwarding, `Alt+n`, `Alt+b`, `Ctrl+b d` clean detach with surviving daemon/panes, `kill-server`).
 
-### Milestone 3 — Polish & Daily-Driver Features [NEXT]
-- [ ] Per-pane scrollback viewing & copy mode (`Ctrl+b [` -> `j/k/PgUp/PgDn/q`, search, OSC 52 clipboard yank)
-- [ ] Mouse support (click sidebar workspace/pane to focus, click pane to focus, scroll wheel for scrollback, drag divider to resize)
-- [ ] Multi-client attach negotiation (smallest-client or active-client viewport sizing)
-- [ ] Configuration file (`~/.config/bmux/config.toml` via `pkg/toml`: custom prefix key, sidebar width/default, theme, shell, keybindings)
-- [ ] Workspace rename prompt / command palette overlay + `blood lint` cleanup across all modules
+### Milestone 3 — Polish & Daily-Driver Features [DONE]
+- [x] Per-pane scrollback viewing & copy mode (`Ctrl+b [` -> `j/k/PgUp/PgDn/g/G/q`, `/search` via `vt.search_find_all_icase`, `y` OSC 52 clipboard yank via `terminal.clip_seq`)
+- [x] Mouse support (`mouse.blood`: click sidebar workspaces/panes or split panes to focus, scroll wheel for scrollback, drag split dividers to resize)
+- [x] Multi-client attach negotiation (`negotiate_stage_dims` smallest-client sizing across attached clients, auto-restoring on detach/disconnect)
+- [x] Configuration file (`config.blood`: `~/.config/bmux/config.toml` / `$BMUX_CONFIG` via `pkg/toml` for custom prefix key, sidebar visibility/width, mouse, theme, and default shell)
+- [x] Inline workspace rename prompt (`Ctrl+b ,`) + `blood lint` warning cleanup across all `bmux` modules
 
 ---
 
@@ -105,3 +107,9 @@
   - `blood test`: `19 passed, 0 failed, 0 refused` (added `keymap_tests.blood` + `render_tests.blood`)
   - `blood build -o ./bmux`: `ok: built bmux.main -> ./bmux`
   - Live interactive PTY E2E (`bmux attach` in 100x28 PTY: boot render, live typing, `Ctrl+b %` split, OSC 7501 badge + outer-terminal forwarding, `Alt+n` attention jump, `Alt+b` sidebar toggle, `Ctrl+b d` clean detach + outer `state=clear` + surviving daemon, `kill-server`): **all 8 checks passed**, plus M1 8-step regression suite **passed**.
+- **2026-12-23 (M3 complete):**
+  - `blood check`: `ok: check`
+  - `blood test`: `26 passed, 0 failed, 0 refused` (added `mouse_tests.blood`, `config_tests.blood`, copy/rename `keymap_tests`, multi-client `layout_tests`)
+  - `blood lint`: zero warnings across all `bmux` source modules
+  - `blood build -o ./bmux`: `ok: built bmux.main -> ./bmux`
+  - Live interactive PTY E2E (`e2e_m3.py` custom TOML `ctrl-a` prefix, `Ctrl+a ,` inline rename, `Ctrl+a [` copy mode + scrollback + OSC 52 yank, SGR mouse focus, multi-client `110x28`+`80x20` viewport negotiation & restore, plus full M2 & M1 regression suites): **all passed**.

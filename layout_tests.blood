@@ -99,3 +99,13 @@ test "degenerate tiny area does not trap or underflow" {
     let zero = t.compute(Rect.new(0u16, 0u16, 0u16, 0u16))
     assert zero.panes.len() == 0u64
 }
+
+test "multi-client stage negotiation takes smallest width and height" {
+    let s1 = Rect.new(27u16, 0u16, 120u16, 40u16)
+    let s2 = Rect.new(27u16, 0u16, 73u16, 50u16)
+    let s3 = Rect.new(0u16, 0u16, 90u16, 24u16)
+    let all: [Rect; 3] = [s1, s2, s3]
+    let (w, h) = negotiate_stage_dims(all)
+    assert w == 73u16
+    assert h == 24u16
+}

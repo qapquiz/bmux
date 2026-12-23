@@ -6,7 +6,7 @@ priv fn km_key(code: u32, mods: u8) -> terminal.Event {
 }
 
 test "Ctrl+b prefix routes split, close, detach, and double Ctrl+b forwards literal 0x02" {
-    let r = KeyRouter.new()
+    let r = KeyRouter.with_prefix(98u8)
     let empty: [u8] = []
 
     assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
@@ -28,7 +28,7 @@ test "Ctrl+b prefix routes split, close, detach, and double Ctrl+b forwards lite
 }
 
 test "direct Alt shortcuts route attention, sidebar, workspaces, and directional focus" {
-    let r = KeyRouter.new()
+    let r = KeyRouter.with_prefix(98u8)
     let empty: [u8] = []
 
     assert r.handle_event(km_key(110u32, terminal.MOD_ALT), empty) == .NextAttention
@@ -42,7 +42,7 @@ test "direct Alt shortcuts route attention, sidebar, workspaces, and directional
 }
 
 test "normal keys, Ctrl chords, arrows, and releases encode properly" {
-    let r = KeyRouter.new()
+    let r = KeyRouter.with_prefix(98u8)
     let empty: [u8] = []
 
     assert r.handle_event(km_key(97u32, 0u8), empty) == .Forward("a")
@@ -56,7 +56,7 @@ test "normal keys, Ctrl chords, arrows, and releases encode properly" {
 }
 
 test "copy mode scrolls, searches, yanks, and exits cleanly" {
-    let r = KeyRouter.new()
+    let r = KeyRouter.with_prefix(98u8)
     let empty: [u8] = []
 
     assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
@@ -82,4 +82,19 @@ test "copy mode scrolls, searches, yanks, and exits cleanly" {
     // Yank exits copy mode
     assert r.handle_event(km_key(121u32, 0u8), empty) == .YankViewport
     assert !r.copy_mode
+}
+
+test "Ctrl+b comma renames active workspace and supports custom Ctrl+a prefix" {
+    let r = KeyRouter.with_prefix(97u8) // Ctrl+a
+    let empty: [u8] = []
+
+    assert r.handle_event(km_key(97u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.prefix_active
+    assert r.handle_event(km_key(44u32, 0u8), empty) == .Noop // ,
+    assert r.rename_active
+    assert r.handle_event(km_key(100u32, 0u8), empty) == .Noop // d
+    assert r.handle_event(km_key(101u32, 0u8), empty) == .Noop // e
+    assert r.handle_event(km_key(118u32, 0u8), empty) == .Noop // v
+    assert r.handle_event(km_key(terminal.KEY_ENTER, 0u8), empty) == .RenameActiveWorkspace("dev")
+    assert !r.rename_active
 }
