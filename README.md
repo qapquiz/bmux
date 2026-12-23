@@ -153,6 +153,14 @@ sidebar_width = 26        # clamped to 16..48
 theme = "dark"            # "dark" or "light"
 ```
 
+## Agent Skill
+
+This repository ships an agent skill at [skills/bmux/SKILL.md](skills/bmux/SKILL.md) so coding agents know how to inspect, split, drive, wait on, and report OSC 7501 status inside `bmux` sessions safely.
+
+```sh
+ln -sfn "$PWD/skills/bmux" ~/.agents/skills/bmux
+```
+
 ## Development
 
 See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history.
