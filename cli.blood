@@ -17,6 +17,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("Usage: bmux [--json] [-s|--session NAME] [--socket PATH] <command> [args]")
     write_out_line("")
     write_out_line("Commands:")
+    write_out_line("  attach [--no-sidebar]        (default when run with no command)")
     write_out_line("  new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]")
     write_out_line("  ls")
     write_out_line("  ws new|ls|focus|rename|close ...")
@@ -187,7 +188,7 @@ priv fn fail_msg(msg: str, as_json: bool) -> u8 needs { std.sys.Stdio } {
 /// Main CLI dispatcher called by `main()`.
 pub fn run_cli(
     raw_args: [str],
-) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let as_json = false
     let socket_override = ""
     let session_override = ""
@@ -214,13 +215,23 @@ pub fn run_cli(
         i += 1u64
     }
 
+    let (sock_path, sess_name) = resolve_socket_path(socket_override, session_override)
+
     if pos.len() == 0u64 {
-        print_usage()
-        return 0u8
+        return run_attach(sock_path, sess_name, true)
     }
 
-    let (sock_path, sess_name) = resolve_socket_path(socket_override, session_override)
     let cmd = pos[0].clone()
+
+    if cmd == "attach" || cmd == "a" {
+        let show_sidebar = true
+        let ai: u64 = 1u64
+        while ai < pos.len() {
+            if pos[ai] == "--no-sidebar" { show_sidebar = false }
+            ai += 1u64
+        }
+        return run_attach(sock_path, sess_name, show_sidebar)
+    }
 
     if cmd == "__daemon" {
         match run_daemon(sock_path, sess_name) {

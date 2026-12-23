@@ -1,0 +1,313 @@
+/// Interactive TUI attach client using `pkg/terminal` (`Host`, `Screen`, `WakeChannel`),
+/// streaming `RenderFrame`s from the daemon and forwarding aggregated OSC 7501 status upward.
+namespace bmux
+
+priv fn send_req_nonblock(fd: i32, req: IpcRequest) -> bool needs { std.os.Libc } {
+    let frame = encode_request_frame(req)
+    let raw = frame.view_of()
+    let written: u64 = 0u64
+    let total = raw.len()
+    let spins: u64 = 0u64
+    while written < total && spins < 256u64 {
+        let n = std.os.Libc.write(fd, raw[written..total]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN {
+                    spins += 1u64
+                    continue
+                }
+                return false
+            }
+        }
+        if n <= 0i64 { return false }
+        written += n.to_u64()
+    }
+    written == total
+}
+
+priv fn focus_dir_str(d: FocusDir) -> str {
+    match d {
+        .Left => "left"
+        .Right => "right"
+        .Up => "up"
+        .Down => "down"
+    }
+}
+
+priv fn split_axis_str(a: SplitAxis) -> str {
+    match a {
+        .Horizontal => "h"
+        .Vertical => "v"
+    }
+}
+
+priv fn frame_has_working_pane(f: RenderFrame) -> bool {
+    let i: u64 = 0u64
+    while i < f.session.panes.len() {
+        if f.session.panes[i].status.state == .Working { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Attaches the current interactive terminal to the bmux daemon at `socket_path`.
+pub fn run_attach(
+    socket_path: str,
+    session_name: str,
+    initial_sidebar: bool,
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    std.sys.Process.ignore_sigpipe()
+
+    match ensure_daemon_running(socket_path, session_name) {
+        .Ok(()) => ()
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bmux attach: $msg")
+            return 1u8
+        }
+    }
+
+    let host_opts = terminal.HostOptions {
+        mouse: false,
+        kitty: true,
+        probes: true,
+        inline: 0u16,
+    }
+    let host = terminal.Host.open_options(host_opts)
+    if !host.is_tty() {
+        let _ = host.close()
+        std.sys.Stdio.eprintln("bmux attach: stdout/stdin is not an interactive TTY")
+        return 1u8
+    }
+
+    let conn_fd_res = try std.os.unix_connect(socket_path)
+    let sock_fd: i32 = match move conn_fd_res {
+        .Ok(fd) => {
+            let _ = try std.os.set_nonblocking(fd)
+            std.os.into_raw(move fd)
+        }
+        .Err(std.os.Errno { code }) => {
+            let _ = host.close()
+            std.sys.Stdio.eprintln("bmux attach: cannot connect to $socket_path (errno $code)")
+            return 1u8
+        }
+    }
+
+    let wake = terminal.WakeChannel.open()
+    let sz0 = host.size()
+    let cur_cols: u16 = if sz0.ws_col == 0u16 { 80u16 } else { sz0.ws_col }
+    let cur_rows: u16 = if sz0.ws_row == 0u16 { 24u16 } else { sz0.ws_row }
+    let sidebar_visible = initial_sidebar
+
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cur_cols, cur_rows)
+    let router = KeyRouter.new()
+
+    if !send_req_nonblock(sock_fd, .Attach { cols: cur_cols, rows: cur_rows, sidebar_visible }) {
+        terminal.WakeChannel.close(move wake)
+        std.os.close_quiet(std.os.from_raw(sock_fd))
+        let _ = host.close()
+        std.sys.Stdio.eprintln("bmux attach: failed sending attach handshake")
+        return 1u8
+    }
+
+    let sock_in = std.bytes.Bytes.with_capacity(65_536u64)
+    let sock_scratch: [u8; 8192] = [0u8; 8192]
+    let tty_scratch: [u8; 1024] = [0u8; 1024]
+    let latest_frame: Option<RenderFrame> = .None
+    let last_outer_osc = ""
+    let rev: u64 = 0u64
+    let spin_tick: u64 = 0u64
+    let last_spin_ns: u64 = std.sys.Clock.now()
+    let needs_redraw = false
+    let running = true
+
+    while running {
+        let ready = wake.wait_host(mut host, sock_fd, 80_000_000i64)
+        if ready < 0i32 && ready != (0i32 - std.os.EINTR) {
+            break
+        }
+
+        // 1. Handle terminal resize / SIGCONT resume
+        if ready > 0i32 && (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
+            let sz = host.size()
+            let nc: u16 = if sz.ws_col == 0u16 { cur_cols } else { sz.ws_col }
+            let nr: u16 = if sz.ws_row == 0u16 { cur_rows } else { sz.ws_row }
+            if nc != cur_cols || nr != cur_rows || (ready & terminal.WAIT_RESUMED) != 0i32 {
+                cur_cols = nc
+                cur_rows = nr
+                screen.fit(cur_cols, cur_rows)
+                terminal.invalidate(mut screen.grid)
+                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                needs_redraw = true
+            }
+        }
+
+        // 2. Drain daemon socket frames
+        if ready > 0i32 && (ready & terminal.WAIT_EXTRA) != 0i32 {
+            let reads: u64 = 0u64
+            while reads < 32u64 {
+                let n = std.os.Libc.read(sock_fd, mut sock_scratch) catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EAGAIN || code == std.os.EINTR { break }
+                        running = false
+                        break
+                    }
+                }
+                if n <= 0i64 {
+                    running = false
+                    break
+                }
+                sock_in.push_bytes(sock_scratch[0u64..n.to_u64()])
+                if sock_in.len() > MAX_IPC_FRAME_BYTES * 2u64 {
+                    sock_in.clear()
+                    break
+                }
+                reads += 1u64
+            }
+
+            while true {
+                let .Some(line) = take_line_frame(mut sock_in) else { break }
+                if line.len() == 0u64 { continue }
+                let resp = decode_response_line(line.view_of()) catch {
+                    std.json.Bad { .. } => continue
+                }
+                if resp is .Frame(frame) {
+                    let outer = frame.session.outer_osc7501.clone()
+                    if outer != last_outer_osc && !outer.is_empty() {
+                        last_outer_osc = outer.clone()
+                        let ob = std.bytes.of_str(outer)
+                        let _ = host.write(ob.view_of())
+                    }
+                    latest_frame = .Some(move frame)
+                    needs_redraw = true
+                }
+            }
+        }
+
+        // 3. Drain host TTY input and route through KeyRouter
+        let want_read_tty = (ready > 0i32 && (ready & terminal.WAIT_INPUT) != 0i32) || screen.esc_due > 0u64
+        if running && want_read_tty {
+            let n = if ready > 0i32 && (ready & terminal.WAIT_INPUT) != 0i32 {
+                host.read(0u64, mut tty_scratch)
+            } else {
+                0i64
+            }
+            if n < 0i64 {
+                running = false
+            } else {
+                let got_len: u64 = if n > 0i64 { n.to_u64() } else { 0u64 }
+                screen.keys_from_host(host)
+                let now = host.now()
+                let ev_guard: u64 = 0u64
+                while ev_guard < 128u64 && running {
+                    let ev = screen.read_event_at(tty_scratch[0u64..got_len], now)
+                    got_len = 0u64
+                    if ev is .None { break }
+                    if ev is .Resize { cols, rows, .. } {
+                        let nc = if cols > 0u32 && cols < 65535u32 { cols.to_u16() } else { cur_cols }
+                        let nr = if rows > 0u32 && rows < 65535u32 { rows.to_u16() } else { cur_rows }
+                        if nc != cur_cols || nr != cur_rows {
+                            cur_cols = nc
+                            cur_rows = nr
+                            screen.fit(cur_cols, cur_rows)
+                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                            needs_redraw = true
+                        }
+                        ev_guard += 1u64
+                        continue
+                    }
+
+                    let prev_prefix = router.prefix_active
+                    let cmd = router.handle_event(ev, screen.rx.view_of())
+                    if router.prefix_active != prev_prefix {
+                        needs_redraw = true
+                    }
+                    match cmd {
+                        .Noop => ()
+                        .Detach => {
+                            let _ = send_req_nonblock(sock_fd, .Detach)
+                            running = false
+                        }
+                        .ToggleSidebar => {
+                            sidebar_visible = !sidebar_visible
+                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
+                            needs_redraw = true
+                        }
+                        .Forward(data) => {
+                            let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
+                        }
+                        .SplitHorizontal => {
+                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                        }
+                        .SplitVertical => {
+                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "v", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                        }
+                        .ClosePane => {
+                            if latest_frame is .Some(f) {
+                                if f.session.active_pane is .Some(pid) {
+                                    let _ = send_req_nonblock(sock_fd, .ClosePane { pane_id: pid })
+                                }
+                            }
+                        }
+                        .NewWorkspace => {
+                            let _ = send_req_nonblock(sock_fd, .CreateWorkspace { name: "", command: "", cwd: "", cols: cur_cols, rows: cur_rows })
+                        }
+                        .NextWorkspace => {
+                            let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: 1i32 })
+                        }
+                        .PrevWorkspace => {
+                            let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: -1i32 })
+                        }
+                        .FocusWorkspaceIndex(idx) => {
+                            let _ = send_req_nonblock(sock_fd, .FocusWorkspaceIndex { index: idx })
+                        }
+                        .FocusDir(dir) => {
+                            let _ = send_req_nonblock(sock_fd, .FocusDirection { dir: focus_dir_str(dir) })
+                        }
+                        .ResizePane { axis, delta_permille } => {
+                            if latest_frame is .Some(f) {
+                                if f.session.active_pane is .Some(pid) {
+                                    let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id: pid, axis: split_axis_str(axis), delta_permille })
+                                }
+                            }
+                        }
+                        .NextAttention => {
+                            let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
+                        }
+                    }
+                    ev_guard += 1u64
+                }
+            }
+        }
+
+        // 4. Advance working spinner cleanly when any pane is working
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_spin_ns + 160_000_000u64 {
+            last_spin_ns = now_ns
+            if latest_frame is .Some(f) {
+                if frame_has_working_pane(f) {
+                    spin_tick += 1u64
+                    needs_redraw = true
+                }
+            }
+        }
+
+        // 5. Render latest frame through terminal.Screen diff encoder
+        if running && needs_redraw {
+            if latest_frame is .Some(f) {
+                render_frame_into_grid(f, router.prefix_active, spin_tick, mut screen.grid)
+                rev += 1u64
+                let nbytes = screen.present(rev)
+                let _ = host.show(mut screen, nbytes)
+                needs_redraw = false
+            }
+        }
+    }
+
+    // Clear forwarded outer OSC 7501 status before restoring terminal.
+    if !last_outer_osc.is_empty() {
+        let _ = host.write(b"\x1b]7501;state=clear\x1b\\")
+    }
+    terminal.WakeChannel.close(move wake)
+    std.os.close_quiet(std.os.from_raw(sock_fd))
+    let _ = host.close()
+    0u8
+}

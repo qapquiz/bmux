@@ -35,16 +35,16 @@
 | `layout.blood` + `layout_tests.blood` | Pure binary split tree (`LayoutTree`), `Rect` geometry, `Divider`s, clamping resize, geometric `focus_in_direction` | Done |
 | `model.blood` + `model_tests.blood` | Pure `SessionModel` (`WorkspaceMeta`, `PaneMeta`, split/close/focus/rename) | Done |
 | `status.blood` + `status_tests.blood` | Pure `StatusTracker` (OSC 7501 records, hierarchical `id`, base64 decode, OSC 133/exit boundary clearing, attention queue, outer OSC 7501 formatter) | Done |
-| `protocol.blood` + `protocol_tests.blood` | `@derive(std.Json)` newline-delimited IPC `IpcRequest`/`IpcResponse` + framing helpers | Done (extend in M2 for attach frames) |
+| `protocol.blood` + `protocol_tests.blood` | `@derive(std.Json)` newline-delimited IPC `IpcRequest`/`IpcResponse` (including `Attach`, `ResizeClient`, `Detach`, `FocusDirection`, `FocusWorkspaceIndex`, `CycleWorkspace`, `RenderFrame` styled runs) | Done |
 | `pty_posix.blood` + `pty_posix_tests.blood` | Pure-Blood, zero-C POSIX PTY (`posix_openpt`, `ptsname_r`, `TIOCSWINSZ`, `TIOCSCTTY`, pre-fork envp/argv prep) + `spawn_detached_process` | Done |
-| `daemon.blood` | Single-process `epoll` daemon multiplexing listener, IPC clients, and PTY FDs; owns live PTYs + `vt.Terminal`s; handles `PendingWait` subscriptions | Done (extend in M2 for attach clients + dynamic layout resize) |
-| `client.blood` | Socket path resolution, `ipc_call`, `daemon_is_alive`, `ensure_daemon_running` | Done (extend in M2 for streaming attach connection) |
-| `cli.blood` | CLI parser & human/`--json` renderer (`new`, `ls`, `ws`, `pane`, `send`, `read`, `status`, `wait`, `attention`, `kill-server`, `__daemon`) | Done (add `attach` / default attach in M2) |
-| `main.blood` | Thin entrypoint wiring `Host`, `Libc`, `ProcSys`, `EpollSys`, `BmuxSys` | Done (add `terminal.HostSys`, `ExitCleanup`, `TermWakeCtlSys` in M2) |
+| `daemon.blood` | Single-process `epoll` daemon multiplexing listener, IPC clients, streaming attach clients, and PTY FDs; owns live PTYs + `vt.Terminal`s; dynamic layout-driven PTY/VT resizing; `PendingWait` subscriptions | Done |
+| `client.blood` | Socket path resolution, `ipc_call`, `daemon_is_alive`, `ensure_daemon_running` | Done |
+| `cli.blood` | CLI parser & human/`--json` renderer (`attach` / default no-arg attach, `new`, `ls`, `ws`, `pane`, `send`, `read`, `status`, `wait`, `attention`, `kill-server`, `__daemon`) | Done |
+| `main.blood` | Thin entrypoint wiring `Host`, `Libc`, `ProcSys`, `EpollSys`, `ExitCleanup`, `terminal.HostSys`, `terminal.TermWakeCtlSys`, `BmuxSys` | Done |
 | `demo.html` | Self-contained single-page video demo & interactive showcase (4-scene 48s timeline + live controls) | Done |
-| `render.blood` *(planned M2)* | `pkg/terminal` compositor: sidebar, split-pane VT snapshot blitter, active/attention borders, cursor placement, status bar | Pending |
-| `keymap.blood` *(planned M2)* | `Ctrl+b` prefix state machine + `Alt+1..9`, `Alt+h/j/k/l`, `Alt+n`, `Alt+b` router + raw key encoder for forwarding to PTY | Pending |
-| `attach.blood` *(planned M2)* | TUI client event loop (host terminal raw mode + resize + streaming daemon updates + outer OSC 7501 forwarding) | Pending |
+| `keymap.blood` + `keymap_tests.blood` | `Ctrl+b` prefix state machine (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `a`, `H`/`J`/`K`/`L`, arrows, `Ctrl+b` literal), direct `Alt` chords (`Alt+1..9`, `Alt+h/j/k/l`, `Alt+n`, `Alt+b`), VT key & paste encoder | Done |
+| `render.blood` + `render_tests.blood` | `pkg/terminal` compositor: left sidebar with OSC 7501 badges/progress/msgs, split dividers, per-pane headers, clipped styled VT row blitter, active cursor routing, bottom status bar (`^B` prefix + attention counters) | Done |
+| `attach.blood` | Interactive TUI attach loop (`terminal.Host` raw alt-screen + `ExitCleanup`, `WakeChannel.wait_host` multiplexing TTY + SIGWINCH + daemon Unix socket, `terminal.Screen` diff presentation, upward outer OSC 7501 forwarding + `state=clear` on detach) | Done |
 
 ### Important Technical Notes for Next Agents
 1. **Why `pty_posix.blood` instead of `pkg/pty`:** On Debian 13 arm64 (this machine), `/usr/include/aarch64-linux-gnu/asm/bitsperlong.h` symlinks into `/usr/lib/linux/uapi/arm64/...`, which Blood's external-package C include sandbox refuses. Using `extern service BmuxSys` directly avoids C compilation altogether and links cleanly.
@@ -70,25 +70,21 @@
 - [x] Implement CLI control plane (`new`, `ls`, `ws`, `pane`, `send`, `read`, `status`, `status set`, `wait`, `attention`, `kill-server`, `--json`) (`cli.blood`, `client.blood`)
 - [x] Verify with `blood check`, `blood test` (15/15 passing), `blood build -o ./bmux`, and 8-step live E2E test suite against `./bmux`
 
-### Milestone 2 — Attachable TUI Client (Sidebar + Splits + Status Bar) [NEXT]
-- [ ] **M2.1 Attach streaming protocol (`protocol.blood`, `daemon.blood`):**
-  - Add `Attach { cols: u16, rows: u16, sidebar_visible: bool }`, `ResizeClient { cols: u16, rows: u16, sidebar_visible: bool }`, `FocusDirection { dir: str }`, `FocusWorkspaceIndex { index: u64 }`, `Detach` requests.
-  - Add `RenderFrame` server-push response containing: `SessionSnapshot`, computed `LayoutResult` (`PanePlacement` + `Divider`s), active cursor position/visibility, and styled cell rows for each visible pane (only re-pushed when dirty or layout/status changes!).
-  - Dynamically resize live PTYs + `vt.Terminal`s to match each pane's computed `Rect` whenever the attached client resizes, splits, closes, or toggles sidebar.
-- [ ] **M2.2 Keybinding router (`keymap.blood` + `keymap_tests.blood`):**
-  - Pure keybinding state machine with `Ctrl+b` prefix (`%`/`|` h-split, `"`/`-` v-split, `x` close pane, `c` new workspace, `n`/`p` next/prev workspace, `d` detach, `b` toggle sidebar, `Ctrl+b` send literal `0x02`, arrow/`H`/`J`/`K`/`L` resize).
-  - Direct `Alt` chords: `Alt+1..9` workspace switch, `Alt+h/j/k/l` directional focus, `Alt+n` jump-to-next-attention, `Alt+b` toggle sidebar.
-  - Key-to-VT byte encoder to forward normal keystrokes/paste/arrows/Ctrl chords to the focused pane's PTY (respecting `vt.Terminal` cursor-key / bracketed-paste / Kitty keyboard modes).
-- [ ] **M2.3 `pkg/terminal` compositor (`render.blood` + `render_tests.blood`):**
-  - Render left sidebar (fixed width e.g. 26 cols when visible): session header, workspaces list, panes with color-coded OSC 7501 badges (`● blocked`, `✖ error`, `⠋ working 60%`, `✔ done`, `○ idle`) and truncated `app`/`msg`.
-  - Blit each visible pane's styled VT cells into its clipped `Rect`, draw split dividers (highlighting focused pane and attention-needing pane borders), and position hardware cursor in the focused pane.
-  - Render 1-row bottom status bar: session name, attention counter, prefix-active indicator (`^B`), and quick key hints.
-  - Unit-test rendering into an offscreen `terminal.Grid` (no real TTY required!).
-- [ ] **M2.4 Interactive attach client (`attach.blood`, `cli.blood`, `main.blood`):**
-  - Wire `bmux` (no args) and `bmux attach` to auto-start daemon, ensure at least one workspace exists, enter raw alt-screen via `pkg/terminal` (with `std.os.ExitCleanup` for signal-safe restore), multiplex host stdin/SIGWINCH + daemon Unix socket, render frames via `terminal.Screen`, and emit outer-terminal OSC 7501 whenever `outer_osc7501` changes (emitting `state=clear` on detach!).
-  - Verify with headless PTY test attaching `./bmux attach` inside a `PosixPty`, driving splits/focus/`Alt+n`/detach, and asserting clean terminal restore.
+### Milestone 2 — Attachable TUI Client (Sidebar + Splits + Status Bar) [DONE]
+- [x] **M2.1 Attach streaming protocol (`protocol.blood`, `layout.blood`, `daemon.blood`):**
+  - Added `Attach`, `ResizeClient`, `FocusDirection`, `FocusWorkspaceIndex`, `CycleWorkspace`, `Detach`, and `RenderFrame` (`WirePaneFrame` / `WireRow` / `WireRun` / `WireBgSpan` / `WireColor`).
+  - Shared `compute_workspace_area` and `pane_inner_rect` between daemon PTY/VT sizing and client compositor; dynamically resizes live PTYs + `vt.Terminal`s on attach, split, close, resize, and sidebar toggle.
+- [x] **M2.2 Keybinding router (`keymap.blood` + `keymap_tests.blood`):**
+  - `Ctrl+b` prefix (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `a`, `1..9`, arrows, `H`/`J`/`K`/`L`, double `Ctrl+b` literal `0x02`).
+  - Direct `Alt` chords (`Alt+1..9`, `Alt+h/j/k/l`, `Alt+n`, `Alt+b`) + full VT key/arrow/F-key/Ctrl/paste encoder.
+- [x] **M2.3 `pkg/terminal` compositor (`render.blood` + `render_tests.blood`):**
+  - Left sidebar (session header, workspaces, panes with OSC 7501 badges, progress, truncated message), split dividers, 1-row pane headers with active/blocked/error tints, clipped VT styled row blitter, active cursor routing, bottom status bar with `^B` indicator & attention counts.
+  - Verified with offscreen `terminal.Grid` unit tests.
+- [x] **M2.4 Interactive attach client (`attach.blood`, `cli.blood`, `main.blood`):**
+  - Wired `bmux` (no args) and `bmux attach [--no-sidebar]` with `terminal.Host` raw alt-screen + `ExitCleanup`, `WakeChannel.wait_host` multiplexing host TTY + SIGWINCH + daemon Unix socket, `terminal.Screen` diff rendering, and upward outer OSC 7501 forwarding (emitting `state=clear` on detach).
+  - Verified with 8-step live interactive PTY E2E test (`attach`, typing, `Ctrl+b %`, live OSC 7501 badge + outer forwarding, `Alt+n`, `Alt+b`, `Ctrl+b d` clean detach with surviving daemon/panes, `kill-server`).
 
-### Milestone 3 — Polish & Daily-Driver Features [PLANNED]
+### Milestone 3 — Polish & Daily-Driver Features [NEXT]
 - [ ] Per-pane scrollback viewing & copy mode (`Ctrl+b [` -> `j/k/PgUp/PgDn/q`, search, OSC 52 clipboard yank)
 - [ ] Mouse support (click sidebar workspace/pane to focus, click pane to focus, scroll wheel for scrollback, drag divider to resize)
 - [ ] Multi-client attach negotiation (smallest-client or active-client viewport sizing)
@@ -104,3 +100,8 @@
   - `blood test`: `15 passed, 0 failed, 0 refused`
   - `blood build -o ./bmux`: `ok: built bmux.main -> ./bmux`
   - Live E2E (`new`, `BMUX_*` env vars, `pane split`, OSC 7501 `blocked:permission` base64 decode, `status set`, `attention`, blocking `wait --state done`, `OSC 7501 ; ?` reply round-trip, `kill-server`): **all 8 checks passed**.
+- **2026-12-23 (M2 complete):**
+  - `blood check`: `ok: check`
+  - `blood test`: `19 passed, 0 failed, 0 refused` (added `keymap_tests.blood` + `render_tests.blood`)
+  - `blood build -o ./bmux`: `ok: built bmux.main -> ./bmux`
+  - Live interactive PTY E2E (`bmux attach` in 100x28 PTY: boot render, live typing, `Ctrl+b %` split, OSC 7501 badge + outer-terminal forwarding, `Alt+n` attention jump, `Alt+b` sidebar toggle, `Ctrl+b d` clean detach + outer `state=clear` + surviving daemon, `kill-server`): **all 8 checks passed**, plus M1 8-step regression suite **passed**.
