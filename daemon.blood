@@ -445,6 +445,8 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         cursor_visible,
         cursor_row,
         cursor_col,
+        scrollback_len: snap.scroll.scrollback_len,
+        scroll_offset: snap.scroll.viewport_offset,
         rows: wire_rows,
     }
 }
@@ -846,6 +848,97 @@ priv fn Daemon.handle_request(
                 cursor_col: cur.col,
                 lines: out_lines,
             })
+        }
+        .ScrollPane { pane_id, mode, delta } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
+                return
+            }
+            let target: vt.ScrollTarget = if mode == "top" {
+                .Top
+            } else if mode == "bottom" {
+                .Bottom
+            } else if mode == "page_up" {
+                .PageUp
+            } else if mode == "page_down" {
+                .PageDown
+            } else {
+                .Delta(delta)
+            }
+            d.live_panes[lidx].term.scroll(target)
+            d.reply_or_mark_dirty(client_idx, .Ok)
+        }
+        .SearchPane { pane_id, query } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
+                return
+            }
+            if !query.is_empty() {
+                let matches = vt.search_find_all_icase(d.live_panes[lidx].term.primary, query)
+                if matches.len() > 0u64 {
+                    let sb = d.live_panes[lidx].term.scrollback_len()
+                    let cur_off = d.live_panes[lidx].term.viewport_offset()
+                    let rows = d.live_panes[lidx].term.rows()
+                    let cur_top = if sb >= cur_off { sb - cur_off } else { 0u64 }
+                    // Pick nearest match above current viewport top, wrapping to latest match.
+                    let chosen_abs = matches[matches.len() - 1u64].abs_row
+                    let mi = matches.len()
+                    while mi > 0u64 {
+                        let idx = mi - 1u64
+                        if matches[idx].abs_row < cur_top {
+                            chosen_abs = matches[idx].abs_row
+                            break
+                        }
+                        mi = idx
+                    }
+                    let want_off: u64 = if sb > chosen_abs { sb - chosen_abs } else { 0u64 }
+                    let target_off = if want_off > sb { sb } else { want_off }
+                    let delta = target_off.to_i64() - cur_off.to_i64()
+                    let _ = rows
+                    d.live_panes[lidx].term.scroll(.Delta(delta))
+                }
+            }
+            d.reply_or_mark_dirty(client_idx, .Ok)
+        }
+        .YankPane { pane_id } => {
+            let pid = match d.resolve_pane_target(pane_id) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
+                return
+            }
+            let rows = d.live_panes[lidx].term.rows()
+            let lines: Vec<str> = []
+            let r: u64 = 0u64
+            while r < rows {
+                lines.push(d.live_panes[lidx].term.row_text(r))
+                r += 1u64
+            }
+            // Trim trailing empty lines for clean clipboard yank.
+            while lines.len() > 0u64 && lines[lines.len() - 1u64].trim().is_empty() {
+                let _ = try lines.pop()
+            }
+            let text = std.text.join(lines, "\n")
+            d.queue_response(client_idx, .Yanked { pane_id: pid, text })
         }
         .GetStatus { pane_id } => {
             let ordered = d.ordered_pane_ids()

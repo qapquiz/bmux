@@ -185,6 +185,9 @@ priv fn render_pane(
         if !alive {
             hdr_label = "$hdr_label (exited)"
         }
+        if pane.scroll_offset > 0u64 {
+            badge_txt = "[scroll ${pane.scroll_offset}/${pane.scrollback_len}]"
+        }
 
         let hdr_bg = if mut_state == .Blocked {
             terminal.rgb(66u8, 48u8, 20u8)
@@ -263,7 +266,15 @@ priv fn render_pane(
     }
 }
 
-priv fn render_status_bar(frame: RenderFrame, prefix_active: bool, mut grid: terminal.Grid) {
+priv fn render_status_bar(
+    frame: RenderFrame,
+    prefix_active: bool,
+    copy_mode: bool,
+    search_active: bool,
+    search_buf: str,
+    flash_msg: str,
+    mut grid: terminal.Grid,
+) {
     if frame.rows < 2u16 || frame.cols == 0u16 { return }
     let y = (frame.rows - 1u16).to_u64()
     let w = frame.cols.to_u64()
@@ -296,29 +307,45 @@ priv fn render_status_bar(frame: RenderFrame, prefix_active: bool, mut grid: ter
     let sess_txt = " bmux:${frame.session.session_name} "
     col += terminal.put_str_clipped(mut grid, col, y, w - col, sess_txt, sess_st)
 
-    if prefix_active && col < w {
+    if copy_mode && col < w {
+        let copy_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(75u8, 194u8, 197u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, " COPY ", copy_st)
+        if search_active && col < w {
+            let s_st = terminal.style_fg_bg(fg_hi, bg)
+            col += terminal.put_str_clipped(mut grid, col, y, w - col, " /$search_buf", s_st)
+        }
+    } else if prefix_active && col < w {
         let pref_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(122u8, 162u8, 247u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " ^B ", pref_st)
     }
 
-    if blocked_n > 0u64 && col < w {
-        let blk_st = terminal.style_full(terminal.rgb(240u8, 168u8, 48u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
-        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $blocked_n blocked", blk_st)
-    }
-    if error_n > 0u64 && col < w {
-        let err_st = terminal.style_full(terminal.rgb(232u8, 93u8, 107u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
-        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $error_n error", err_st)
-    }
-    if working_n > 0u64 && col < w {
-        let wrk_st = terminal.style_fg_bg(terminal.rgb(75u8, 194u8, 197u8), bg)
-        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $working_n working", wrk_st)
-    }
-    if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 && col < w {
-        let ok_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
-        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  all clear", ok_st)
+    if !flash_msg.is_empty() && col < w {
+        let fl_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
+        col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $flash_msg", fl_st)
+    } else if !copy_mode {
+        if blocked_n > 0u64 && col < w {
+            let blk_st = terminal.style_full(terminal.rgb(240u8, 168u8, 48u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+            col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $blocked_n blocked", blk_st)
+        }
+        if error_n > 0u64 && col < w {
+            let err_st = terminal.style_full(terminal.rgb(232u8, 93u8, 107u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+            col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $error_n error", err_st)
+        }
+        if working_n > 0u64 && col < w {
+            let wrk_st = terminal.style_fg_bg(terminal.rgb(75u8, 194u8, 197u8), bg)
+            col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $working_n working", wrk_st)
+        }
+        if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 && col < w {
+            let ok_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
+            col += terminal.put_str_clipped(mut grid, col, y, w - col, "  all clear", ok_st)
+        }
     }
 
-    let hint = "Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b d detach "
+    let hint = if copy_mode {
+        "j/k scroll  PgUp/Dn  g/G  /search  y yank  q exit "
+    } else {
+        "Alt+n attn  Alt+1..9 ws  Alt+b sidebar  ^b [ scroll  ^b d detach "
+    }
     if w > col + hint.len() + 2u64 {
         let _ = terminal.put_str_clipped(mut grid, w - hint.len(), y, hint.len(), hint, base_st)
     }
@@ -329,6 +356,10 @@ priv fn render_status_bar(frame: RenderFrame, prefix_active: bool, mut grid: ter
 pub fn render_frame_into_grid(
     frame: RenderFrame,
     prefix_active: bool,
+    copy_mode: bool,
+    search_active: bool,
+    search_buf: str,
+    flash_msg: str,
     spin_tick: u64,
     mut grid: terminal.Grid,
 ) {
@@ -365,5 +396,5 @@ pub fn render_frame_into_grid(
         pi += 1u64
     }
 
-    render_status_bar(frame, prefix_active, mut grid)
+    render_status_bar(frame, prefix_active, copy_mode, search_active, search_buf, flash_msg, mut grid)
 }

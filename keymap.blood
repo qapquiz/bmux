@@ -1,13 +1,21 @@
 /// Keybinding router (`Ctrl+b` prefix + direct `Alt` chords) and VT key byte encoder.
 namespace bmux
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct KeyRouter {
     pub prefix_active: bool,
+    pub copy_mode: bool,
+    pub search_active: bool,
+    pub search_buf: str,
 }
 
 pub fn KeyRouter.new() -> KeyRouter {
-    KeyRouter { prefix_active: false }
+    KeyRouter {
+        prefix_active: false,
+        copy_mode: false,
+        search_active: false,
+        search_buf: "",
+    }
 }
 
 @derive(Eq, Show)
@@ -26,6 +34,11 @@ pub enum KeyCommand {
     FocusDir(FocusDir),
     ResizePane { axis: SplitAxis, delta_permille: i32 },
     NextAttention,
+    EnterCopyMode,
+    ExitCopyMode,
+    ScrollPane { mode: str, delta: i64 },
+    SearchScrollback(str),
+    YankViewport,
 }
 
 priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
@@ -177,10 +190,19 @@ priv fn is_ctrl_b(code: u32, mods: u8) -> bool {
     code == 2u32 && mods == 0u8
 }
 
-/// Routes a `terminal.Event` through `Ctrl+b` prefix mode and direct `Alt` chords.
+priv fn pop_last_utf8_char(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let prev = s.floor_char_boundary(n - 1u64)
+    let cut: view str = s[0u64..prev]
+    cut.to_owned()
+}
+
+/// Routes a `terminal.Event` through copy mode, `Ctrl+b` prefix mode, and direct `Alt` chords.
 pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u8]) -> KeyCommand {
     match ev {
         .Paste { span } => {
+            if r.copy_mode { return .Noop }
             r.prefix_active = false
             let off = span.off.to_u64()
             let slen = span.len.to_u64()
@@ -195,6 +217,72 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
             if kind == terminal.KEY_RELEASE {
                 return .Noop
             }
+
+            // Copy / scrollback mode intercepts all keys until `q` / `Esc` / `y`.
+            if r.copy_mode {
+                let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                if r.search_active {
+                    if code == terminal.KEY_ESCAPE {
+                        r.search_active = false
+                        r.search_buf = ""
+                        return .Noop
+                    }
+                    if code == terminal.KEY_ENTER {
+                        let q = r.search_buf.clone()
+                        r.search_active = false
+                        return if q.is_empty() { .Noop } else { .SearchScrollback(move q) }
+                    }
+                    if code == terminal.KEY_BACKSPACE {
+                        r.search_buf = pop_last_utf8_char(r.search_buf)
+                        return .Noop
+                    }
+                    if !has_ctrl && code >= 32u32 && code <= 0x10FFFFu32 && (code < 0xE000u32 || code > 0xF8FFu32) {
+                        let b = std.bytes.Bytes.with_capacity(4u64)
+                        push_utf8_scalar(mut b, code)
+                        let ch = b.to_str() ?? ""
+                        r.search_buf.push(ch)
+                    }
+                    return .Noop
+                }
+
+                if code == 113u32 || code == terminal.KEY_ESCAPE { // q or Esc
+                    r.copy_mode = false
+                    r.search_active = false
+                    r.search_buf = ""
+                    return .ExitCopyMode
+                }
+                if code == 121u32 { // y (yank viewport via OSC 52)
+                    r.copy_mode = false
+                    r.search_active = false
+                    r.search_buf = ""
+                    return .YankViewport
+                }
+                if code == 47u32 { // /
+                    r.search_active = true
+                    r.search_buf = ""
+                    return .Noop
+                }
+                if code == 107u32 || code == terminal.KEY_UP { // k / Up
+                    return .ScrollPane { mode: "delta", delta: 1i64 }
+                }
+                if code == 106u32 || code == terminal.KEY_DOWN { // j / Down
+                    return .ScrollPane { mode: "delta", delta: -1i64 }
+                }
+                if code == terminal.KEY_PAGE_UP || (has_ctrl && (code == 117u32 || code == 85u32 || code == 21u32)) {
+                    return .ScrollPane { mode: "page_up", delta: 0i64 }
+                }
+                if code == terminal.KEY_PAGE_DOWN || (has_ctrl && (code == 100u32 || code == 68u32 || code == 4u32)) {
+                    return .ScrollPane { mode: "page_down", delta: 0i64 }
+                }
+                if code == 103u32 || code == terminal.KEY_HOME { // g / Home
+                    return .ScrollPane { mode: "top", delta: 0i64 }
+                }
+                if code == 71u32 || code == terminal.KEY_END { // G / End
+                    return .ScrollPane { mode: "bottom", delta: 0i64 }
+                }
+                return .Noop
+            }
+
             if is_ctrl_b(code, mods) {
                 if r.prefix_active {
                     r.prefix_active = false
@@ -206,6 +294,12 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
 
             if r.prefix_active {
                 r.prefix_active = false
+                if code == 91u32 { // [ enters copy/scrollback mode
+                    r.copy_mode = true
+                    r.search_active = false
+                    r.search_buf = ""
+                    return .EnterCopyMode
+                }
                 if code == 100u32 || code == 68u32 { return .Detach } // d
                 if code == 37u32 || code == 124u32 { return .SplitHorizontal } // % or |
                 if code == 34u32 || code == 45u32 { return .SplitVertical } // " or -

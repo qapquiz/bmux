@@ -149,6 +149,10 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             }
             0u8
         }
+        .Yanked { text, .. } => {
+            write_out_line(text)
+            0u8
+        }
         .StatusList { panes, .. } => {
             let i: u64 = 0u64
             while i < panes.len() {

@@ -81,6 +81,8 @@ pub struct WirePaneFrame {
     pub cursor_visible: bool,
     pub cursor_row: u64,
     pub cursor_col: u64,
+    pub scrollback_len: u64,
+    pub scroll_offset: u64,
     pub rows: Vec<WireRow>,
 }
 
@@ -168,6 +170,18 @@ pub enum IpcRequest {
         lines: u64,
         scrollback: bool,
     },
+    ScrollPane {
+        pane_id: Option<u64>,
+        mode: str,
+        delta: i64,
+    },
+    SearchPane {
+        pane_id: Option<u64>,
+        query: str,
+    },
+    YankPane {
+        pane_id: Option<u64>,
+    },
     GetStatus {
         pane_id: Option<u64>,
     },
@@ -220,6 +234,10 @@ pub enum IpcResponse {
         cursor_row: u64,
         cursor_col: u64,
         lines: Vec<str>,
+    },
+    Yanked {
+        pane_id: u64,
+        text: str,
     },
     StatusList {
         panes: Vec<PaneStatusDetail>,

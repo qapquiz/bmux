@@ -113,6 +113,8 @@ pub fn run_attach(
     let tty_scratch: [u8; 1024] = [0u8; 1024]
     let latest_frame: Option<RenderFrame> = .None
     let last_outer_osc = ""
+    let flash_msg = ""
+    let flash_until_ns: u64 = 0u64
     let rev: u64 = 0u64
     let spin_tick: u64 = 0u64
     let last_spin_ns: u64 = std.sys.Clock.now()
@@ -169,15 +171,26 @@ pub fn run_attach(
                 let resp = decode_response_line(line.view_of()) catch {
                     std.json.Bad { .. } => continue
                 }
-                if resp is .Frame(frame) {
-                    let outer = frame.session.outer_osc7501.clone()
-                    if outer != last_outer_osc && !outer.is_empty() {
-                        last_outer_osc = outer.clone()
-                        let ob = std.bytes.of_str(outer)
-                        let _ = host.write(ob.view_of())
+                match move resp {
+                    .Frame(frame) => {
+                        let outer = frame.session.outer_osc7501.clone()
+                        if outer != last_outer_osc && !outer.is_empty() {
+                            last_outer_osc = outer.clone()
+                            let ob = std.bytes.of_str(outer)
+                            let _ = host.write(ob.view_of())
+                        }
+                        latest_frame = .Some(move frame)
+                        needs_redraw = true
                     }
-                    latest_frame = .Some(move frame)
-                    needs_redraw = true
+                    .Yanked { text, .. } => {
+                        let seq = terminal.clip_seq(text)
+                        let sb = std.bytes.of_str(seq)
+                        let _ = host.write(sb.view_of())
+                        flash_msg = "yanked to clipboard (OSC 52)"
+                        flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                        needs_redraw = true
+                    }
+                    _ => ()
                 }
             }
         }
@@ -216,8 +229,11 @@ pub fn run_attach(
                     }
 
                     let prev_prefix = router.prefix_active
+                    let prev_copy = router.copy_mode
+                    let prev_search = router.search_active
+                    let prev_sbuf = router.search_buf.clone()
                     let cmd = router.handle_event(ev, screen.rx.view_of())
-                    if router.prefix_active != prev_prefix {
+                    if router.prefix_active != prev_prefix || router.copy_mode != prev_copy || router.search_active != prev_search || router.search_buf != prev_sbuf {
                         needs_redraw = true
                     }
                     match cmd {
@@ -272,14 +288,37 @@ pub fn run_attach(
                         .NextAttention => {
                             let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
                         }
+                        .EnterCopyMode => {
+                            needs_redraw = true
+                        }
+                        .ExitCopyMode => {
+                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                            needs_redraw = true
+                        }
+                        .ScrollPane { mode, delta } => {
+                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode, delta })
+                        }
+                        .SearchScrollback(query) => {
+                            let _ = send_req_nonblock(sock_fd, .SearchPane { pane_id: .None, query })
+                        }
+                        .YankViewport => {
+                            let _ = send_req_nonblock(sock_fd, .YankPane { pane_id: .None })
+                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                            needs_redraw = true
+                        }
                     }
                     ev_guard += 1u64
                 }
             }
         }
 
-        // 4. Advance working spinner cleanly when any pane is working
+        // 4. Advance working spinner cleanly when any pane is working + expire flash message
         let now_ns = std.sys.Clock.now()
+        if !flash_msg.is_empty() && flash_until_ns > 0u64 && now_ns >= flash_until_ns {
+            flash_msg = ""
+            flash_until_ns = 0u64
+            needs_redraw = true
+        }
         if now_ns >= last_spin_ns + 160_000_000u64 {
             last_spin_ns = now_ns
             if latest_frame is .Some(f) {
@@ -293,7 +332,16 @@ pub fn run_attach(
         // 5. Render latest frame through terminal.Screen diff encoder
         if running && needs_redraw {
             if latest_frame is .Some(f) {
-                render_frame_into_grid(f, router.prefix_active, spin_tick, mut screen.grid)
+                render_frame_into_grid(
+                    f,
+                    router.prefix_active,
+                    router.copy_mode,
+                    router.search_active,
+                    router.search_buf,
+                    flash_msg,
+                    spin_tick,
+                    mut screen.grid,
+                )
                 rev += 1u64
                 let nbytes = screen.present(rev)
                 let _ = host.show(mut screen, nbytes)

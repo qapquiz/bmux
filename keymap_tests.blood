@@ -54,3 +54,32 @@ test "normal keys, Ctrl chords, arrows, and releases encode properly" {
     let rel = terminal.Event.Key { code: 97u32, mods: 0u8, kind: terminal.KEY_RELEASE }
     assert r.handle_event(rel, empty) == .Noop
 }
+
+test "copy mode scrolls, searches, yanks, and exits cleanly" {
+    let r = KeyRouter.new()
+    let empty: [u8] = []
+
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(91u32, 0u8), empty) == .EnterCopyMode // [
+    assert r.copy_mode
+
+    assert r.handle_event(km_key(107u32, 0u8), empty) == .ScrollPane { mode: "delta", delta: 1i64 }
+    assert r.handle_event(km_key(106u32, 0u8), empty) == .ScrollPane { mode: "delta", delta: -1i64 }
+    assert r.handle_event(km_key(terminal.KEY_PAGE_UP, 0u8), empty) == .ScrollPane { mode: "page_up", delta: 0i64 }
+    assert r.handle_event(km_key(103u32, 0u8), empty) == .ScrollPane { mode: "top", delta: 0i64 }
+    assert r.handle_event(km_key(71u32, 0u8), empty) == .ScrollPane { mode: "bottom", delta: 0i64 }
+
+    // Search prompt `/` -> "err" -> Enter
+    assert r.handle_event(km_key(47u32, 0u8), empty) == .Noop
+    assert r.search_active
+    assert r.handle_event(km_key(101u32, 0u8), empty) == .Noop
+    assert r.handle_event(km_key(114u32, 0u8), empty) == .Noop
+    assert r.handle_event(km_key(114u32, 0u8), empty) == .Noop
+    assert r.search_buf == "err"
+    assert r.handle_event(km_key(terminal.KEY_ENTER, 0u8), empty) == .SearchScrollback("err")
+    assert !r.search_active
+
+    // Yank exits copy mode
+    assert r.handle_event(km_key(121u32, 0u8), empty) == .YankViewport
+    assert !r.copy_mode
+}
