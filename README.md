@@ -1,0 +1,165 @@
+# bmux
+
+An **agent-aware, client-server terminal multiplexer** written in [Blood](https://github.com/anomalyco/blood) with native **OSC 7501 (Program Status Protocol)** support.
+
+> Open [demo.html](demo.html) in any browser for a self-contained interactive video demo and playable control sandbox (no build step or server required).
+
+## Highlights
+
+- **Native OSC 7501 status tracking:** Built on Blood's `pkg/vt` parser (`idle`, `working` + `progress`, `blocked` + `kind=permission|question|auth`, `done`, `error`, `clear`, hierarchical `id` records, base64 `msg`/`title`).
+- **Automatic protocol lifecycle:** Replies to `OSC 7501 ; ?` capability queries automatically, clears transient `working`/`blocked` states on OSC 133 `PromptStart` or child process exit, and retains `done`/`error` until acknowledged.
+- **Attention queue & upward forwarding:** Prioritizes `blocked` > unacknowledged `error` > unacknowledged `done` (`Alt+n` jumps directly across workspaces), and forwards an aggregated OSC 7501 status upward to the outer host terminal (clearing with `state=clear` on detach).
+- **Client-server Unix-socket daemon:** Single-process `epoll` daemon over a `0600` Unix domain socket with same-UID `unix_peer` enforcement; sessions and panes survive client detach.
+- **Attachable TUI (`pkg/terminal`):** Left workspace/agent sidebar with live status badges, binary split-pane VT compositor, per-pane headers, copy/scrollback mode (`Ctrl+b [`) with search and OSC 52 clipboard yank, mouse support (click focus, wheel scroll, divider drag), inline workspace rename (`Ctrl+b ,`), and multi-client viewport negotiation.
+- **Agent-ready CLI & JSON control plane:** Every spawned pane receives `BMUX_SOCKET`, `BMUX_SESSION`, and `BMUX_PANE`. Agents can inspect and orchestrate sibling panes via `--json` commands including blocking `bmux wait`.
+- **Zero external C sources:** Uses pure-Blood POSIX PTY and syscall bindings (`pty_posix.blood`).
+
+## Requirements & Build
+
+- **Blood toolchain:** `v0.0.19+` (`blood --version`)
+- **Platform:** Linux `x86_64` or `arm64` (Clang 16+, glibc 2.27+)
+
+```sh
+git clone https://github.com/qapquiz/bmux.git
+cd bmux
+blood pkg fetch
+blood check
+blood test
+blood build -o ./bmux
+```
+
+Optionally install on your `PATH`:
+
+```sh
+install -m 755 ./bmux ~/.local/bin/bmux
+```
+
+## Quick Start
+
+Start or attach to the default session (auto-starts the background daemon):
+
+```sh
+./bmux
+```
+
+Inside a `bmux` pane, emit an OSC 7501 report to see live sidebar badges, pane tinting, and outer-terminal forwarding:
+
+```sh
+msg=$(printf 'Approve deploy to prod?' | base64 -w0)
+printf '\033]7501;state=blocked:kind=permission:app=claude:msg=%s\033\\' "$msg"
+```
+
+Detach at any time with `Ctrl+b d` — your daemon and panes keep running in the background. Reattach with `./bmux` or inspect from another terminal with `./bmux ls`.
+
+## Keybindings
+
+Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "ctrl-a"`).
+
+### Prefix Commands (`Ctrl+b` then key)
+
+| Keys | Action |
+|---|---|
+| `Ctrl+b %` or `Ctrl+b \|` | Split active pane horizontally (side-by-side) |
+| `Ctrl+b "` or `Ctrl+b -` | Split active pane vertically (top/bottom) |
+| `Ctrl+b x` | Close active pane |
+| `Ctrl+b c` | Create new workspace |
+| `Ctrl+b ,` | Inline rename active workspace |
+| `Ctrl+b n` / `Ctrl+b p` | Next / previous workspace |
+| `Ctrl+b 1`..`9` | Switch to workspace 1–9 |
+| `Ctrl+b` + Arrow | Move pane focus directionally |
+| `Ctrl+b H` / `J` / `K` / `L` | Resize active split |
+| `Ctrl+b [` | Enter copy / scrollback mode |
+| `Ctrl+b b` | Toggle sidebar |
+| `Ctrl+b a` | Jump to next attention pane |
+| `Ctrl+b d` | Detach from session |
+| `Ctrl+b Ctrl+b` | Send literal prefix byte (`0x02`) to focused pane |
+
+### Direct Shortcuts (No Prefix)
+
+| Keys | Action |
+|---|---|
+| `Alt+n` | Jump to next attention pane (`blocked` > `error` > `done`) |
+| `Alt+h` / `j` / `k` / `l` | Focus pane left / down / up / right |
+| `Alt+1`..`9` | Switch directly to workspace 1–9 |
+| `Alt+b` | Toggle left sidebar |
+
+### Copy & Scrollback Mode (`Ctrl+b [`)
+
+| Key | Action |
+|---|---|
+| `k` / `Up`, `j` / `Down` | Scroll up / down one line |
+| `PgUp` / `Ctrl+u`, `PgDn` / `Ctrl+d` | Page up / down |
+| `g` / `Home`, `G` / `End` | Jump to top of scrollback / live bottom |
+| `/` then query + `Enter` | Case-insensitive search in scrollback |
+| `y` | Yank current viewport to clipboard via OSC 52 and exit |
+| `q` / `Esc` | Exit copy mode and return to live bottom |
+
+### Mouse
+
+- **Click** any workspace or pane in the sidebar, or any split pane, to focus it.
+- **Scroll wheel** over any pane to scroll its history.
+- **Drag** any horizontal or vertical split divider to resize panes.
+
+## CLI & JSON Control Plane
+
+Every CLI command accepts `--json`, `-s|--session <name>`, and `--socket <path>`.
+
+```sh
+# Attach interactively (or just run `bmux`)
+bmux attach [--no-sidebar | --sidebar]
+
+# Session & workspace lifecycle
+bmux new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]
+bmux ls [--json]
+bmux ws new|ls|focus|rename|close ...
+bmux kill-server
+
+# Pane management
+bmux pane split [PANE_ID] [-h|-v] [--cmd CMD] [--cwd DIR]
+bmux pane focus <PANE_ID>
+bmux pane resize <PANE_ID> <h|v> <DELTA_PERMILLE>
+bmux pane close <PANE_ID>
+
+# Agent I/O, inspection & orchestration
+bmux send [--pane ID] [--enter] <text>
+bmux read [--pane ID] [--lines N] [--scrollback] [--json]
+bmux status [--pane ID] [--json]
+bmux status set [--pane ID] --state <idle|working|blocked|done|error|clear> \
+    [--kind permission|question|auth] [--progress 0..100] [--app NAME] [--msg TEXT] [--id ID]
+bmux wait [--pane ID] --state blocked,done,error [--timeout SEC] [--json]
+bmux attention [--json]
+```
+
+Every spawned pane automatically receives:
+
+- `BMUX_SOCKET` — daemon Unix socket path
+- `BMUX_SESSION` — active session name
+- `BMUX_PANE` — numeric pane ID
+
+`bmux wait` blocks efficiently on the daemon's `epoll` loop (zero polling) and exits `0` when the target pane reaches a requested state, or `124` on timeout.
+
+## Configuration
+
+Create `~/.config/bmux/config.toml` (or point `$BMUX_CONFIG` to a custom file). Both flat keys and `[ui]`/`[keys]`/`[shell]` sections are supported:
+
+```toml
+prefix = "ctrl-b"         # supports "ctrl-a", "C-a", "^a", or "a".."z"
+mouse = true
+shell = "/bin/bash"       # empty inherits $SHELL
+
+[ui]
+sidebar_visible = true
+sidebar_width = 26        # clamped to 16..48
+theme = "dark"            # "dark" or "light"
+```
+
+## Development
+
+See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history.
+
+```sh
+blood check   # typecheck & ownership verification
+blood test    # 26 unit & live PTY/VT tests
+blood lint    # soundness, style, and dead-code lints
+blood build -o ./bmux
+```
