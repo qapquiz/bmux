@@ -1,0 +1,96 @@
+/// Unit tests for `mouse.blood` (sidebar click, pane click, wheel scroll, divider drag).
+namespace bmux
+
+priv fn mouse_test_frame() -> RenderFrame {
+    RenderFrame {
+        seq: 1u64,
+        cols: 100u16,
+        rows: 22u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: SessionSnapshot {
+            session_name: "dev",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .None,
+            outer_osc7501: "",
+            workspaces: [
+                WorkspaceView { id: 1u64, name: "backend", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] },
+                WorkspaceView { id: 2u64, name: "deploy", active_pane: .Some(3u64), pane_ids: [3u64] },
+            ],
+            panes: [
+                PaneView {
+                    id: 1u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
+                    alive: true, exit_code: .None, rows: 20u64, cols: 36u64,
+                    status: PaneStatusSummary {
+                        pane_id: 1u64, state: .Blocked, kind: "permission", progress: .None,
+                        app: "claude", title: "", msg: "Approve?", needs_attention: true, record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 2u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
+                    alive: true, exit_code: .None, rows: 20u64, cols: 36u64,
+                    status: PaneStatusSummary {
+                        pane_id: 2u64, state: .Idle, kind: "", progress: .None,
+                        app: "", title: "", msg: "", needs_attention: false, record_count: 0u64,
+                    },
+                },
+                PaneView {
+                    id: 3u64, workspace_id: 2u64, title: "sh", cwd: "", command: "sh",
+                    alive: true, exit_code: .None, rows: 20u64, cols: 73u64,
+                    status: PaneStatusSummary {
+                        pane_id: 3u64, state: .Idle, kind: "", progress: .None,
+                        app: "", title: "", msg: "", needs_attention: false, record_count: 0u64,
+                    },
+                },
+            ],
+        },
+        dividers: [
+            Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 21u16 },
+        ],
+        panes: [
+            WirePaneFrame {
+                pane_id: 1u64, rect: Rect.new(27u16, 0u16, 36u16, 21u16),
+                cursor_visible: true, cursor_row: 0u64, cursor_col: 0u64,
+                scrollback_len: 50u64, scroll_offset: 0u64, rows: [],
+            },
+            WirePaneFrame {
+                pane_id: 2u64, rect: Rect.new(64u16, 0u16, 36u16, 21u16),
+                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
+                scrollback_len: 50u64, scroll_offset: 0u64, rows: [],
+            },
+        ],
+    }
+}
+
+test "mouse clicks focus sidebar workspaces, panes, and split panes" {
+    let m = MouseRouter.new()
+    let f = mouse_test_frame()
+
+    // Row 1 = ws 1, Row 2 = pane 1, Row 3 = pane 1 msg ("Approve?"), Row 4 = pane 2, Row 5 = ws 2
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 1u32) == .FocusWorkspace(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 2u32) == .FocusPane(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 3u32) == .FocusPane(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 4u32) == .FocusPane(2u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 5u32) == .FocusWorkspace(2u64)
+
+    // Click inside right split pane (x=70, y=5)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 70u32, 5u32) == .FocusPane(2u64)
+}
+
+test "mouse wheel scrolls hovered pane and divider drag emits resize" {
+    let m = MouseRouter.new()
+    let f = mouse_test_frame()
+
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32) == .ScrollPane { pane_id: 1u64, delta: 3i64 }
+    assert m.handle(f, terminal.MOUSE_SCROLL_DOWN, 0u8, 70u32, 5u32) == .ScrollPane { pane_id: 2u64, delta: -3i64 }
+
+    // Press divider at x=63, drag right 7 cols, release
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 10u32) == .Noop
+    assert m.dragging
+    let act = m.handle(f, terminal.MOUSE_DRAG, 0u8, 70u32, 10u32)
+    assert act is .ResizePane { pane_id: 1u64, axis: .Horizontal, .. }
+    assert m.handle(f, terminal.MOUSE_RELEASE, 0u8, 70u32, 10u32) == .Noop
+    assert !m.dragging
+}

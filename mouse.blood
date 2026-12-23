@@ -1,0 +1,192 @@
+/// Pure mouse hit-testing and divider-drag router for the attached TUI client.
+namespace bmux
+
+@derive(Copy, Eq, Show)
+pub enum MouseAction {
+    Noop,
+    FocusWorkspace(u64),
+    FocusPane(u64),
+    ScrollPane { pane_id: u64, delta: i64 },
+    ResizePane { pane_id: u64, axis: SplitAxis, delta_permille: i32 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct MouseRouter {
+    pub dragging: bool,
+    pub drag_axis: SplitAxis,
+    pub drag_pane: u64,
+    pub last_col: u32,
+    pub last_row: u32,
+}
+
+pub fn MouseRouter.new() -> MouseRouter {
+    MouseRouter {
+        dragging: false,
+        drag_axis: .Horizontal,
+        drag_pane: 0u64,
+        last_col: 0u32,
+        last_row: 0u32,
+    }
+}
+
+priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
+    if !frame.sidebar_visible || frame.sidebar_width == 0u16 { return .Noop }
+    if col >= frame.sidebar_width.to_u32() { return .Noop }
+    if frame.rows < 2u16 || row == 0u32 || row >= (frame.rows - 1u16).to_u32() {
+        return .Noop
+    }
+
+    let cur_row: u32 = 1u32
+    let wi: u64 = 0u64
+    let wn = frame.session.workspaces.len()
+    let main_h = (frame.rows - 1u16).to_u32()
+    while wi < wn && cur_row < main_h {
+        let ws_id = frame.session.workspaces[wi].id
+        if cur_row == row {
+            return .FocusWorkspace(ws_id)
+        }
+        cur_row += 1u32
+
+        let pi: u64 = 0u64
+        while pi < frame.session.panes.len() && cur_row < main_h {
+            if frame.session.panes[pi].workspace_id == ws_id {
+                let pid = frame.session.panes[pi].id
+                if cur_row == row {
+                    return .FocusPane(pid)
+                }
+                cur_row += 1u32
+                if !frame.session.panes[pi].status.msg.is_empty() && cur_row < main_h {
+                    if cur_row == row {
+                        return .FocusPane(pid)
+                    }
+                    cur_row += 1u32
+                }
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    .Noop
+}
+
+priv fn hit_pane_at(frame: RenderFrame, col: u32, row: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = frame.panes.len()
+    while i < n {
+        let r = frame.panes[i].rect
+        let x0 = r.x.to_u32()
+        let y0 = r.y.to_u32()
+        if col >= x0 && col < x0 + r.w.to_u32() && row >= y0 && row < y0 + r.h.to_u32() {
+            return .Some(frame.panes[i].pane_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn hit_divider(frame: RenderFrame, col: u32, row: u32) -> Option<(SplitAxis, u64)> {
+    let i: u64 = 0u64
+    let n = frame.dividers.len()
+    while i < n {
+        let d = frame.dividers[i]
+        let dx = d.x.to_u32()
+        let dy = d.y.to_u32()
+        let dlen = d.len.to_u32()
+        match d.axis {
+            .Horizontal => {
+                if col == dx && row >= dy && row < dy + dlen {
+                    // Find pane immediately to the left of this vertical divider.
+                    let left_col = if col > 0u32 { col - 1u32 } else { 0u32 }
+                    if hit_pane_at(frame, left_col, row) is .Some(pid) {
+                        return .Some((.Horizontal, pid))
+                    }
+                }
+            }
+            .Vertical => {
+                if row == dy && col >= dx && col < dx + dlen {
+                    // Find pane immediately above this horizontal divider.
+                    let up_row = if row > 0u32 { row - 1u32 } else { 0u32 }
+                    if hit_pane_at(frame, col, up_row) is .Some(pid) {
+                        return .Some((.Vertical, pid))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Processes a `terminal.Event.Mouse` against the latest `RenderFrame`.
+pub fn MouseRouter.handle(
+    mut m: MouseRouter,
+    frame: RenderFrame,
+    kind: u8,
+    button: u8,
+    col: u32,
+    row: u32,
+) -> MouseAction {
+    if kind == terminal.MOUSE_RELEASE {
+        m.dragging = false
+        return .Noop
+    }
+
+    if kind == terminal.MOUSE_DRAG && m.dragging {
+        let (sb_w, stage) = compute_workspace_area(frame.cols, frame.rows, frame.sidebar_visible)
+        let _ = sb_w
+        match m.drag_axis {
+            .Horizontal => {
+                let dcol = col.to_i64() - m.last_col.to_i64()
+                if dcol == 0i64 || stage.w == 0u16 { return .Noop }
+                m.last_col = col
+                m.last_row = row
+                let permille = ((dcol * 1000i64) / stage.w.to_i64()).to_i32()
+                if permille == 0i32 { return .Noop }
+                return .ResizePane { pane_id: m.drag_pane, axis: .Horizontal, delta_permille: permille }
+            }
+            .Vertical => {
+                let drow = row.to_i64() - m.last_row.to_i64()
+                if drow == 0i64 || stage.h == 0u16 { return .Noop }
+                m.last_col = col
+                m.last_row = row
+                let permille = ((drow * 1000i64) / stage.h.to_i64()).to_i32()
+                if permille == 0i32 { return .Noop }
+                return .ResizePane { pane_id: m.drag_pane, axis: .Vertical, delta_permille: permille }
+            }
+        }
+    }
+
+    if kind == terminal.MOUSE_SCROLL_UP {
+        if hit_pane_at(frame, col, row) is .Some(pid) {
+            return .ScrollPane { pane_id: pid, delta: 3i64 }
+        }
+        return .Noop
+    }
+
+    if kind == terminal.MOUSE_SCROLL_DOWN {
+        if hit_pane_at(frame, col, row) is .Some(pid) {
+            return .ScrollPane { pane_id: pid, delta: -3i64 }
+        }
+        return .Noop
+    }
+
+    if kind == terminal.MOUSE_PRESS && button == 0u8 {
+        let sb_act = hit_sidebar(frame, col, row)
+        if !(sb_act is .Noop) {
+            return sb_act
+        }
+        if hit_divider(frame, col, row) is .Some((axis, pid)) {
+            m.dragging = true
+            m.drag_axis = axis
+            m.drag_pane = pid
+            m.last_col = col
+            m.last_row = row
+            return .Noop
+        }
+        if hit_pane_at(frame, col, row) is .Some(pid) {
+            return .FocusPane(pid)
+        }
+    }
+
+    .Noop
+}

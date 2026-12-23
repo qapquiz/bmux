@@ -66,7 +66,7 @@ pub fn run_attach(
     }
 
     let host_opts = terminal.HostOptions {
-        mouse: false,
+        mouse: true,
         kitty: true,
         probes: true,
         inline: 0u16,
@@ -99,6 +99,7 @@ pub fn run_attach(
 
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, cur_cols, cur_rows)
     let router = KeyRouter.new()
+    let mouse_router = MouseRouter.new()
 
     if !send_req_nonblock(sock_fd, .Attach { cols: cur_cols, rows: cur_rows, sidebar_visible }) {
         terminal.WakeChannel.close(move wake)
@@ -223,6 +224,28 @@ pub fn run_attach(
                             screen.fit(cur_cols, cur_rows)
                             let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible })
                             needs_redraw = true
+                        }
+                        ev_guard += 1u64
+                        continue
+                    }
+
+                    if ev is .Mouse { kind, button, col, row, .. } {
+                        if latest_frame is .Some(f) {
+                            match mouse_router.handle(f, kind, button, col, row) {
+                                .Noop => ()
+                                .FocusWorkspace(ws_id) => {
+                                    let _ = send_req_nonblock(sock_fd, .FocusWorkspace { ws_id })
+                                }
+                                .FocusPane(pane_id) => {
+                                    let _ = send_req_nonblock(sock_fd, .FocusPane { pane_id })
+                                }
+                                .ScrollPane { pane_id, delta } => {
+                                    let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(pane_id), mode: "delta", delta })
+                                }
+                                .ResizePane { pane_id, axis, delta_permille } => {
+                                    let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id, axis: split_axis_str(axis), delta_permille })
+                                }
+                            }
                         }
                         ev_guard += 1u64
                         continue
