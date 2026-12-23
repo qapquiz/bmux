@@ -45,11 +45,73 @@ pub struct PaneStatusDetail {
     pub records: Vec<StatusRecord>,
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireColor {
+    Default,
+    Indexed(u8),
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireBgSpan {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub color: WireColor,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireRun {
+    pub start_col: u64,
+    pub text: str,
+    pub fg: WireColor,
+    pub bg: WireColor,
+    pub attrs: u16,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireRow {
+    pub bg_spans: Vec<WireBgSpan>,
+    pub runs: Vec<WireRun>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WirePaneFrame {
+    pub pane_id: u64,
+    pub rect: Rect,
+    pub cursor_visible: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub rows: Vec<WireRow>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenderFrame {
+    pub seq: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub session: SessionSnapshot,
+    pub dividers: Vec<Divider>,
+    pub panes: Vec<WirePaneFrame>,
+}
+
 @derive(Eq, Show, std.Json)
 pub enum IpcRequest {
     Ping,
     KillServer,
     ListSession,
+    Attach {
+        cols: u16,
+        rows: u16,
+        sidebar_visible: bool,
+    },
+    ResizeClient {
+        cols: u16,
+        rows: u16,
+        sidebar_visible: bool,
+    },
+    Detach,
     CreateWorkspace {
         name: str,
         command: str,
@@ -64,6 +126,12 @@ pub enum IpcRequest {
     FocusWorkspace {
         ws_id: u64,
     },
+    FocusWorkspaceIndex {
+        index: u64,
+    },
+    CycleWorkspace {
+        delta: i32,
+    },
     CloseWorkspace {
         ws_id: u64,
     },
@@ -77,6 +145,9 @@ pub enum IpcRequest {
     },
     FocusPane {
         pane_id: u64,
+    },
+    FocusDirection {
+        dir: str,
     },
     FocusNextAttention,
     ResizePane {
@@ -128,6 +199,7 @@ pub enum IpcResponse {
         session: str,
     },
     Session(SessionSnapshot),
+    Frame(RenderFrame),
     WorkspaceCreated {
         ws_id: u64,
         pane_id: u64,

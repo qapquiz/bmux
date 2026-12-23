@@ -112,6 +112,10 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             }
             0u8
         }
+        .Frame(f) => {
+            write_out_line("frame ${f.seq} (${f.cols}x${f.rows}, ${f.panes.len()} panes)")
+            0u8
+        }
         .Session(snap) => {
             write_out_line("session: ${snap.session_name} (pid ${snap.pid})")
             let wi: u64 = 0u64

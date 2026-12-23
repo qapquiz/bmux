@@ -1,7 +1,7 @@
 /// Pure binary split-tree layout engine and directional focus navigation.
 namespace bmux
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Rect {
     pub x: u16,
     pub y: u16,
@@ -13,7 +13,7 @@ pub fn Rect.new(x: u16, y: u16, w: u16, h: u16) -> Rect {
     Rect { x, y, w, h }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum SplitAxis {
     /// Side-by-side split (left | right).
     Horizontal,
@@ -29,13 +29,13 @@ pub enum FocusDir {
     Down,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct PanePlacement {
     pub pane_id: u64,
     pub rect: Rect,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Divider {
     pub axis: SplitAxis,
     pub x: u16,
@@ -43,10 +43,36 @@ pub struct Divider {
     pub len: u16,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct LayoutResult {
     pub panes: Vec<PanePlacement>,
     pub dividers: Vec<Divider>,
+}
+
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 26u16
+
+/// Computes `(effective_sidebar_width, pane_stage_rect)` given the full client screen size.
+/// Reserves 1 row at the bottom for the status bar when `total_rows >= 2`, and 1 column
+/// between the sidebar and the pane stage when the sidebar is visible.
+pub fn compute_workspace_area(total_cols: u16, total_rows: u16, sidebar_visible: bool) -> (u16, Rect) {
+    let main_h: u16 = if total_rows >= 2u16 { total_rows - 1u16 } else { total_rows }
+    if sidebar_visible && total_cols >= 48u16 {
+        let sb_w: u16 = if total_cols >= 64u16 { DEFAULT_SIDEBAR_WIDTH } else { 20u16 }
+        let stage_x = sb_w + 1u16
+        let stage_w = if total_cols > stage_x { total_cols - stage_x } else { 1u16 }
+        (sb_w, Rect { x: stage_x, y: 0u16, w: stage_w, h: main_h })
+    } else {
+        (0u16, Rect { x: 0u16, y: 0u16, w: total_cols, h: main_h })
+    }
+}
+
+/// Returns the inner terminal viewport rect inside a pane box (reserving 1 row for the pane header when `h >= 3`).
+pub fn pane_inner_rect(pane_rect: Rect) -> Rect {
+    if pane_rect.h >= 3u16 {
+        Rect { x: pane_rect.x, y: pane_rect.y + 1u16, w: pane_rect.w, h: pane_rect.h - 1u16 }
+    } else {
+        pane_rect
+    }
 }
 
 @derive(Copy, Eq, Show)

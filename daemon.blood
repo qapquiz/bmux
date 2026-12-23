@@ -36,6 +36,11 @@ priv struct ClientConn {
     pub close_after_flush: bool,
     pub closed: bool,
     pub wait_req: Option<PendingWait>,
+    pub attached: bool,
+    pub view_cols: u16,
+    pub view_rows: u16,
+    pub sidebar_visible: bool,
+    pub needs_frame: bool,
 }
 
 priv struct Daemon {
@@ -49,6 +54,8 @@ priv struct Daemon {
     pub live_panes: Vec<LivePane>,
     pub clients: Vec<ClientConn>,
     pub next_client_id: u64,
+    pub frame_seq: u64,
+    pub dirty_state: bool,
     pub running: bool,
 }
 
@@ -319,6 +326,221 @@ priv fn parse_split_axis(s: str) -> Option<SplitAxis> {
     }
 }
 
+priv fn parse_focus_dir(s: str) -> Option<FocusDir> {
+    if s == "left" || s == "h" {
+        .Some(.Left)
+    } else if s == "right" || s == "l" {
+        .Some(.Right)
+    } else if s == "up" || s == "k" {
+        .Some(.Up)
+    } else if s == "down" || s == "j" {
+        .Some(.Down)
+    } else {
+        .None
+    }
+}
+
+priv fn convert_vt_color(c: vt.Color) -> WireColor {
+    match c {
+        .Default => .Default
+        .Indexed(idx) => .Indexed(idx)
+        .Rgb { r, g, b } => .Rgb { r, g, b }
+    }
+}
+
+priv fn convert_vt_attrs(s: vt.Style) -> u16 {
+    let bits = s.attrs
+    match s.underline {
+        .None => bits
+        .Curly => bits | ui.tokens.ATTR_UNDERCURL
+        _ => bits | ui.tokens.ATTR_UNDERLINE
+    }
+}
+
+priv fn Daemon.active_view_dims(d: Daemon) -> (u16, u16, bool) {
+    let i: u64 = 0u64
+    let n = d.clients.len()
+    while i < n {
+        if d.clients[i].attached && !d.clients[i].closed {
+            return (d.clients[i].view_cols, d.clients[i].view_rows, d.clients[i].sidebar_visible)
+        }
+        i += 1u64
+    }
+    (80u16, 24u16, false)
+}
+
+/// Resizes live PTYs and `vt.Terminal` instances in the active workspace to match the attached layout.
+priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
+    let .Some(ws_id) = d.model.active_ws else { return }
+    let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
+    let (cols, rows, sb_vis) = d.active_view_dims()
+    let (_, stage_rect) = compute_workspace_area(cols, rows, sb_vis)
+    let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
+    let i: u64 = 0u64
+    while i < layout_res.panes.len() {
+        let pl = layout_res.panes[i]
+        let inner = pane_inner_rect(pl.rect)
+        let want_w: u16 = if inner.w == 0u16 { 1u16 } else { inner.w }
+        let want_h: u16 = if inner.h == 0u16 { 1u16 } else { inner.h }
+        if d.find_live_pane(pl.pane_id) is .Some(lidx) {
+            if d.live_panes[lidx].term.cols() != want_w.to_u64() || d.live_panes[lidx].term.rows() != want_h.to_u64() {
+                d.live_panes[lidx].term.resize(want_h.to_u64(), want_w.to_u64())
+                d.live_panes[lidx].pty.resize(want_w, want_h)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
+    let snap = vt.Snapshot.empty()
+    vt.build_snapshot_into(pane.term, mut snap)
+    pane.term.clear_dirty()
+
+    let cursor_visible = false
+    let cursor_row: u64 = 0u64
+    let cursor_col: u64 = 0u64
+    if snap.cursor is .Visible { row, col, .. } {
+        cursor_visible = true
+        cursor_row = row
+        cursor_col = col
+    }
+
+    let wire_rows: Vec<WireRow> = Vec.with_capacity<WireRow>(snap.rows.len())
+    let ri: u64 = 0u64
+    while ri < snap.rows.len() {
+        let bgs: Vec<WireBgSpan> = []
+        let bi: u64 = 0u64
+        while bi < snap.rows[ri].bg_spans.len() {
+            let sp = snap.rows[ri].bg_spans[bi]
+            bgs.push(WireBgSpan {
+                start_col: sp.start_col,
+                end_col: sp.end_col,
+                color: convert_vt_color(sp.color),
+            })
+            bi += 1u64
+        }
+        let runs: Vec<WireRun> = []
+        let rni: u64 = 0u64
+        while rni < snap.rows[ri].runs.len() {
+            let run_start = snap.rows[ri].runs[rni].start_col
+            let run_text = snap.rows[ri].runs[rni].text.clone()
+            let st = snap.rows[ri].runs[rni].style
+            runs.push(WireRun {
+                start_col: run_start,
+                text: run_text,
+                fg: convert_vt_color(st.fg()),
+                bg: convert_vt_color(st.bg()),
+                attrs: convert_vt_attrs(st),
+            })
+            rni += 1u64
+        }
+        wire_rows.push(WireRow { bg_spans: bgs, runs })
+        ri += 1u64
+    }
+
+    WirePaneFrame {
+        pane_id: pane.id,
+        rect,
+        cursor_visible,
+        cursor_row,
+        cursor_col,
+        rows: wire_rows,
+    }
+}
+
+priv fn Daemon.build_render_frame(
+    mut d: Daemon,
+    cols: u16,
+    rows: u16,
+    sidebar_visible: bool,
+) -> RenderFrame needs { std.sys.Process } {
+    d.frame_seq += 1u64
+    let seq = d.frame_seq
+    let session = d.build_session_snapshot()
+    let (sb_w, stage_rect) = compute_workspace_area(cols, rows, sidebar_visible)
+
+    let dividers: Vec<Divider> = []
+    let pane_frames: Vec<WirePaneFrame> = []
+
+    if d.model.active_ws is .Some(ws_id) {
+        if d.model.find_ws_index(ws_id) is .Some(ws_idx) {
+            let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
+            dividers = layout_res.dividers
+            let i: u64 = 0u64
+            while i < layout_res.panes.len() {
+                let pl = layout_res.panes[i]
+                if d.find_live_pane(pl.pane_id) is .Some(lidx) {
+                    pane_frames.push(build_wire_pane_frame(mut d.live_panes[lidx], pl.rect))
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    RenderFrame {
+        seq,
+        cols,
+        rows,
+        sidebar_visible: sb_w > 0u16,
+        sidebar_width: sb_w,
+        session,
+        dividers,
+        panes: pane_frames,
+    }
+}
+
+priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.os.EpollSys, std.os.Libc } {
+    let any_need = d.dirty_state
+    if !any_need {
+        let ci: u64 = 0u64
+        while ci < d.clients.len() {
+            if d.clients[ci].attached && !d.clients[ci].closed && d.clients[ci].needs_frame {
+                any_need = true
+                break
+            }
+            ci += 1u64
+        }
+    }
+    if !any_need { return }
+    d.dirty_state = false
+
+    let ci: u64 = 0u64
+    while ci < d.clients.len() {
+        if d.clients[ci].attached && !d.clients[ci].closed {
+            // Backpressure guard: skip push if client write buffer is already backed up.
+            if d.clients[ci].out_buf.len() < 262_144u64 {
+                let c = d.clients[ci].view_cols
+                let r = d.clients[ci].view_rows
+                let sb = d.clients[ci].sidebar_visible
+                let frame = d.build_render_frame(c, r, sb)
+                d.clients[ci].needs_frame = false
+                d.queue_response(ci, .Frame(move frame))
+                d.flush_client(ci)
+            } else {
+                d.clients[ci].needs_frame = true
+            }
+        }
+        ci += 1u64
+    }
+}
+
+priv fn Daemon.reply_or_mark_dirty(
+    mut d: Daemon,
+    client_idx: u64,
+    resp: IpcResponse,
+) needs { std.os.EpollSys } {
+    d.dirty_state = true
+    if d.clients[client_idx].attached {
+        d.clients[client_idx].needs_frame = true
+        if resp is .Error { .. } {
+            d.queue_response(client_idx, resp)
+        }
+    } else {
+        d.queue_response(client_idx, resp)
+    }
+}
+
 priv fn Daemon.handle_request(
     mut d: Daemon,
     client_idx: u64,
@@ -341,11 +563,53 @@ priv fn Daemon.handle_request(
             let snap = d.build_session_snapshot()
             d.queue_response(client_idx, .Session(move snap))
         }
+        .Attach { cols, rows, sidebar_visible } => {
+            let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
+            let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
+            d.clients[client_idx].attached = true
+            d.clients[client_idx].view_cols = eff_c
+            d.clients[client_idx].view_rows = eff_r
+            d.clients[client_idx].sidebar_visible = sidebar_visible
+            d.clients[client_idx].needs_frame = true
+
+            // Auto-create an initial workspace with a shell if the session has none yet.
+            if d.model.workspaces.len() == 0u64 {
+                let (_, stage_rect) = compute_workspace_area(eff_c, eff_r, sidebar_visible)
+                let inner = pane_inner_rect(stage_rect)
+                let (_, pane_id) = d.model.create_workspace("main", "", "")
+                match d.spawn_live_pane(pane_id, "", "", inner.w, inner.h) {
+                    .Ok(()) => ()
+                    .Err(msg) => {
+                        let _ = d.model.close_pane(pane_id)
+                        d.queue_response(client_idx, .Error { message: msg })
+                        return
+                    }
+                }
+            }
+            d.sync_active_layout_sizes()
+            d.dirty_state = true
+        }
+        .ResizeClient { cols, rows, sidebar_visible } => {
+            let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
+            let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
+            d.clients[client_idx].view_cols = eff_c
+            d.clients[client_idx].view_rows = eff_r
+            d.clients[client_idx].sidebar_visible = sidebar_visible
+            d.clients[client_idx].needs_frame = true
+            d.sync_active_layout_sizes()
+            d.dirty_state = true
+        }
+        .Detach => {
+            d.clients[client_idx].attached = false
+            d.clients[client_idx].close_after_flush = true
+            d.queue_response(client_idx, .Ok)
+        }
         .CreateWorkspace { name, command, cwd, cols, rows } => {
             let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
             match d.spawn_live_pane(pane_id, command, cwd, cols, rows) {
                 .Ok(()) => {
-                    d.queue_response(client_idx, .WorkspaceCreated { ws_id, pane_id })
+                    d.sync_active_layout_sizes()
+                    d.reply_or_mark_dirty(client_idx, .WorkspaceCreated { ws_id, pane_id })
                 }
                 .Err(msg) => {
                     let _ = d.model.close_pane(pane_id)
@@ -355,7 +619,7 @@ priv fn Daemon.handle_request(
         }
         .RenameWorkspace { ws_id, name } => {
             if d.model.rename_workspace(ws_id, name) {
-                d.queue_response(client_idx, .Ok)
+                d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found or empty name" })
             }
@@ -366,10 +630,48 @@ priv fn Daemon.handle_request(
                 if ap is .Some(pid) {
                     let _ = d.status.acknowledge(pid)
                 }
-                d.queue_response(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
             } else {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
             }
+        }
+        .FocusWorkspaceIndex { index } => {
+            match d.model.focus_workspace_index(index) {
+                .Some(ws_id) => {
+                    let ap = d.model.active_pane_id()
+                    if ap is .Some(pid) {
+                        let _ = d.status.acknowledge(pid)
+                    }
+                    d.sync_active_layout_sizes()
+                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
+                }
+                .None => {
+                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
+                }
+            }
+        }
+        .CycleWorkspace { delta } => {
+            let n = d.model.workspaces.len()
+            if n > 0u64 {
+                let cur_idx: u64 = match d.model.active_ws {
+                    .Some(wid) => d.model.find_ws_index(wid) ?? 0u64
+                    .None => 0u64
+                }
+                let next_idx: u64 = if delta >= 0i32 {
+                    (cur_idx + 1u64) % n
+                } else if cur_idx == 0u64 {
+                    n - 1u64
+                } else {
+                    cur_idx - 1u64
+                }
+                let _ = d.model.focus_workspace_index(next_idx)
+                if d.model.active_pane_id() is .Some(pid) {
+                    let _ = d.status.acknowledge(pid)
+                }
+                d.sync_active_layout_sizes()
+            }
+            d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
         }
         .CloseWorkspace { ws_id } => {
             let removed = d.model.close_workspace(ws_id)
@@ -381,7 +683,8 @@ priv fn Daemon.handle_request(
                     d.kill_live_pane(removed[i])
                     i += 1u64
                 }
-                d.queue_response(client_idx, .Ok)
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Ok)
             }
         }
         .SplitPane { target_pane, axis, command, cwd, cols, rows } => {
@@ -406,7 +709,8 @@ priv fn Daemon.handle_request(
             }
             match d.spawn_live_pane(new_id, command, cwd, cols, rows) {
                 .Ok(()) => {
-                    d.queue_response(client_idx, .PaneCreated { pane_id: new_id, ws_id })
+                    d.sync_active_layout_sizes()
+                    d.reply_or_mark_dirty(client_idx, .PaneCreated { pane_id: new_id, ws_id })
                 }
                 .Err(msg) => {
                     let _ = d.model.close_pane(new_id)
@@ -417,10 +721,24 @@ priv fn Daemon.handle_request(
         .FocusPane { pane_id } => {
             if d.model.focus_pane(pane_id) {
                 let _ = d.status.acknowledge(pane_id)
-                d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pane_id) })
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pane_id) })
             } else {
                 d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
             }
+        }
+        .FocusDirection { dir } => {
+            let .Some(fdir) = parse_focus_dir(dir) else {
+                d.queue_response(client_idx, .Error { message: "invalid focus dir '$dir'" })
+                return
+            }
+            let (cols, rows, sb_vis) = d.active_view_dims()
+            let (_, stage_rect) = compute_workspace_area(cols, rows, sb_vis)
+            let next_opt = d.model.focus_direction(stage_rect, fdir)
+            if next_opt is .Some(pid) {
+                let _ = d.status.acknowledge(pid)
+            }
+            d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: next_opt })
         }
         .FocusNextAttention => {
             let ordered = d.ordered_pane_ids()
@@ -429,10 +747,11 @@ priv fn Daemon.handle_request(
                 .Some(pid) => {
                     let _ = d.model.focus_pane(pid)
                     let _ = d.status.acknowledge(pid)
-                    d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pid) })
+                    d.sync_active_layout_sizes()
+                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pid) })
                 }
                 .None => {
-                    d.queue_response(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .None })
+                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .None })
                 }
             }
         }
@@ -442,7 +761,8 @@ priv fn Daemon.handle_request(
                 return
             }
             if d.model.resize_pane(pane_id, sp_axis, delta_permille) {
-                d.queue_response(client_idx, .Ok)
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 d.queue_response(client_idx, .Error { message: "cannot resize pane $pane_id along $axis" })
             }
@@ -450,7 +770,8 @@ priv fn Daemon.handle_request(
         .ClosePane { pane_id } => {
             if d.model.close_pane(pane_id) {
                 d.kill_live_pane(pane_id)
-                d.queue_response(client_idx, .Ok)
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
             }
@@ -474,7 +795,9 @@ priv fn Daemon.handle_request(
             if enter {
                 let _ = d.live_panes[lidx].pty.write_bytes(b"\r")
             }
-            d.queue_response(client_idx, .Ok)
+            if !d.clients[client_idx].attached {
+                d.queue_response(client_idx, .Ok)
+            }
         }
         .ReadPane { pane_id, lines, scrollback } => {
             let pid = match d.resolve_pane_target(pane_id) {
@@ -568,14 +891,14 @@ priv fn Daemon.handle_request(
             }
             if state == "clear" {
                 let _ = d.status.set_manual(pid, id, .None, "", .None, "", "", "")
-                d.queue_response(client_idx, .Ok)
+                d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 let .Some(st) = AgentState.parse(state) else {
                     d.queue_response(client_idx, .Error { message: "invalid state '$state'" })
                     return
                 }
                 let _ = d.status.set_manual(pid, id, .Some(st), kind, progress, app, title, msg)
-                d.queue_response(client_idx, .Ok)
+                d.reply_or_mark_dirty(client_idx, .Ok)
             }
             d.evaluate_waits()
         }
@@ -636,6 +959,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
         scratch.clear()
         let n = d.live_panes[idx].pty.read_some(mut scratch)
         if n == 0u64 { break }
+        d.dirty_state = true
         d.live_panes[idx].term.feed(scratch.view_of())
         evs.clear()
         d.live_panes[idx].term.drain_events(mut evs)
@@ -677,6 +1001,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
     if d.live_panes[idx].pty.try_wait() is .Some(code) {
         let _ = d.model.mark_pane_exited(pane_id, .Some(code))
         let _ = d.status.clear_active_on_boundary(pane_id)
+        d.dirty_state = true
     }
 }
 
@@ -688,6 +1013,7 @@ priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
             if d.live_panes[i].pty.try_wait() is .Some(code) {
                 let _ = d.model.mark_pane_exited(pid, .Some(code))
                 let _ = d.status.clear_active_on_boundary(pid)
+                d.dirty_state = true
             }
         }
         i += 1u64
@@ -739,6 +1065,11 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             close_after_flush: false,
             closed: false,
             wait_req: .None,
+            attached: false,
+            view_cols: 80u16,
+            view_rows: 24u16,
+            sidebar_visible: true,
+            needs_frame: false,
         })
         guard += 1u64
     }
@@ -886,6 +1217,8 @@ pub fn run_daemon(
         live_panes: [],
         clients: [],
         next_client_id: 1u64,
+        frame_seq: 0u64,
+        dirty_state: false,
         running: true,
     }
     d.epoll_add(listener_fd, std.os.EPOLLIN, TAG_LISTENER)
@@ -931,6 +1264,7 @@ pub fn run_daemon(
         }
         d.poll_exited_panes()
         d.evaluate_waits()
+        d.push_attached_frames()
         d.reap_closed_clients()
     }
 
