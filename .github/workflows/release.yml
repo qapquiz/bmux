@@ -77,7 +77,7 @@ jobs:
           set -euo pipefail
           blood check
           blood test
-          lint_out=$(blood lint layout.blood model.blood status.blood protocol.blood pty_posix.blood config.blood keymap.blood mouse.blood render.blood daemon.blood client.blood attach.blood cli.blood main.blood 2>&1)
+          lint_out=$(blood lint layout.blood model.blood status.blood protocol.blood pty_posix.blood theme.blood config.blood keymap.blood mouse.blood render.blood daemon.blood client.blood attach.blood cli.blood main.blood 2>&1)
           printf '%s\n' "$lint_out"
           if printf '%s\n' "$lint_out" | grep -E '(warning|error) lint\['; then
             echo "::error::blood lint reported warnings or errors"

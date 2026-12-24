@@ -93,6 +93,13 @@
 - [x] Configuration file (`config.blood`: `~/.config/bmux/config.toml` / `$BMUX_CONFIG` via `pkg/toml` for custom prefix key, sidebar visibility/width, mouse, theme, and default shell)
 - [x] Inline workspace rename prompt (`Ctrl+b ,`) + `blood lint` warning cleanup across all `bmux` modules
 
+### Milestone 4 — Theme System [DONE]
+- [x] **M4.1 Semantic palette & built-in presets (`theme.blood` + `theme_tests.blood`):** `ThemePalette` tokens, `#RRGGBB`/`#RGB`/`ansi:N`/`palette:N`/`default` color parser, 9 built-in presets (`dark`, `light`, `ansi`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `dracula`), TOML override merging.
+- [x] **M4.2 Themed compositor (`render.blood` + `render_tests.blood`):** Replaced all hardcoded RGB values with `ThemePalette` across sidebar, dividers, pane headers, agent badges, selection highlight, copy cursor, and status bar.
+- [x] **M4.3 Theme configuration (`config.blood` + `config_tests.blood`):** Added `theme = "<preset>|auto|<custom>"`, `theme_dark`, `theme_light`, `[theme]`/`[colors]` per-token overrides, and `~/.config/bmux/themes/<name>.toml` custom theme loader.
+- [x] **M4.4 Live switching & child sync (`attach.blood`, `keymap.blood`, `protocol.blood`, `daemon.blood`, `cli.blood`):** Live `Event.Background` auto light/dark switching, `Ctrl+b r` live config/theme reload, `Ctrl+b T` interactive preset cycling, `bmux theme list [--json]` CLI, and `vt.Terminal.set_color_scheme` + DEC 2031 (`CSI ? 997 ; 1/2 n`) propagation to child panes.
+- [x] **M4.5 Docs & verification:** Updated `README.md`, `PLAN.md`, `.github/workflows/release.yml` lint list; verified `blood check`, `blood test` (34/34), zero-warning `blood lint`, `blood build`, and live PTY E2E.
+
 ---
 
 ## Verification Log
@@ -122,3 +129,6 @@
 - **2026-12-24 (Visible copy-mode cursor & keyboard visual selection):**
   - Added `CopyCursor` (`mouse.blood` + `keymap.blood` + `render.blood` + `attach.blood` + `daemon.blood`) with a high-contrast amber block cursor (even when child apps like Claude Code hide the PTY cursor), cyan active-pane copy header (`[COPY L<row>:C<col> · <off>/<total>]`), status-bar position (`COPY p<id> L<row>:C<col>` / `COPY SEL`), `hjkl`/arrow movement with edge auto-scroll, `0`/`$`/`H`/`M`/`L` jumps, `v`/`Space` char & `V` line visual selection across scrollback (`anchor_scroll_offset`), and `y`/`Enter` OSC 52 copy.
   - `blood check`, `blood test` (`30 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (hidden-cursor pane → `Ctrl+b [` → `H j 7l v 5l y` → OSC 52 `"TARGET"`): **all passed**.
+- **2026-12-24 (M4 — Theme System complete):**
+  - Added `theme.blood` + `theme_tests.blood` (9 built-in presets + `auto` + hex/ANSI parser + TOML override merging), fully themed `render.blood`, extended `config.blood` (`theme`, `theme_dark`, `theme_light`, `[colors]`/`[theme]` overrides, `~/.config/bmux/themes/<name>.toml`), added `Ctrl+b r` live reload, `Ctrl+b T` theme cycling, `bmux theme list [--json]`, live `Event.Background` switching, and `SetColorScheme` DEC 2031 child pane sync.
+  - `blood check`, `blood test` (`34 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (`bmux theme list`, `Ctrl+b T`, `Ctrl+b r`, DEC 2031 `\x1b[?997;2n`/`\x1b[?997;1n` child delivery): **all passed**.

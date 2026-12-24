@@ -72,6 +72,8 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 | `Ctrl+b b` | Toggle sidebar |
 | `Ctrl+b a` | Jump to next attention pane |
 | `Ctrl+b d` | Detach from session |
+| `Ctrl+b r` | Reload `~/.config/bmux/config.toml` and theme live |
+| `Ctrl+b T` | Cycle built-in themes live |
 | `Ctrl+b Ctrl+b` | Send literal prefix byte (`0x02`) to focused pane |
 
 ### Direct Shortcuts (No Prefix)
@@ -87,17 +89,21 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 
 | Key | Action |
 |---|---|
-| `k` / `Up`, `j` / `Down` | Scroll up / down one line |
+| `h` / `j` / `k` / `l` or Arrow keys | Move the amber block cursor (auto-scrolls at top/bottom edge) |
+| `0` / `^`, `$` | Jump cursor to start / end of line |
+| `H` / `M` / `L` | Jump cursor to top / middle / bottom of viewport |
 | `PgUp` / `Ctrl+u`, `PgDn` / `Ctrl+d` | Page up / down |
 | `g` / `Home`, `G` / `End` | Jump to top of scrollback / live bottom |
+| `v` / `Space`, `V` | Toggle character / full-line visual selection (even across scrollback) |
 | `/` then query + `Enter` | Case-insensitive search in scrollback |
-| `y` | Yank current viewport to clipboard via OSC 52 and exit |
-| `q` / `Esc` | Exit copy mode and return to live bottom |
+| `y` / `Enter` | Copy active selection (or whole viewport with `y`) to clipboard via OSC 52 and exit |
+| `Esc` / `q` | Cancel visual selection first (`Esc`), or exit copy mode and return to live bottom |
 
 ### Mouse
 
 - **Click** any workspace or pane in the sidebar, or any split pane, to focus it.
-- **Scroll wheel** over any pane to scroll its history.
+- **Hold left-click + drag** inside a pane to select text strictly within that pane and copy on release via OSC 52 (double-click = word, triple-click = full wrapped line).
+- **Mouse-tracking & alt-screen apps** (Claude Code, `vim`, `htop`, `less`): wheel and pointer events forward directly to the child PTY; hold **`Alt` + drag** (or enter `Ctrl+b [` copy mode) for `bmux` selection/scrollback, and **`Shift` + wheel** for `bmux` scrollback.
 - **Drag** any horizontal or vertical split divider to resize panes.
 
 ## CLI & JSON Control Plane
@@ -128,6 +134,7 @@ bmux status set [--pane ID] --state <idle|working|blocked|done|error|clear> \
     [--kind permission|question|auth] [--progress 0..100] [--app NAME] [--msg TEXT] [--id ID]
 bmux wait [--pane ID] --state blocked,done,error [--timeout SEC] [--json]
 bmux attention [--json]
+bmux theme list [--json]
 ```
 
 Every spawned pane automatically receives:
@@ -138,9 +145,9 @@ Every spawned pane automatically receives:
 
 `bmux wait` blocks efficiently on the daemon's `epoll` loop (zero polling) and exits `0` when the target pane reaches a requested state, or `124` on timeout.
 
-## Configuration
+## Configuration & Themes
 
-Create `~/.config/bmux/config.toml` (or point `$BMUX_CONFIG` to a custom file). Both flat keys and `[ui]`/`[keys]`/`[shell]` sections are supported:
+Create `~/.config/bmux/config.toml` (or point `$BMUX_CONFIG` to a custom file). Both flat keys and `[ui]`/`[keys]`/`[shell]`/`[colors]` sections are supported:
 
 ```toml
 prefix = "ctrl-b"         # supports "ctrl-a", "C-a", "^a", or "a".."z"
@@ -150,8 +157,21 @@ shell = "/bin/bash"       # empty inherits $SHELL
 [ui]
 sidebar_visible = true
 sidebar_width = 26        # clamped to 16..48
-theme = "dark"            # "dark" or "light"
+theme = "auto"            # "auto", built-in preset, or custom file under ~/.config/bmux/themes/<name>.toml
+theme_dark = "tokyo-night"
+theme_light = "catppuccin-latte"
+
+# Optional per-token color overrides ("#RRGGBB", "#RGB", "default", "ansi:0..15", "palette:0..255")
+[colors]
+accent = "#7aa2f7"
+selection_bg = "#3460a8"
+copy_cursor_bg = "#facc15"
 ```
+
+**Built-in themes** (`bmux theme list`, cycle live with `Ctrl+b T`, reload config live with `Ctrl+b r`):
+`dark`, `light`, `ansi` (inherits your terminal emulator's palette), `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `dracula`, and `auto` (live-tracks terminal light/dark changes via `OSC 11` / `DEC 2031` and forwards color-scheme reports to child panes).
+
+Custom themes can also be placed at `~/.config/bmux/themes/<name>.toml` with an optional `base = "<preset>"`, `light = true|false`, and any color token overrides.
 
 ## Agent Skill
 
@@ -167,7 +187,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check   # typecheck & ownership verification
-blood test    # 26 unit & live PTY/VT tests
+blood test    # 34 unit & live PTY/VT tests
 blood lint    # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```
