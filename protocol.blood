@@ -202,6 +202,7 @@ pub enum IpcRequest {
         focus_col: u32,
         focus_row: u32,
         kind: u8,
+        anchor_scroll_offset: Option<u64> = .None,
     },
     GetStatus {
         pane_id: Option<u64>,

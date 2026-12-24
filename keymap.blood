@@ -6,6 +6,7 @@ pub struct KeyRouter {
     pub prefix_key: u8,
     pub prefix_active: bool,
     pub copy_mode: bool,
+    pub copy_selecting: bool,
     pub search_active: bool,
     pub search_buf: str,
     pub rename_active: bool,
@@ -18,6 +19,7 @@ pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
         prefix_key: pk,
         prefix_active: false,
         copy_mode: false,
+        copy_selecting: false,
         search_active: false,
         search_buf: "",
         rename_active: false,
@@ -43,6 +45,11 @@ pub enum KeyCommand {
     NextAttention,
     EnterCopyMode,
     ExitCopyMode,
+    CopyMove { dcol: i32, drow: i32 },
+    CopyJump(str),
+    CopyToggleSelect { line_mode: bool },
+    CopyClearSelect,
+    CopyYankSelection,
     ScrollPane { mode: str, delta: i64 },
     SearchScrollback(str),
     YankViewport,
@@ -289,28 +296,77 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                     return .Noop
                 }
 
-                if code == 113u32 || code == terminal.KEY_ESCAPE { // q or Esc
+                if code == 113u32 { // q always exits copy mode
+                    r.copy_mode = false
+                    r.copy_selecting = false
+                    r.search_active = false
+                    r.search_buf = ""
+                    return .ExitCopyMode
+                }
+                if code == terminal.KEY_ESCAPE { // Esc clears visual selection first, then exits
+                    if r.copy_selecting {
+                        r.copy_selecting = false
+                        return .CopyClearSelect
+                    }
                     r.copy_mode = false
                     r.search_active = false
                     r.search_buf = ""
                     return .ExitCopyMode
                 }
-                if code == 121u32 { // y (yank viewport via OSC 52)
+                if code == 118u32 || code == 32u32 { // v or Space toggles char visual selection
+                    r.copy_selecting = !r.copy_selecting
+                    return .CopyToggleSelect { line_mode: false }
+                }
+                if code == 86u32 { // V toggles line visual selection
+                    r.copy_selecting = !r.copy_selecting
+                    return .CopyToggleSelect { line_mode: true }
+                }
+                if code == 121u32 { // y copies selection (or whole viewport if none) and exits
+                    let was_sel = r.copy_selecting
                     r.copy_mode = false
+                    r.copy_selecting = false
                     r.search_active = false
                     r.search_buf = ""
-                    return .YankViewport
+                    return if was_sel { .CopyYankSelection } else { .YankViewport }
+                }
+                if code == terminal.KEY_ENTER && r.copy_selecting { // Enter copies active selection
+                    r.copy_mode = false
+                    r.copy_selecting = false
+                    r.search_active = false
+                    r.search_buf = ""
+                    return .CopyYankSelection
                 }
                 if code == 47u32 { // /
                     r.search_active = true
                     r.search_buf = ""
                     return .Noop
                 }
+                if code == 104u32 || code == terminal.KEY_LEFT { // h / Left
+                    return .CopyMove { dcol: -1i32, drow: 0i32 }
+                }
+                if code == 108u32 || code == terminal.KEY_RIGHT { // l / Right
+                    return .CopyMove { dcol: 1i32, drow: 0i32 }
+                }
                 if code == 107u32 || code == terminal.KEY_UP { // k / Up
-                    return .ScrollPane { mode: "delta", delta: 1i64 }
+                    return .CopyMove { dcol: 0i32, drow: -1i32 }
                 }
                 if code == 106u32 || code == terminal.KEY_DOWN { // j / Down
-                    return .ScrollPane { mode: "delta", delta: -1i64 }
+                    return .CopyMove { dcol: 0i32, drow: 1i32 }
+                }
+                if code == 48u32 || code == 94u32 { // 0 / ^
+                    return .CopyJump("line_start")
+                }
+                if code == 36u32 { // $
+                    return .CopyJump("line_end")
+                }
+                if code == 72u32 { // H
+                    return .CopyJump("vp_top")
+                }
+                if code == 77u32 { // M
+                    return .CopyJump("vp_mid")
+                }
+                if code == 76u32 { // L
+                    return .CopyJump("vp_bot")
                 }
                 if code == terminal.KEY_PAGE_UP || (has_ctrl && (code == 117u32 || code == 85u32 || code == 21u32)) {
                     return .ScrollPane { mode: "page_up", delta: 0i64 }
@@ -340,6 +396,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 r.prefix_active = false
                 if code == 91u32 { // [ enters copy/scrollback mode
                     r.copy_mode = true
+                    r.copy_selecting = false
                     r.search_active = false
                     r.search_buf = ""
                     return .EnterCopyMode

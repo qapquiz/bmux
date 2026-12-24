@@ -1073,7 +1073,7 @@ priv fn Daemon.handle_request(
             let text = std.text.join(lines, "\n")
             d.queue_response(client_idx, .Yanked { pane_id: pid, text })
         }
-        .YankSelection { pane_id, anchor_col, anchor_row, focus_col, focus_row, kind } => {
+        .YankSelection { pane_id, anchor_col, anchor_row, focus_col, focus_row, kind, anchor_scroll_offset } => {
             let .Some(lidx) = d.find_live_pane(pane_id) else {
                 if !d.clients[client_idx].attached {
                     d.queue_response(client_idx, .Error { message: "pane $pane_id has no live terminal" })
@@ -1089,7 +1089,14 @@ priv fn Daemon.handle_request(
             }
             let text = match d.live_panes[lidx].term.modes.screen {
                 .Primary => {
-                    let ar = d.live_panes[lidx].term.primary.viewport_abs_row(anchor_row.to_u64())
+                    let ar = match anchor_scroll_offset {
+                        .Some(ao) => {
+                            let sb = d.live_panes[lidx].term.primary.scrollback_len()
+                            let base = if ao >= sb { 0u64 } else { sb - ao }
+                            base + anchor_row.to_u64()
+                        }
+                        .None => d.live_panes[lidx].term.primary.viewport_abs_row(anchor_row.to_u64())
+                    }
                     let fr = d.live_panes[lidx].term.primary.viewport_abs_row(focus_row.to_u64())
                     let sel = vt.Selection {
                         anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),

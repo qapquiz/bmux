@@ -139,7 +139,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     }
 
     let grid = terminal.new_grid(100u64, 20u64)
-    render_frame_into_grid(frame, true, "^B", false, false, "", false, "", "", 0u64, .None, mut grid)
+    render_frame_into_grid(frame, true, "^B", false, false, "", false, "", "", 0u64, .None, .None, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux:dev")
@@ -175,7 +175,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
         focus_row: 0u32,
         kind: 0u8,
     }
-    render_frame_into_grid(frame, false, "^B", false, false, "", false, "", "", 0u64, .Some(sel), mut grid)
+    render_frame_into_grid(frame, false, "^B", false, false, "", false, "", "", 0u64, .Some(sel), .None, mut grid)
     assert grid_row_text(grid, 1u64).contains("hello")
     let sel_bg = terminal.rgb(52u8, 96u8, 168u8)
     assert terminal.cell_style(grid, 27u64, 1u64).bg != sel_bg
@@ -184,4 +184,24 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert terminal.cell_style(grid, 31u64, 1u64).bg != sel_bg
     // Neighboring pane 2 is untouched.
     assert terminal.cell_style(grid, 64u64, 1u64).bg != sel_bg
+
+    // Copy-mode cursor highlights the active pane header, amber block cursor, visual selection, and status bar.
+    let cc = CopyCursor {
+        pane_id: 1u64,
+        col: 3u32,
+        row: 0u32,
+        selecting: true,
+        anchor_col: 1u32,
+        anchor_row: 0u32,
+        anchor_scroll_offset: 0u64,
+        kind: 0u8,
+    }
+    render_frame_into_grid(frame, false, "^B", true, false, "", false, "", "", 0u64, .None, .Some(cc), mut grid)
+    assert grid_row_text(grid, 0u64).contains("[COPY SEL L1:C4")
+    assert grid_row_text(grid, 19u64).contains("COPY SEL")
+    assert grid_row_text(grid, 19u64).contains("p1 L1:C4")
+    let cur_bg = terminal.rgb(250u8, 204u8, 21u8)
+    assert terminal.cell_style(grid, 30u64, 1u64).bg == cur_bg
+    assert terminal.cell_style(grid, 28u64, 1u64).bg == sel_bg
+    assert !grid.cursor_visible
 }

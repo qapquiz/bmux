@@ -120,6 +120,7 @@ pub fn run_attach(
     let sock_scratch: [u8; 8192] = [0u8; 8192]
     let tty_scratch: [u8; 1024] = [0u8; 1024]
     let latest_frame: Option<RenderFrame> = .None
+    let copy_cursor: Option<CopyCursor> = .None
     let last_outer_osc = ""
     let flash_msg = ""
     let flash_until_ns: u64 = 0u64
@@ -356,19 +357,91 @@ pub fn run_attach(
                             let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
                         }
                         .EnterCopyMode => {
+                            if latest_frame is .Some(f) {
+                                copy_cursor = CopyCursor.enter_for_frame(f)
+                            }
                             needs_redraw = true
                         }
                         .ExitCopyMode => {
+                            copy_cursor = .None
+                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                            needs_redraw = true
+                        }
+                        .CopyMove { dcol, drow } => {
+                            if latest_frame is .Some(f) {
+                                if copy_cursor is .Some(cc) {
+                                    let scroll_delta = cc.move_by(f, dcol, drow)
+                                    copy_cursor = .Some(cc)
+                                    if scroll_delta != 0i64 {
+                                        let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(cc.pane_id), mode: "delta", delta: scroll_delta })
+                                    }
+                                    needs_redraw = true
+                                }
+                            }
+                        }
+                        .CopyJump(target) => {
+                            if latest_frame is .Some(f) {
+                                if copy_cursor is .Some(cc) {
+                                    cc.jump(f, target)
+                                    copy_cursor = .Some(cc)
+                                    needs_redraw = true
+                                }
+                            }
+                        }
+                        .CopyToggleSelect { line_mode } => {
+                            if latest_frame is .Some(f) {
+                                if copy_cursor is .Some(cc) {
+                                    cc.toggle_select(f, line_mode)
+                                    copy_cursor = .Some(cc)
+                                    router.copy_selecting = cc.selecting
+                                    needs_redraw = true
+                                }
+                            }
+                        }
+                        .CopyClearSelect => {
+                            if copy_cursor is .Some(cc) {
+                                cc.selecting = false
+                                copy_cursor = .Some(cc)
+                                needs_redraw = true
+                            }
+                        }
+                        .CopyYankSelection => {
+                            if copy_cursor is .Some(cc) {
+                                let _ = send_req_nonblock(sock_fd, .YankSelection {
+                                    pane_id: cc.pane_id,
+                                    anchor_col: cc.anchor_col,
+                                    anchor_row: cc.anchor_row,
+                                    focus_col: cc.col,
+                                    focus_row: cc.row,
+                                    kind: cc.kind,
+                                    anchor_scroll_offset: .Some(cc.anchor_scroll_offset),
+                                })
+                            }
+                            copy_cursor = .None
                             let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
                             needs_redraw = true
                         }
                         .ScrollPane { mode, delta } => {
+                            if latest_frame is .Some(f) {
+                                if copy_cursor is .Some(cc) {
+                                    if mode == "top" {
+                                        cc.jump(f, "vp_top")
+                                        copy_cursor = .Some(cc)
+                                        needs_redraw = true
+                                    } else if mode == "bottom" {
+                                        cc.jump(f, "vp_bot")
+                                        copy_cursor = .Some(cc)
+                                        needs_redraw = true
+                                    }
+                                }
+                            }
                             let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode, delta })
                         }
                         .SearchScrollback(query) => {
                             let _ = send_req_nonblock(sock_fd, .SearchPane { pane_id: .None, query })
                         }
                         .YankViewport => {
+                            copy_cursor = .None
                             let _ = send_req_nonblock(sock_fd, .YankPane { pane_id: .None })
                             let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
                             needs_redraw = true
@@ -421,6 +494,7 @@ pub fn run_attach(
                     flash_msg,
                     spin_tick,
                     mouse_router.active_selection(),
+                    copy_cursor,
                     mut screen.grid,
                 )
                 rev += 1u64

@@ -184,6 +184,40 @@ test "left-click drag selects within pane, clamps at edge, and copies on release
         })
 }
 
+test "copy-mode cursor enters visible position, moves, auto-scrolls at edges, and tracks visual selection" {
+    let f = mouse_test_frame()
+    // Hidden cursor pane (like Claude Code) -> enters at center row (ih=20 -> row 10, col 0)
+    f.panes[0u64].cursor_visible = false
+    let cc_opt = CopyCursor.enter_for_frame(f)
+    assert cc_opt is .Some(_)
+    let .Some(cc) = cc_opt else { return }
+    assert cc.pane_id == 1u64 && cc.col == 0u32 && cc.row == 10u32
+
+    // Move right & up inside viewport -> no scroll
+    assert cc.move_by(f, 5i32, -2i32) == 0i64
+    assert cc.col == 5u32 && cc.row == 8u32
+
+    // Jump top and push up -> returns scroll delta +1
+    cc.jump(f, "vp_top")
+    assert cc.row == 0u32
+    assert cc.move_by(f, 0i32, -1i32) == 1i64
+    assert cc.row == 0u32
+
+    // Jump bottom and push down -> returns scroll delta -1
+    cc.jump(f, "vp_bot")
+    assert cc.row == 19u32
+    assert cc.move_by(f, 0i32, 1i32) == -1i64
+
+    // Toggle char visual selection, move, and verify PaneSelection shifts with scroll_offset
+    cc.jump(f, "vp_mid")
+    cc.toggle_select(f, false)
+    assert cc.selecting && cc.anchor_row == 9u32 && cc.anchor_col == 5u32
+    assert cc.move_by(f, 4i32, -1i32) == 0i64
+    assert cc.to_pane_selection(2u64, 20u32) == .Some(PaneSelection {
+        pane_id: 1u64, anchor_col: 5u32, anchor_row: 11u32, focus_col: 9u32, focus_row: 8u32, kind: 0u8,
+    })
+}
+
 test "vt mouse encoding emits SGR wheel and alt-screen scroll arrows" {
     let t = vt.Terminal.new(20u64, 40u64)
     // Enable normal mouse tracking + SGR encoding (as Claude Code / vim / htop do).

@@ -13,6 +13,164 @@ pub struct PaneSelection {
     pub kind: u8,
 }
 
+/// Visible copy-mode block cursor and optional keyboard visual-selection anchor.
+@derive(Copy, Eq, Show)
+pub struct CopyCursor {
+    pub pane_id: u64,
+    pub col: u32,
+    pub row: u32,
+    pub selecting: bool,
+    pub anchor_col: u32,
+    pub anchor_row: u32,
+    pub anchor_scroll_offset: u64,
+    /// `0` = char (`v`/`Space`), `2` = line (`V`).
+    pub kind: u8,
+}
+
+priv fn find_pane_frame_index(frame: RenderFrame, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = frame.panes.len()
+    while i < n {
+        if frame.panes[i].pane_id == pane_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Initializes a visible copy-mode cursor on the active pane of `frame`.
+pub fn CopyCursor.enter_for_frame(frame: RenderFrame) -> Option<CopyCursor> {
+    let .Some(pid) = frame.session.active_pane else { return .None }
+    let .Some(idx) = find_pane_frame_index(frame, pid) else { return .None }
+    let p = frame.panes[idx]
+    let inner = pane_inner_rect(p.rect)
+    if inner.w == 0u16 || inner.h == 0u16 { return .None }
+    let iw = inner.w.to_u32()
+    let ih = inner.h.to_u32()
+    let start_col: u32 = if p.cursor_visible && p.cursor_col < iw.to_u64() {
+        p.cursor_col.to_u32()
+    } else {
+        0u32
+    }
+    let start_row: u32 = if p.cursor_visible && p.cursor_row < ih.to_u64() {
+        p.cursor_row.to_u32()
+    } else {
+        ih / 2u32
+    }
+    .Some(CopyCursor {
+        pane_id: pid,
+        col: start_col,
+        row: start_row,
+        selecting: false,
+        anchor_col: start_col,
+        anchor_row: start_row,
+        anchor_scroll_offset: p.scroll_offset,
+        kind: 0u8,
+    })
+}
+
+/// Moves the copy cursor inside its pane viewport. Returns `+1` if pushing past the top
+/// edge (scroll up into history), `-1` if pushing past the bottom edge, or `0` otherwise.
+pub fn CopyCursor.move_by(mut c: CopyCursor, frame: RenderFrame, dcol: i32, drow: i32) -> i64 {
+    let .Some(idx) = find_pane_frame_index(frame, c.pane_id) else { return 0i64 }
+    let inner = pane_inner_rect(frame.panes[idx].rect)
+    if inner.w == 0u16 || inner.h == 0u16 { return 0i64 }
+    let max_c = inner.w.to_i64() - 1i64
+    let max_r = inner.h.to_i64() - 1i64
+
+    let nc = c.col.to_i64() + dcol.to_i64()
+    if nc < 0i64 {
+        c.col = 0u32
+    } else if nc > max_c {
+        c.col = max_c.to_u32()
+    } else {
+        c.col = nc.to_u32()
+    }
+
+    let nr = c.row.to_i64() + drow.to_i64()
+    if nr < 0i64 {
+        c.row = 0u32
+        return 1i64
+    }
+    if nr > max_r {
+        c.row = max_r.to_u32()
+        return -1i64
+    }
+    c.row = nr.to_u32()
+    0i64
+}
+
+/// Jumps the copy cursor to line start/end or viewport top/middle/bottom.
+pub fn CopyCursor.jump(mut c: CopyCursor, frame: RenderFrame, target: str) {
+    let .Some(idx) = find_pane_frame_index(frame, c.pane_id) else { return }
+    let inner = pane_inner_rect(frame.panes[idx].rect)
+    if inner.w == 0u16 || inner.h == 0u16 { return }
+    let max_c = inner.w.to_u32() - 1u32
+    let max_r = inner.h.to_u32() - 1u32
+    if target == "line_start" {
+        c.col = 0u32
+    } else if target == "line_end" {
+        c.col = max_c
+    } else if target == "vp_top" {
+        c.row = 0u32
+    } else if target == "vp_mid" {
+        c.row = max_r / 2u32
+    } else if target == "vp_bot" {
+        c.row = max_r
+    }
+}
+
+/// Toggles keyboard visual selection anchored at the current copy cursor position.
+pub fn CopyCursor.toggle_select(mut c: CopyCursor, frame: RenderFrame, line_mode: bool) {
+    let want_kind: u8 = if line_mode { 2u8 } else { 0u8 }
+    if c.selecting && c.kind == want_kind {
+        c.selecting = false
+        return
+    }
+    let cur_off: u64 = match find_pane_frame_index(frame, c.pane_id) {
+        .Some(idx) => frame.panes[idx].scroll_offset
+        .None => 0u64
+    }
+    if !c.selecting {
+        c.anchor_col = c.col
+        c.anchor_row = c.row
+        c.anchor_scroll_offset = cur_off
+    }
+    c.kind = want_kind
+    c.selecting = true
+}
+
+/// Converts an active keyboard selection into a viewport-clamped `PaneSelection` for rendering.
+pub fn CopyCursor.to_pane_selection(c: CopyCursor, cur_scroll_offset: u64, pane_h: u32) -> Option<PaneSelection> {
+    if !c.selecting || pane_h == 0u32 { return .None }
+    let shift = cur_scroll_offset.to_i64() - c.anchor_scroll_offset.to_i64()
+    let raw_ar = c.anchor_row.to_i64() + shift
+    let max_r = pane_h.to_i64() - 1i64
+    let vis_ar: u32 = if raw_ar < 0i64 {
+        0u32
+    } else if raw_ar > max_r {
+        max_r.to_u32()
+    } else {
+        raw_ar.to_u32()
+    }
+    let vis_ac: u32 = if raw_ar < 0i64 {
+        0u32
+    } else if raw_ar > max_r {
+        0xFFFFu32
+    } else {
+        c.anchor_col
+    }
+    .Some(PaneSelection {
+        pane_id: c.pane_id,
+        anchor_col: vis_ac,
+        anchor_row: vis_ar,
+        focus_col: c.col,
+        focus_row: c.row,
+        kind: c.kind,
+    })
+}
+
 @derive(Copy, Eq, Show)
 pub enum MouseAction {
     Noop,
