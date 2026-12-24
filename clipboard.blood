@@ -15,26 +15,37 @@ priv fn decode_b64_clipboard(raw_bytes: [u8]) -> Option<str> {
     if text.is_empty() { .None } else { .Some(move text) }
 }
 
+@derive(Copy, Eq)
+priv enum Osc52State {
+    Ground,
+    Esc,
+    Digit5,
+    Digit2,
+    Semi,
+    Targets,
+    Payload,
+    PayloadEsc,
+}
+
 /// Streaming scanner that extracts OSC 52 clipboard writes (`ESC ] 52 ; <sel> ; <b64> (BEL|ST)`)
 /// from raw child PTY byte streams across arbitrary read boundaries.
 /// Clipboard read queries (`?`) are intentionally ignored.
 pub struct Osc52Scanner {
-    /// 0=ground, 1=esc, 2='5', 3='2', 4=';', 5=targets, 6=payload, 7=payload_esc
-    priv state: u8,
+    priv state: Osc52State,
     priv overflowed: bool,
     priv payload: std.bytes.Bytes,
 }
 
 pub fn Osc52Scanner.new() -> Osc52Scanner {
     Osc52Scanner {
-        state: 0u8,
+        state: .Ground,
         overflowed: false,
         payload: std.bytes.Bytes.new(),
     }
 }
 
 priv fn Osc52Scanner.reset(mut s: Osc52Scanner) {
-    s.state = 0u8
+    s.state = .Ground
     s.overflowed = false
     s.payload.clear()
 }
@@ -53,27 +64,27 @@ priv fn Osc52Scanner.finish_payload(mut s: Osc52Scanner, mut out: Vec<str>) {
 pub fn Osc52Scanner.feed(mut s: Osc52Scanner, bytes: [u8], mut out: Vec<str>) {
     for b in bytes {
         match s.state {
-            0u8 => if b == 0x1Bu8 { s.state = 1u8 }
-            1u8 => s.state = if b == ']' { 2u8 } else if b == 0x1Bu8 { 1u8 } else { 0u8 }
-            2u8 => s.state = if b == '5' { 3u8 } else if b == 0x1Bu8 { 1u8 } else { 0u8 }
-            3u8 => s.state = if b == '2' { 4u8 } else if b == 0x1Bu8 { 1u8 } else { 0u8 }
-            4u8 => s.state = if b == ';' { 5u8 } else if b == 0x1Bu8 { 1u8 } else { 0u8 }
-            5u8 => {
+            .Ground => if b == 0x1Bu8 { s.state = .Esc }
+            .Esc => s.state = if b == ']' { .Digit5 } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Digit5 => s.state = if b == '5' { .Digit2 } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Digit2 => s.state = if b == '2' { .Semi } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Semi => s.state = if b == ';' { .Targets } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Targets => {
                 if b == ';' {
-                    s.state = 6u8
+                    s.state = .Payload
                     s.overflowed = false
                     s.payload.clear()
                 } else if b == 0x1Bu8 {
-                    s.state = 1u8
+                    s.state = .Esc
                 } else if !std.text.is_ascii_alnum(b) {
-                    s.state = 0u8
+                    s.state = .Ground
                 }
             }
-            6u8 => {
+            .Payload => {
                 if b == 0x07u8 {
                     s.finish_payload(mut out)
                 } else if b == 0x1Bu8 {
-                    s.state = 7u8
+                    s.state = .PayloadEsc
                 } else if b == 0x18u8 || b == 0x1Au8 {
                     s.reset()
                 } else if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
@@ -86,15 +97,14 @@ pub fn Osc52Scanner.feed(mut s: Osc52Scanner, bytes: [u8], mut out: Vec<str>) {
                     }
                 }
             }
-            7u8 => {
+            .PayloadEsc => {
                 if b == '\\' {
                     s.finish_payload(mut out)
                 } else {
                     s.reset()
-                    if b == 0x1Bu8 { s.state = 1u8 }
+                    if b == 0x1Bu8 { s.state = .Esc }
                 }
             }
-            _ => s.reset()
         }
     }
 }
@@ -184,7 +194,7 @@ priv fn pipe_to_detached_cmd(
     ok
 }
 
-priv fn try_clipboard_tool(
+priv fn copy_with_tool(
     name: str,
     extra_args: [str],
     text: str,
@@ -209,13 +219,13 @@ pub fn copy_to_local_clipboard(
     }
     let no_args: [str; 0] = []
     if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(wd) && !wd.is_empty() {
-        if try_clipboard_tool("wl-copy", no_args, text) { return "wl-copy" }
+        if copy_with_tool("wl-copy", no_args, text) { return "wl-copy" }
     }
     if std.sys.Env.var("DISPLAY") is .Some(disp) && !disp.is_empty() {
-        if try_clipboard_tool("xclip", ["-selection", "clipboard"], text) { return "xclip" }
-        if try_clipboard_tool("xsel", ["--clipboard", "--input"], text) { return "xsel" }
+        if copy_with_tool("xclip", ["-selection", "clipboard"], text) { return "xclip" }
+        if copy_with_tool("xsel", ["--clipboard", "--input"], text) { return "xsel" }
     }
-    if std.os.macos() && try_clipboard_tool("pbcopy", no_args, text) {
+    if std.os.macos() && copy_with_tool("pbcopy", no_args, text) {
         return "pbcopy"
     }
     ""
