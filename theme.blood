@@ -121,91 +121,91 @@ pub fn parse_theme_color(raw: str) -> Option<terminal.Color> {
     }
 }
 
-/// Default slate-navy dark theme.
+/// Default navy-slate dark theme aligned with `demo.html`.
 pub fn ThemePalette.dark() -> ThemePalette {
     ThemePalette {
         is_light: false,
-        sidebar_bg: terminal.rgb(24u8, 31u8, 44u8),
-        sidebar_header_bg: terminal.rgb(32u8, 41u8, 59u8),
-        sidebar_active_ws_bg: terminal.rgb(35u8, 47u8, 69u8),
-        sidebar_active_pane_bg: terminal.rgb(31u8, 41u8, 59u8),
-        sidebar_sep_bg: terminal.rgb(21u8, 27u8, 38u8),
-        border_fg: terminal.rgb(48u8, 62u8, 86u8),
-        divider_fg: terminal.rgb(55u8, 70u8, 96u8),
-        fg: terminal.rgb(230u8, 238u8, 249u8),
-        fg_dim: terminal.rgb(142u8, 161u8, 188u8),
-        accent: terminal.rgb(122u8, 162u8, 247u8),
-        pane_hdr_bg: terminal.rgb(24u8, 31u8, 44u8),
-        pane_hdr_active_bg: terminal.rgb(34u8, 46u8, 68u8),
-        pane_hdr_fg: terminal.rgb(230u8, 238u8, 249u8),
-        pane_hdr_dim_fg: terminal.rgb(142u8, 161u8, 188u8),
-        pane_hdr_blocked_bg: terminal.rgb(66u8, 48u8, 20u8),
-        pane_hdr_error_bg: terminal.rgb(64u8, 26u8, 34u8),
+        sidebar_bg: terminal.rgb(24u8, 32u8, 46u8),             // #18202e
+        sidebar_header_bg: terminal.rgb(29u8, 38u8, 54u8),      // #1d2636
+        sidebar_active_ws_bg: terminal.rgb(34u8, 48u8, 72u8),   // #223048
+        sidebar_active_pane_bg: terminal.rgb(33u8, 44u8, 64u8), // #212c40
+        sidebar_sep_bg: terminal.rgb(20u8, 27u8, 38u8),         // #141b26
+        border_fg: terminal.rgb(42u8, 54u8, 76u8),              // #2a364c
+        divider_fg: terminal.rgb(42u8, 54u8, 76u8),             // #2a364c
+        fg: terminal.rgb(231u8, 239u8, 250u8),                  // #e7effa
+        fg_dim: terminal.rgb(142u8, 161u8, 188u8),              // #8ea1bc
+        accent: terminal.rgb(122u8, 162u8, 247u8),              // #7aa2f7
+        pane_hdr_bg: terminal.rgb(25u8, 34u8, 50u8),            // #192232
+        pane_hdr_active_bg: terminal.rgb(34u8, 48u8, 72u8),     // #223048
+        pane_hdr_fg: terminal.rgb(231u8, 239u8, 250u8),         // #e7effa
+        pane_hdr_dim_fg: terminal.rgb(142u8, 161u8, 188u8),     // #8ea1bc
+        pane_hdr_blocked_bg: terminal.rgb(61u8, 46u8, 23u8),    // #3d2e17
+        pane_hdr_error_bg: terminal.rgb(62u8, 27u8, 35u8),      // #3e1b23
         pane_hdr_copy_bg: terminal.rgb(18u8, 72u8, 88u8),
         pane_hdr_copy_fg: terminal.rgb(230u8, 249u8, 255u8),
         pane_hdr_copy_badge_fg: terminal.rgb(250u8, 204u8, 21u8),
-        state_blocked: terminal.rgb(240u8, 168u8, 48u8),
-        state_error: terminal.rgb(232u8, 93u8, 107u8),
-        state_working: terminal.rgb(75u8, 194u8, 197u8),
-        state_done: terminal.rgb(86u8, 194u8, 136u8),
-        state_idle: terminal.rgb(120u8, 138u8, 166u8),
+        state_blocked: terminal.rgb(240u8, 168u8, 48u8),        // #f0a830
+        state_error: terminal.rgb(232u8, 93u8, 107u8),          // #e85d6b
+        state_working: terminal.rgb(75u8, 194u8, 197u8),        // #4bc2c5
+        state_done: terminal.rgb(86u8, 194u8, 136u8),           // #56c288
+        state_idle: terminal.rgb(92u8, 111u8, 140u8),           // #5c6f8c
         selection_fg: terminal.rgb(245u8, 249u8, 255u8),
         selection_bg: terminal.rgb(52u8, 96u8, 168u8),
-        copy_cursor_fg: terminal.rgb(15u8, 23u8, 42u8),
-        copy_cursor_bg: terminal.rgb(250u8, 204u8, 21u8),
-        copy_badge_bg: terminal.rgb(75u8, 194u8, 197u8),
-        copy_sel_badge_bg: terminal.rgb(250u8, 204u8, 21u8),
-        status_bg: terminal.rgb(17u8, 22u8, 32u8),
-        status_fg: terminal.rgb(142u8, 161u8, 188u8),
-        status_hi_fg: terminal.rgb(230u8, 238u8, 249u8),
-        status_session_bg: terminal.rgb(34u8, 46u8, 68u8),
-        badge_ink_fg: terminal.rgb(17u8, 22u8, 32u8),
-        rename_badge_bg: terminal.rgb(240u8, 168u8, 48u8),
-        flash_fg: terminal.rgb(86u8, 194u8, 136u8),
+        copy_cursor_fg: terminal.rgb(14u8, 20u8, 31u8),         // #0e141f
+        copy_cursor_bg: terminal.rgb(240u8, 168u8, 48u8),       // #f0a830
+        copy_badge_bg: terminal.rgb(75u8, 194u8, 197u8),        // #4bc2c5
+        copy_sel_badge_bg: terminal.rgb(240u8, 168u8, 48u8),    // #f0a830
+        status_bg: terminal.rgb(13u8, 18u8, 27u8),              // #0d121b
+        status_fg: terminal.rgb(142u8, 161u8, 188u8),           // #8ea1bc
+        status_hi_fg: terminal.rgb(231u8, 239u8, 250u8),        // #e7effa
+        status_session_bg: terminal.rgb(34u8, 48u8, 72u8),      // #223048
+        badge_ink_fg: terminal.rgb(14u8, 20u8, 31u8),           // #0e141f
+        rename_badge_bg: terminal.rgb(240u8, 168u8, 48u8),      // #f0a830
+        flash_fg: terminal.rgb(86u8, 194u8, 136u8),             // #56c288
     }
 }
 
-/// High-contrast daylight theme.
+/// Crisp daylight theme aligned with `demo.html`.
 pub fn ThemePalette.light() -> ThemePalette {
     ThemePalette {
         is_light: true,
-        sidebar_bg: terminal.rgb(241u8, 244u8, 249u8),
-        sidebar_header_bg: terminal.rgb(226u8, 232u8, 242u8),
-        sidebar_active_ws_bg: terminal.rgb(214u8, 226u8, 248u8),
-        sidebar_active_pane_bg: terminal.rgb(225u8, 233u8, 245u8),
-        sidebar_sep_bg: terminal.rgb(233u8, 238u8, 246u8),
-        border_fg: terminal.rgb(184u8, 196u8, 214u8),
-        divider_fg: terminal.rgb(174u8, 187u8, 208u8),
-        fg: terminal.rgb(24u8, 34u8, 52u8),
-        fg_dim: terminal.rgb(92u8, 108u8, 134u8),
-        accent: terminal.rgb(37u8, 99u8, 235u8),
-        pane_hdr_bg: terminal.rgb(235u8, 239u8, 246u8),
-        pane_hdr_active_bg: terminal.rgb(214u8, 226u8, 248u8),
-        pane_hdr_fg: terminal.rgb(20u8, 30u8, 48u8),
-        pane_hdr_dim_fg: terminal.rgb(92u8, 108u8, 134u8),
-        pane_hdr_blocked_bg: terminal.rgb(254u8, 236u8, 200u8),
-        pane_hdr_error_bg: terminal.rgb(252u8, 224u8, 228u8),
-        pane_hdr_copy_bg: terminal.rgb(14u8, 116u8, 144u8),
+        sidebar_bg: terminal.rgb(237u8, 241u8, 247u8),            // #edf1f7
+        sidebar_header_bg: terminal.rgb(228u8, 234u8, 243u8),     // #e4eaf3
+        sidebar_active_ws_bg: terminal.rgb(218u8, 229u8, 247u8),  // #dae5f7
+        sidebar_active_pane_bg: terminal.rgb(223u8, 231u8, 244u8), // #dfe7f4
+        sidebar_sep_bg: terminal.rgb(246u8, 248u8, 251u8),        // #f6f8fb
+        border_fg: terminal.rgb(197u8, 209u8, 226u8),             // #c5d1e2
+        divider_fg: terminal.rgb(197u8, 209u8, 226u8),            // #c5d1e2
+        fg: terminal.rgb(26u8, 36u8, 52u8),                       // #1a2434
+        fg_dim: terminal.rgb(76u8, 94u8, 120u8),                  // #4c5e78
+        accent: terminal.rgb(46u8, 100u8, 214u8),                 // #2e64d6
+        pane_hdr_bg: terminal.rgb(232u8, 238u8, 246u8),           // #e8eef6
+        pane_hdr_active_bg: terminal.rgb(218u8, 229u8, 247u8),    // #dae5f7
+        pane_hdr_fg: terminal.rgb(26u8, 36u8, 52u8),              // #1a2434
+        pane_hdr_dim_fg: terminal.rgb(76u8, 94u8, 120u8),         // #4c5e78
+        pane_hdr_blocked_bg: terminal.rgb(250u8, 236u8, 207u8),   // #faeccf
+        pane_hdr_error_bg: terminal.rgb(250u8, 221u8, 225u8),     // #fadde1
+        pane_hdr_copy_bg: terminal.rgb(15u8, 126u8, 131u8),       // #0f7e83
         pane_hdr_copy_fg: terminal.rgb(255u8, 255u8, 255u8),
         pane_hdr_copy_badge_fg: terminal.rgb(254u8, 240u8, 138u8),
-        state_blocked: terminal.rgb(180u8, 105u8, 9u8),
-        state_error: terminal.rgb(190u8, 28u8, 54u8),
-        state_working: terminal.rgb(14u8, 116u8, 144u8),
-        state_done: terminal.rgb(21u8, 128u8, 61u8),
-        state_idle: terminal.rgb(100u8, 116u8, 139u8),
+        state_blocked: terminal.rgb(184u8, 111u8, 0u8),           // #b86f00
+        state_error: terminal.rgb(199u8, 50u8, 68u8),             // #c73244
+        state_working: terminal.rgb(15u8, 126u8, 131u8),          // #0f7e83
+        state_done: terminal.rgb(31u8, 135u8, 80u8),              // #1f8750
+        state_idle: terminal.rgb(119u8, 136u8, 161u8),            // #7788a1
         selection_fg: terminal.rgb(255u8, 255u8, 255u8),
-        selection_bg: terminal.rgb(37u8, 99u8, 235u8),
+        selection_bg: terminal.rgb(46u8, 100u8, 214u8),           // #2e64d6
         copy_cursor_fg: terminal.rgb(255u8, 255u8, 255u8),
-        copy_cursor_bg: terminal.rgb(202u8, 138u8, 4u8),
-        copy_badge_bg: terminal.rgb(14u8, 116u8, 144u8),
-        copy_sel_badge_bg: terminal.rgb(202u8, 138u8, 4u8),
-        status_bg: terminal.rgb(228u8, 234u8, 244u8),
-        status_fg: terminal.rgb(78u8, 94u8, 118u8),
-        status_hi_fg: terminal.rgb(20u8, 30u8, 48u8),
-        status_session_bg: terminal.rgb(203u8, 217u8, 240u8),
+        copy_cursor_bg: terminal.rgb(184u8, 111u8, 0u8),          // #b86f00
+        copy_badge_bg: terminal.rgb(15u8, 126u8, 131u8),          // #0f7e83
+        copy_sel_badge_bg: terminal.rgb(184u8, 111u8, 0u8),       // #b86f00
+        status_bg: terminal.rgb(221u8, 229u8, 240u8),             // #dde5f0
+        status_fg: terminal.rgb(76u8, 94u8, 120u8),               // #4c5e78
+        status_hi_fg: terminal.rgb(26u8, 36u8, 52u8),             // #1a2434
+        status_session_bg: terminal.rgb(218u8, 229u8, 247u8),     // #dae5f7
         badge_ink_fg: terminal.rgb(255u8, 255u8, 255u8),
-        rename_badge_bg: terminal.rgb(194u8, 110u8, 12u8),
-        flash_fg: terminal.rgb(21u8, 128u8, 61u8),
+        rename_badge_bg: terminal.rgb(184u8, 111u8, 0u8),         // #b86f00
+        flash_fg: terminal.rgb(31u8, 135u8, 80u8),                // #1f8750
     }
 }
 
