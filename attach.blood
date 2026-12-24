@@ -441,7 +441,8 @@ pub fn run_attach(
                         }
                         .CopyMove { dcol, drow } => {
                             if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc) {
+                                if copy_cursor is .Some(cc_ro) {
+                                    let cc = cc_ro
                                     let scroll_delta = cc.move_by(f, dcol, drow)
                                     copy_cursor = .Some(cc)
                                     if scroll_delta != 0i64 {
@@ -453,7 +454,8 @@ pub fn run_attach(
                         }
                         .CopyJump(target) => {
                             if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc) {
+                                if copy_cursor is .Some(cc_ro) {
+                                    let cc = cc_ro
                                     cc.jump(f, target)
                                     copy_cursor = .Some(cc)
                                     needs_redraw = true
@@ -462,7 +464,8 @@ pub fn run_attach(
                         }
                         .CopyToggleSelect { line_mode } => {
                             if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc) {
+                                if copy_cursor is .Some(cc_ro) {
+                                    let cc = cc_ro
                                     cc.toggle_select(f, line_mode)
                                     copy_cursor = .Some(cc)
                                     router.copy_selecting = cc.selecting
@@ -471,7 +474,8 @@ pub fn run_attach(
                             }
                         }
                         .CopyClearSelect => {
-                            if copy_cursor is .Some(cc) {
+                            if copy_cursor is .Some(cc_ro) {
+                                let cc = cc_ro
                                 cc.selecting = false
                                 copy_cursor = .Some(cc)
                                 needs_redraw = true
@@ -495,12 +499,14 @@ pub fn run_attach(
                         }
                         .ScrollPane { mode, delta } => {
                             if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc) {
+                                if copy_cursor is .Some(cc_ro) {
                                     if mode == "top" {
+                                        let cc = cc_ro
                                         cc.jump(f, "vp_top")
                                         copy_cursor = .Some(cc)
                                         needs_redraw = true
                                     } else if mode == "bottom" {
+                                        let cc = cc_ro
                                         cc.jump(f, "vp_bot")
                                         copy_cursor = .Some(cc)
                                         needs_redraw = true

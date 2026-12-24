@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.19+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.22+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -138,3 +138,6 @@
 - **2026-12-24 (Child OSC 52/5522 passthrough, outer mux DCS wrapping, and local clipboard sync):**
   - Added `clipboard.blood` + `clipboard_tests.blood` (`Osc52Scanner` streaming BEL/ST OSC 52 parser for child PTYs, Kitty OSC 5522 write forwarding, `format_copy_preview`, and detached `copy_to_local_clipboard` supporting `clipboard_cmd`, `wl-copy`, `xclip`, `xsel`, `pbcopy`), switched `attach.blood` from `clip_seq` to `clip_seq_for(text, host_caps.mux)` for `tmux`/`screen` DCS passthrough, and added `clipboard_cmd` to `config.blood`.
   - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (`vim` OSC 52 passthrough, `tmux` DCS wrapping, double-click `"WORD123"` + local `clipboard_cmd`): **all passed**.
+- **2026-12-24 (Blood `v0.0.22` toolchain & lockfile upgrade):**
+  - Updated local Blood toolchain and bundled skill from `0.0.19` to `0.0.22`, ran `blood pkg update`, bumped `BLOOD_VERSION` to `0.0.22` in `.github/workflows/release.yml`, and updated `is .Some(...)` copy-cursor mutations in `attach.blood` for `v0.0.22`'s `cannot_mutate_immutable_borrow` check.
+  - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint` (`0 warnings/errors` across `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
