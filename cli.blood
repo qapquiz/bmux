@@ -1,14 +1,25 @@
 /// CLI control plane for `bmux`: human-friendly and `--json` output for every command.
 namespace bmux
 
+/// Keep in sync with `version` in `package.blood` (enforced by CI).
+priv const BMUX_VERSION: str = "0.1.0"
+
 priv fn write_out_line(s: str) needs { std.sys.Stdio } {
     let line = "$s\n"
     let bytes = std.bytes.of_str(line)
     let _ = try std.sys.Stdio.write_out(bytes.view_of())
 }
 
+priv fn print_version(as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        write_out_line("{\"name\":\"bmux\",\"version\":\"$BMUX_VERSION\"}")
+    } else {
+        write_out_line("bmux $BMUX_VERSION")
+    }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
-    write_out_line("bmux — agent-aware terminal multiplexer (OSC 7501)")
+    write_out_line("bmux $BMUX_VERSION — agent-aware terminal multiplexer (OSC 7501)")
     write_out_line("")
     write_out_line("Usage: bmux [--json] [-s|--session NAME] [--socket PATH] <command> [args]")
     write_out_line("")
@@ -25,6 +36,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  attention")
     write_out_line("  theme list")
     write_out_line("  kill-server")
+    write_out_line("  version                      (or --version / -V)")
 }
 
 priv fn parse_u64_opt(s: str) -> Option<u64> {
@@ -161,6 +173,7 @@ pub fn run_cli(
     raw_args: [str],
 ) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let as_json = false
+    let show_version = false
     let socket_override = ""
     let session_override = ""
     let pos: Vec<str> = []
@@ -180,10 +193,17 @@ pub fn run_cli(
         } else if a == "--help" || (a == "-h" && pos.len() == 0u64) {
             print_usage()
             return 0u8
+        } else if (a == "--version" || a == "-V") && pos.len() == 0u64 {
+            show_version = true
         } else {
             pos.push(a.clone())
         }
         i += 1u64
+    }
+
+    if show_version || (pos.len() > 0u64 && pos[0] == "version") {
+        print_version(as_json)
+        return 0u8
     }
 
     let (sock_path, sess_name) = resolve_socket_path(socket_override, session_override)

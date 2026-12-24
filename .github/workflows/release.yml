@@ -92,6 +92,12 @@ jobs:
           mkdir -p dist "stage/bmux-v${ver}-${{ matrix.target }}"
           blood build -o "stage/bmux-v${ver}-${{ matrix.target }}/bmux"
           "stage/bmux-v${ver}-${{ matrix.target }}/bmux" --help >/dev/null
+          got_ver=$("stage/bmux-v${ver}-${{ matrix.target }}/bmux" --version)
+          echo "Built: $got_ver"
+          if [ "$got_ver" != "bmux ${ver}" ]; then
+            echo "::error::bmux --version ('$got_ver') does not match package.blood version ('bmux ${ver}')"
+            exit 1
+          fi
           cp README.md "stage/bmux-v${ver}-${{ matrix.target }}/"
           mkdir -p "stage/bmux-v${ver}-${{ matrix.target }}/skills/bmux"
           cp skills/bmux/SKILL.md "stage/bmux-v${ver}-${{ matrix.target }}/skills/bmux/"
