@@ -100,21 +100,21 @@
 - [x] **M4.4 Live switching & child sync (`attach.blood`, `keymap.blood`, `protocol.blood`, `daemon.blood`, `cli.blood`):** Live `Event.Background` auto light/dark switching, `Ctrl+b r` live config/theme reload, `Ctrl+b T` interactive preset cycling, `bmux theme list [--json]` CLI, and `vt.Terminal.set_color_scheme` + DEC 2031 (`CSI ? 997 ; 1/2 n`) propagation to child panes.
 - [x] **M4.5 Docs & verification:** Updated `README.md`, `PLAN.md`, `.github/workflows/release.yml` lint list; verified `blood check`, `blood test` (34/34), zero-warning `blood lint`, `blood build`, and live PTY E2E.
 
-### Milestone 5 — TUI Visual Polish (`demo.html` Aesthetic) [PLANNED]
-- [ ] **M5.1 Shared sidebar row model (`render.blood` + `mouse.blood`):**
-  - Extract a pure `build_sidebar_rows(frame, main_h)` layout helper shared by `render_sidebar` and `hit_sidebar` so mouse click targets stay strictly synchronized with header separators, workspace gaps, progress bars, and the optional pinned footer.
-- [ ] **M5.2 Upgraded sidebar hierarchy, cards & Unicode badges (`render.blood`):**
-  - Header with bold `bmux` + session name, right-aligned pane count (`default · 2p`), and subtle horizontal separator (`─`).
+### Milestone 5 — TUI Visual Polish (`demo.html` Aesthetic) [DONE]
+- [x] **M5.1 Shared sidebar row model (`render.blood` + `mouse.blood`):**
+  - Extracted pure `SidebarRow` / `build_sidebar_rows(frame, main_h)` layout helper shared by `render_sidebar` and `hit_sidebar` so mouse click targets stay strictly synchronized with header separators, workspace gaps, progress bars, and the optional pinned footer.
+- [x] **M5.2 Upgraded sidebar hierarchy, cards & Unicode badges (`render.blood`):**
+  - Header with bold `bmux` + right-aligned session & pane count (`default · 2p`), and subtle horizontal separator (`─`).
   - 1-row breathing space between workspaces, muted workspace index, `▾`/`▸` active/inactive markers, and right-aligned attention indicator (`◆`) when a background workspace has a `blocked`/`error` pane.
   - Pane cards with column-0 accent bar (`▎` in `accent` / amber / red), tinted row backgrounds for `blocked` & `error` states, 10-frame braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) + crisp Unicode status icons (`⠋ run`/`⠋ 68%`, `◆ perm`/`◆ ask`/`◆ auth`, `✕ err`, `✓ done`, `· idle`), inline progress bar (`━━━━━─── 68%`) when `status.progress` is present, and clean ellipsis (`…`) truncation on long titles/messages.
   - Optional pinned sidebar footer (separated by `─` when vertical room allows) showing compact quick shortcuts (`Alt+n attn · ^b %/" split`, `^b [ copy · ^b T theme`).
-- [ ] **M5.3 Pane headers & status bar polish (`render.blood`):**
-  - Pane headers with active/inactive indicator dot (`●`/`○`), clean title + dimmed `— msg` with `…` truncation, right-aligned colored status badge / copy-mode pill, and clean box-drawing divider intersections where splits meet.
+- [x] **M5.3 Pane headers & status bar polish (`render.blood`):**
+  - Pane headers with active/inactive indicator dot (`●`/`○`), clean title + dimmed `— msg` with `…` truncation, right-aligned colored status badge / copy-mode pill, and clean box-drawing divider intersections (`├`/`┤`/`┬`/`┴`/`┼`) where splits and the sidebar border meet.
   - Status bar with distinct mode pill (`NORMAL`, `^B`, `COPY`, `COPY SEL`, `RENAME`), `bmux:<session>` chip, icon-prefixed attention summary (`◆ N blocked`, `✕ N error`, `⠋ N working`, `✓ all clear`), and keycap-styled right hints that progressively drop lower-priority items on narrow terminals.
-- [ ] **M5.4 Align default `dark` / `light` themes with `demo.html` (`theme.blood`):**
-  - Tune `ThemePalette.dark()` and `ThemePalette.light()` to match `demo.html`'s navy-slate & crisp light palette (`#18202e` sidebar, `#223048` active pane header, `#7aa2f7` accent, `#4bc2c5` working, `#f0a830` blocked, `#56c288` done, `#e85d6b` error, `#0d121b` status bar) out of the box.
-- [ ] **M5.5 Tests & verification (`render_tests.blood`, `mouse_tests.blood`, `theme_tests.blood`):**
-  - Update unit tests for shared sidebar layout, click hit-testing, Unicode badges, progress bars, truncation, and updated default palette; verify `blood check`, `blood test`, `blood lint --dead`, `blood build`, and live PTY render check.
+- [x] **M5.4 Align default `dark` / `light` themes with `demo.html` (`theme.blood`):**
+  - Tuned `ThemePalette.dark()` and `ThemePalette.light()` to match `demo.html`'s navy-slate & crisp light palette (`#18202e` sidebar, `#223048` active pane header, `#7aa2f7` accent, `#4bc2c5` working, `#f0a830` blocked, `#56c288` done, `#e85d6b` error, `#0d121b` status bar) out of the box.
+- [x] **M5.5 Tests & verification (`render_tests.blood`, `mouse_tests.blood`, `theme_tests.blood`):**
+  - Updated and extended unit tests for shared sidebar layout, click hit-testing (header/gaps/progress/footer), Unicode badges, 10-frame braille spinner, progress bars, ellipsis truncation, split intersections, progressive status hints, and updated default palettes; verified `blood check`, `blood test` (38/38), `blood lint --dead` (0 warnings, 0 dead), `blood build -o ./bmux`, and live PTY render smoke test at `120x28` and `64x18`.
 
 ---
 
@@ -167,3 +167,8 @@
 - **2026-12-24 (`Ctrl+Enter` / raw LF newline fix for Windows Terminal + Claude Code):**
   - Preserved raw `0x0A` (`\n`, sent by Windows Terminal for `Ctrl+Enter` and universal `Ctrl+J`) in `attach.blood` instead of letting `pkg/terminal` collapse `0x0A` into `KEY_ENTER` (`\r`), flushed `host.show(mut screen, 0u64)` immediately when `screen.modes.want != 0` so Kitty mode push isn't delayed, and added `encode_pane_key` in `keymap.blood` for legacy `Ctrl+Enter` → `\n` and `modifyOtherKeys=1` modified Enter.
   - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E across `none`/`mok1`/`mok2`/`kitty` child modes: **all passed**.
+- **2026-12-24 (M5 — TUI Visual Polish / `demo.html` Aesthetic complete):**
+  - Aligned default `ThemePalette.dark()` and `ThemePalette.light()` with `demo.html` tokens (`theme.blood`, `theme_tests.blood`).
+  - Shared `SidebarRow` / `build_sidebar_rows` layout model between `render_sidebar` and `hit_sidebar` (`render.blood`, `mouse.blood`, `mouse_tests.blood`).
+  - Upgraded sidebar cards (`▎` accent bar, `blocked`/`error` tinted backgrounds, 10-frame braille spinner `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, Unicode status badges, `━━━━━─── 68%` inline progress bars, `…` truncation, `▾`/`▸` workspaces with background `◆` attention dot, pinned footer), pane headers (`●`/`○`, dimmed `— msg`, copy pill), box-drawing split intersections (`├`/`┤`/`┬`/`┴`/`┼`), and status bar (`NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME` pills, session chip, icon-prefixed attention counts, progressive keycap hints).
+  - `blood check`, `blood test` (`38 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`, `0 test-only exports`), `blood build -o ./bmux`, and live PTY render smoke test at `120x28` and `64x18`: **all passed**.

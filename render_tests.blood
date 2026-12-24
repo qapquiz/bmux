@@ -147,7 +147,8 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux")
     assert row0.contains("dev · 2p")
-    assert row0.contains("p1 claude")
+    assert row0.contains("● p1 claude")
+    assert row0.contains("○ p2 blood")
     assert row0.contains("◆ perm")
     assert row0.contains("⠋ 65%")
 
@@ -186,10 +187,11 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert grid_row_text(grid, 18u64).contains("^b [ copy")
 
     let status_row = grid_row_text(grid, 19u64)
-    assert status_row.contains("bmux:dev")
     assert status_row.contains("^B")
-    assert status_row.contains("1 blocked")
-    assert status_row.contains("1 working")
+    assert status_row.contains("bmux:dev")
+    assert status_row.contains("◆ 1 blocked")
+    assert status_row.contains("⠋ 1 working")
+    assert status_row.contains("Alt+n attn")
 
     // Active cursor placed inside pane 1 inner viewport (x=27+5=32, y=1+0=1)
     assert grid.cursor_visible
@@ -228,17 +230,18 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     }
     router.copy_mode = true
     render_frame_into_grid(frame, router, "", 0u64, .None, .Some(cc), dark, mut grid)
-    assert grid_row_text(grid, 0u64).contains("[COPY SEL L1:C4")
+    assert grid_row_text(grid, 0u64).contains("COPY SEL L1:C4")
     assert grid_row_text(grid, 19u64).contains("COPY SEL")
     assert grid_row_text(grid, 19u64).contains("p1 L1:C4")
     assert terminal.cell_style(grid, 30u64, 1u64).bg == dark.copy_cursor_bg
     assert terminal.cell_style(grid, 28u64, 1u64).bg == dark.selection_bg
     assert !grid.cursor_visible
 
-    // Light theme applies daylight sidebar/status/copy colors cleanly.
+    // Light theme applies daylight sidebar/status/copy colors cleanly, with NORMAL pill at col 0.
     let light = ThemePalette.light()
     router.copy_mode = false
     render_frame_into_grid(frame, router, "", 0u64, .None, .None, light, mut grid)
+    assert grid_row_text(grid, 19u64).contains("NORMAL")
     assert terminal.cell_style(grid, 0u64, 0u64).bg == light.sidebar_header_bg
     assert terminal.cell_style(grid, 0u64, 19u64).bg == light.status_session_bg
     assert terminal.cell_style(grid, 99u64, 19u64).bg == light.status_bg
@@ -360,4 +363,137 @@ test "sidebar renders background attention dot, spinner frames, badges, ellipsis
     render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, mut grid)
     assert !grid_row_text(grid, 10u64).contains("Alt+n")
     assert !grid_row_text(grid, 11u64).contains("^b [")
+}
+
+test "compositor resolves box-drawing split intersections, pane header msg truncation, and progressive status hints" {
+    // 4-pane layout: top/bottom split at y=9 across stage (x=27..100),
+    // top split left/right at x=63 (y=0..9), bottom split left/right at x=63 (y=10..19).
+    let frame = RenderFrame {
+        seq: 3u64,
+        cols: 120u16,
+        rows: 20u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: SessionSnapshot {
+            session_name: "prod",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .None,
+            outer_osc7501: "",
+            workspaces: [
+                WorkspaceView { id: 1u64, name: "ops", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] },
+            ],
+            panes: [
+                PaneView {
+                    id: 1u64, workspace_id: 1u64, title: "claude", cwd: "", command: "claude",
+                    alive: true, exit_code: .None, rows: 8u64, cols: 36u64,
+                    status: PaneStatusSummary {
+                        pane_id: 1u64, state: .Done, kind: "", progress: .None,
+                        app: "claude", title: "", msg: "Finished deploying all microservices cleanly",
+                        needs_attention: false, record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 2u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
+                    alive: true, exit_code: .None, rows: 8u64, cols: 56u64,
+                    status: PaneStatusSummary {
+                        pane_id: 2u64, state: .Idle, kind: "", progress: .None,
+                        app: "sh", title: "", msg: "", needs_attention: false, record_count: 0u64,
+                    },
+                },
+            ],
+        },
+        dividers: [
+            Divider { axis: .Vertical, x: 27u16, y: 9u16, len: 93u16 },
+            Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 9u16 },
+            Divider { axis: .Horizontal, x: 63u16, y: 10u16, len: 9u16 },
+        ],
+        panes: [
+            WirePaneFrame {
+                pane_id: 1u64, rect: Rect.new(27u16, 0u16, 36u16, 9u16),
+                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
+                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
+            },
+            WirePaneFrame {
+                pane_id: 2u64, rect: Rect.new(64u16, 0u16, 56u16, 9u16),
+                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
+                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
+            },
+        ],
+    }
+
+    let dark = ThemePalette.dark()
+    let grid = terminal.new_grid(120u64, 20u64)
+    let router = KeyRouter.with_prefix(98u8)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+
+    // Sidebar border (x=26) meets horizontal split (y=9) -> ├; four-way split center (x=63, y=9) -> ┼.
+    assert terminal.cell_text(grid, 26u64, 9u64) == "├"
+    assert terminal.cell_text(grid, 63u64, 9u64) == "┼"
+
+    // Removing the bottom vertical split turns (63, 9) into ┴.
+    frame.dividers = [
+        Divider { axis: .Vertical, x: 27u16, y: 9u16, len: 93u16 },
+        Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 9u16 },
+    ]
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    assert terminal.cell_text(grid, 63u64, 9u64) == "┴"
+
+    // Pane 1 header shows ● active dot, dimmed truncated msg with …, and ✓ done badge; pane 2 shows ○ and · idle.
+    let hdr0 = grid_row_text(grid, 0u64)
+    assert hdr0.contains("● p1 claude — ")
+    assert hdr0.contains("…")
+    assert hdr0.contains("✓ done")
+    assert hdr0.contains("○ p2 sh")
+    assert hdr0.contains("· idle")
+
+    // Wide terminal (130 cols) shows NORMAL, ✓ all clear, and full right hints including ^b T theme.
+    frame.cols = 130u16
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    let st_wide = grid_row_text(grid, 19u64)
+    assert st_wide.contains("NORMAL")
+    assert st_wide.contains("bmux:prod")
+    assert st_wide.contains("✓ all clear")
+    assert st_wide.contains("Alt+n attn")
+    assert st_wide.contains("^b d detach")
+    assert st_wide.contains("^b T theme")
+
+    // Narrow terminal (62 cols) keeps highest-priority hint(s) and cleanly drops lower-priority hints.
+    frame.cols = 62u16
+    frame.sidebar_width = 20u16
+    frame.dividers = []
+    frame.panes = [
+        WirePaneFrame {
+            pane_id: 1u64, rect: Rect.new(21u16, 0u16, 41u16, 19u16),
+            cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
+            scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
+        },
+    ]
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    let st_narrow = grid_row_text(grid, 19u64)
+    assert st_narrow.contains("NORMAL")
+    assert st_narrow.contains("✓ all clear")
+    assert st_narrow.contains("Alt+n attn")
+    assert !st_narrow.contains("^b T theme")
+
+    // Very narrow terminal (44 cols) drops all right hints cleanly without overlapping status summary.
+    frame.cols = 44u16
+    frame.sidebar_width = 0u16
+    frame.sidebar_visible = false
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    let st_tiny = grid_row_text(grid, 19u64)
+    assert st_tiny.contains("✓ all clear")
+    assert !st_tiny.contains("Alt+n")
+
+    // Rename mode renders RENAME pill and confirm/cancel hints.
+    frame.cols = 80u16
+    router.rename_active = true
+    router.rename_buf = "api"
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    let st_ren = grid_row_text(grid, 19u64)
+    assert st_ren.contains("RENAME")
+    assert st_ren.contains("api")
+    assert st_ren.contains("Enter confirm")
+    assert st_ren.contains("Esc cancel")
 }
