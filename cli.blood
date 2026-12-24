@@ -27,6 +27,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  status [--pane ID] | status set [--pane ID] --state S [--kind K] [--progress N] [--app A] [--msg M] [--id ID]")
     write_out_line("  wait [--pane ID] [--state S]... [--timeout SEC]")
     write_out_line("  attention")
+    write_out_line("  theme list")
     write_out_line("  kill-server")
 }
 
@@ -282,6 +283,37 @@ pub fn run_cli(
             .Ok(resp) => return print_response(resp, as_json)
             .Err(msg) => return fail_msg(msg, as_json)
         }
+    }
+
+    if cmd == "theme" {
+        let sub = if pos.len() >= 2u64 { pos[1].clone() } else { "list" }
+        if sub == "list" || sub == "ls" {
+            let names = builtin_theme_names()
+            if as_json {
+                let items: Vec<str> = []
+                let i: u64 = 0u64
+                while i < names.len() {
+                    items.push("\"${names[i]}\"")
+                    i += 1u64
+                }
+                let joined = std.text.join(items, ",")
+                write_out_line("{\"themes\":[$joined],\"auto\":true}")
+            } else {
+                write_out_line("Built-in themes (set `theme = \"<name>\"` or `\"auto\"` in ~/.config/bmux/config.toml):")
+                let i: u64 = 0u64
+                while i < names.len() {
+                    let tag = match ThemePalette.by_name(names[i]) {
+                        .Some(p) => if p.is_light { "light" } else { "dark" }
+                        .None => "dark"
+                    }
+                    write_out_line("  ${names[i]} ($tag)")
+                    i += 1u64
+                }
+                write_out_line("  auto (tracks terminal light/dark via theme_dark / theme_light)")
+            }
+            return 0u8
+        }
+        return fail_msg("unknown theme subcommand '$sub' (use `bmux theme list`)", as_json)
     }
 
     if cmd == "ws" {

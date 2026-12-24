@@ -95,6 +95,7 @@ priv struct Daemon {
     pub socket_path: str,
     pub session_name: str,
     pub default_shell: str,
+    pub color_scheme: vt.ColorScheme,
     pub listener_fd: i32,
     pub ep_fd: i32,
     pub arch: std.os.CpuArch,
@@ -182,6 +183,7 @@ priv fn Daemon.spawn_live_pane(
     }
     let master_fd = pty.master_fd
     let term = vt.Terminal.new(eff_rows.to_u64(), eff_cols.to_u64())
+    term.set_color_scheme(d.color_scheme)
     d.epoll_add(master_fd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_pty_tag(pane_id))
     d.live_panes.push(LivePane { id: pane_id, pty, term })
     .Ok(())
@@ -685,6 +687,23 @@ priv fn Daemon.handle_request(
             d.queue_response(client_idx, .Ok)
             d.sync_active_layout_sizes()
             d.dirty_state = true
+        }
+        .SetColorScheme { light } => {
+            let next_scheme: vt.ColorScheme = if light { .Light } else { .Dark }
+            d.color_scheme = next_scheme
+            let rep = std.bytes.Bytes.with_capacity(16u64)
+            vt.encode_color_scheme_report_into(next_scheme, mut rep)
+            let i: u64 = 0u64
+            while i < d.live_panes.len() {
+                d.live_panes[i].term.set_color_scheme(next_scheme)
+                if d.live_panes[i].term.modes.color_scheme_reports {
+                    let _ = d.live_panes[i].pty.write_bytes(rep.view_of())
+                }
+                i += 1u64
+            }
+            if !d.clients[client_idx].attached {
+                d.queue_response(client_idx, .Ok)
+            }
         }
         .CreateWorkspace { name, command, cwd, cols, rows } => {
             let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
@@ -1490,10 +1509,12 @@ pub fn run_daemon(
     let layout = std.os.epoll_layout(arch)
 
     let cfg = BmuxConfig.load()
+    let init_scheme: vt.ColorScheme = if cfg.resolve_palette(false).is_light { .Light } else { .Dark }
     let d = Daemon {
         socket_path: socket_path.clone(),
         session_name: session_name.clone(),
         default_shell: cfg.shell,
+        color_scheme: init_scheme,
         listener_fd,
         ep_fd,
         arch,

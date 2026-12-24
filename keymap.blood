@@ -54,6 +54,8 @@ pub enum KeyCommand {
     SearchScrollback(str),
     YankViewport,
     RenameActiveWorkspace(str),
+    ReloadConfig,
+    CycleTheme,
 }
 
 priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
@@ -415,6 +417,8 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 if code == 112u32 { return .PrevWorkspace } // p
                 if code == 98u32 { return .ToggleSidebar } // b
                 if code == 97u32 { return .NextAttention } // a
+                if code == 114u32 { return .ReloadConfig } // r reloads config.toml + theme
+                if code == 84u32 { return .CycleTheme } // T cycles built-in themes live
                 if code >= 49u32 && code <= 57u32 {
                     return .FocusWorkspaceIndex((code - 49u32).to_u64())
                 }

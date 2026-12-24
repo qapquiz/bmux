@@ -101,7 +101,11 @@ pub fn run_attach(
         .None => cfg.sidebar_visible
     }
     let sidebar_width = cfg.sidebar_width
-    let term_theme: ui.tokens.Theme = if cfg.theme == "light" { .Light } else { .Dark }
+    let host_is_light = false
+    let active_theme_name = cfg.theme.clone()
+    let active_palette = cfg.resolve_palette(host_is_light)
+    let last_sent_light = active_palette.is_light
+    let term_theme: ui.tokens.Theme = if active_palette.is_light { .Light } else { .Dark }
     let pref_label = prefix_label(cfg.prefix_key)
 
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), term_theme, cur_cols, cur_rows)
@@ -115,6 +119,7 @@ pub fn run_attach(
         std.sys.Stdio.eprintln("bmux attach: failed sending attach handshake")
         return 1u8
     }
+    let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
 
     let sock_in = std.bytes.Bytes.with_capacity(65_536u64)
     let sock_scratch: [u8; 8192] = [0u8; 8192]
@@ -231,6 +236,21 @@ pub fn run_attach(
                             cur_rows = nr
                             screen.fit(cur_cols, cur_rows)
                             let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
+                            needs_redraw = true
+                        }
+                        ev_guard += 1u64
+                        continue
+                    }
+
+                    if ev is .Background { light, .. } {
+                        host_is_light = light
+                        if active_theme_name == "auto" {
+                            active_palette = cfg.resolve_palette(host_is_light)
+                            if active_palette.is_light != last_sent_light {
+                                last_sent_light = active_palette.is_light
+                                let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
+                            }
+                            terminal.invalidate(mut screen.grid)
                             needs_redraw = true
                         }
                         ev_guard += 1u64
@@ -456,6 +476,45 @@ pub fn run_attach(
                             }
                             needs_redraw = true
                         }
+                        .ReloadConfig => {
+                            cfg = BmuxConfig.load()
+                            router.prefix_key = cfg.prefix_key
+                            pref_label = prefix_label(cfg.prefix_key)
+                            active_theme_name = cfg.theme.clone()
+                            active_palette = cfg.resolve_palette(host_is_light)
+                            if sidebar_width != cfg.sidebar_width {
+                                sidebar_width = cfg.sidebar_width
+                                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
+                            }
+                            if active_palette.is_light != last_sent_light {
+                                last_sent_light = active_palette.is_light
+                                let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
+                            }
+                            terminal.invalidate(mut screen.grid)
+                            flash_msg = "reloaded config (theme: $active_theme_name)"
+                            flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                            needs_redraw = true
+                        }
+                        .CycleTheme => {
+                            let cur_name = if active_theme_name == "auto" {
+                                if host_is_light { cfg.theme_light.clone() } else { cfg.theme_dark.clone() }
+                            } else {
+                                active_theme_name.clone()
+                            }
+                            let next_name = next_builtin_theme(cur_name)
+                            if ThemePalette.by_name(next_name) is .Some(p) {
+                                active_theme_name = next_name.clone()
+                                active_palette = p
+                                if active_palette.is_light != last_sent_light {
+                                    last_sent_light = active_palette.is_light
+                                    let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
+                                }
+                                terminal.invalidate(mut screen.grid)
+                                flash_msg = "theme: $next_name"
+                                flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                                needs_redraw = true
+                            }
+                        }
                     }
                     ev_guard += 1u64
                 }
@@ -495,6 +554,7 @@ pub fn run_attach(
                     spin_tick,
                     mouse_router.active_selection(),
                     copy_cursor,
+                    active_palette,
                     mut screen.grid,
                 )
                 rev += 1u64

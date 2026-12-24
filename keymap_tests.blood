@@ -114,4 +114,10 @@ test "Ctrl+b comma renames active workspace and supports custom Ctrl+a prefix" {
     assert r.handle_event(km_key(118u32, 0u8), empty) == .Noop // v
     assert r.handle_event(km_key(terminal.KEY_ENTER, 0u8), empty) == .RenameActiveWorkspace("dev")
     assert !r.rename_active
+
+    // Prefix r reloads config/theme; Prefix T cycles built-in themes live
+    assert r.handle_event(km_key(97u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(114u32, 0u8), empty) == .ReloadConfig
+    assert r.handle_event(km_key(97u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(84u32, 0u8), empty) == .CycleTheme
 }
