@@ -67,6 +67,7 @@ priv struct LivePane {
     pub id: u64,
     pub pty: PosixPty,
     pub term: vt.Terminal,
+    pub osc52: Osc52Scanner,
 }
 
 priv struct PendingWait {
@@ -185,7 +186,7 @@ priv fn Daemon.spawn_live_pane(
     let term = vt.Terminal.new(eff_rows.to_u64(), eff_cols.to_u64())
     term.set_color_scheme(d.color_scheme)
     d.epoll_add(master_fd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_pty_tag(pane_id))
-    d.live_panes.push(LivePane { id: pane_id, pty, term })
+    d.live_panes.push(LivePane { id: pane_id, pty, term, osc52: Osc52Scanner.new() })
     .Ok(())
 }
 
@@ -1325,16 +1326,30 @@ priv fn Daemon.handle_request(
     }
 }
 
+priv fn Daemon.broadcast_clipboard(mut d: Daemon, pane_id: u64, text: str) needs { std.os.EpollSys } {
+    if text.is_empty() { return }
+    let ci: u64 = 0u64
+    let cn = d.clients.len()
+    while ci < cn {
+        if d.clients[ci].attached && !d.clients[ci].closed {
+            d.queue_response(ci, .Yanked { pane_id, text: text.clone() })
+        }
+        ci += 1u64
+    }
+}
+
 priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.sys.ProcSys, std.os.EpollSys } {
     let .Some(idx) = d.find_live_pane(pane_id) else { return }
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let evs: Vec<vt.Event> = []
+    let clips: Vec<str> = []
     let rounds: u64 = 0u64
     while rounds < 16u64 {
         scratch.clear()
         let n = d.live_panes[idx].pty.read_some(mut scratch)
         if n == 0u64 { break }
         d.dirty_state = true
+        d.live_panes[idx].osc52.feed(scratch.view_of(), mut clips)
         d.live_panes[idx].term.feed(scratch.view_of())
         evs.clear()
         d.live_panes[idx].term.drain_events(mut evs)
@@ -1360,6 +1375,21 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
                         if status is .Report { state, fields } {
                             let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())
                         }
+                    } else if ox is .KittyClipboard { clipboard, .. } {
+                        if clipboard.kind == "write" {
+                            if clipboard.payload is .Some(raw_b64) {
+                                let b64_s = std.text.from_utf8_lossy(raw_b64.view_of())
+                                let dec = std.enc.base64_decode_vec_with(b64_s.trim(), .Standard, .Lenient) catch {
+                                    Malformed => []
+                                }
+                                if dec.len() > 0u64 {
+                                    let txt = std.text.from_utf8_lossy(dec.view_of())
+                                    if !txt.is_empty() {
+                                        clips.push(move txt)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 _ => ()
@@ -1367,6 +1397,12 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
             ei += 1u64
         }
         rounds += 1u64
+    }
+
+    let cli_i: u64 = 0u64
+    while cli_i < clips.len() {
+        d.broadcast_clipboard(pane_id, clips[cli_i].clone())
+        cli_i += 1u64
     }
 
     if d.live_panes[idx].pty.eof {

@@ -1,0 +1,38 @@
+/// Unit tests for `clipboard.blood` (streaming OSC 52 scanner & preview formatting).
+namespace bmux
+
+test "Osc52Scanner decodes BEL, ST, chunked payloads, and ignores clipboard queries" {
+    let sc = Osc52Scanner.new()
+    let out: Vec<str> = []
+
+    // Standard vim/neovim BEL-terminated OSC 52 ("hello world")
+    let b1 = std.enc.base64_str(b"hello world", .Standard)
+    let s1 = std.bytes.of_str("before\x1b]52;c;$b1\x07after")
+    sc.feed(s1.view_of(), mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == "hello world"
+
+    // ST-terminated OSC 52 split across two PTY reads ("line1\nline2")
+    let b2 = std.enc.base64_str(b"line1\nline2", .Standard)
+    let full = "prefix\x1b]52;cp;$b2\x1b\\suffix"
+    let mid = full.len() / 2u64
+    let part1 = std.bytes.of_str(full[0u64..mid])
+    let part2 = std.bytes.of_str(full[mid..full.len()])
+    sc.feed(part1.view_of(), mut out)
+    assert out.len() == 1u64
+    sc.feed(part2.view_of(), mut out)
+    assert out.len() == 2u64
+    assert out[1u64] == "line1\nline2"
+
+    // Clipboard read query `?` must be ignored for security
+    sc.feed(b"\x1b]52;c;?\x07\x1b]52;c;?\x1b\\", mut out)
+    assert out.len() == 2u64
+}
+
+test "format_copy_preview sanitizes newlines and truncates long payloads cleanly" {
+    assert format_copy_preview("hello\nworld", "osc52") == "copied \"hello↵world\" (11B, osc52)"
+    let long_txt = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let msg = format_copy_preview(long_txt, "osc52+wl-copy")
+    assert msg.contains("...")
+    assert msg.contains("62B, osc52+wl-copy")
+}

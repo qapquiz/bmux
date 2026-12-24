@@ -121,7 +121,8 @@ pub fn run_attach(
     let term_theme: ui.tokens.Theme = if active_palette.is_light { .Light } else { .Dark }
     let pref_label = prefix_label(cfg.prefix_key)
 
-    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), term_theme, cur_cols, cur_rows)
+    let host_caps = terminal.caps_from_env()
+    let screen = terminal.Screen.from_caps(host_caps, term_theme, cur_cols, cur_rows)
     let router = KeyRouter.with_prefix(cfg.prefix_key)
     let mouse_router = MouseRouter.new()
 
@@ -210,11 +211,24 @@ pub fn run_attach(
                         needs_redraw = true
                     }
                     .Yanked { text, .. } => {
-                        let seq = terminal.clip_seq(text)
-                        let sb = std.bytes.of_str(seq)
-                        let _ = host.write(sb.view_of())
-                        flash_msg = "copied ${text.len()}B to clipboard (OSC 52)"
-                        flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                        let clip_mux: terminal.Mux = if !(screen.caps.mux is .None) {
+                            screen.caps.mux
+                        } else if !(std.sys.Env.var("TMUX") ?? "").is_empty() {
+                            .Tmux
+                        } else if !(std.sys.Env.var("STY") ?? "").is_empty() {
+                            .Screen
+                        } else {
+                            .None
+                        }
+                        let seq = terminal.clip_seq_for(text, clip_mux)
+                        if !seq.is_empty() {
+                            let sb = std.bytes.of_str(seq)
+                            let _ = host.write(sb.view_of())
+                        }
+                        let local_tag = copy_to_local_clipboard(text, cfg.clipboard_cmd)
+                        let backend = if local_tag.is_empty() { "osc52" } else { "osc52+$local_tag" }
+                        flash_msg = format_copy_preview(text, backend)
+                        flash_until_ns = std.sys.Clock.now() + 2_500_000_000u64
                         needs_redraw = true
                     }
                     _ => ()

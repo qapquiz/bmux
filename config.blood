@@ -9,6 +9,7 @@ pub struct BmuxConfig {
     pub sidebar_width: u16,
     pub mouse: bool,
     pub shell: str,
+    pub clipboard_cmd: str,
     /// Theme preset name (`"dark"`, `"light"`, `"ansi"`, `"tokyo-night"`, ..., `"auto"`, or custom).
     pub theme: str,
     pub theme_dark: str,
@@ -24,6 +25,7 @@ pub fn BmuxConfig.defaults() -> BmuxConfig {
         sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         mouse: true,
         shell: "",
+        clipboard_cmd: "",
         theme: "dark",
         theme_dark: "dark",
         theme_light: "light",
@@ -94,6 +96,9 @@ priv fn apply_table(mut cfg: BmuxConfig, tbl: toml.Value) {
     }
     if tbl.get_str("shell") is .Some(sh) {
         cfg.shell = sh
+    }
+    if tbl.get_str("clipboard_cmd") is .Some(cc) {
+        cfg.clipboard_cmd = cc.trim()
     }
     if tbl.get_str("theme") is .Some(th) {
         let trimmed = th.trim()
