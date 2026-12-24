@@ -26,23 +26,11 @@ shareable extern service BmuxSys {
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
 }
 
-priv const LINUX_TIOCSWINSZ: u64 = 0x5414u64
-priv const LINUX_TIOCSCTTY: u64 = 0x540Eu64
-priv const LINUX_O_NOCTTY: i32 = 0x100i32
 priv const POSIX_WNOHANG: i32 = 1i32
-priv const POSIX_SIGHUP: i32 = 1i32
 priv const POSIX_SIGKILL: i32 = 9i32
 
 priv fn pty_tiocswinsz() -> u64 {
-    if std.os.linux() { LINUX_TIOCSWINSZ } else { 0x80087467u64 }
-}
-
-priv fn pty_tiocsctty() -> u64 {
-    if std.os.linux() { LINUX_TIOCSCTTY } else { 0x20007461u64 }
-}
-
-priv fn pty_o_noctty() -> i32 {
-    if std.os.linux() { LINUX_O_NOCTTY } else { 0x20000i32 }
+    if std.os.linux() { 0x5414u64 } else { 0x80087467u64 }
 }
 
 pub struct PosixPty {
@@ -53,61 +41,25 @@ pub struct PosixPty {
     pub exit_code: Option<u32>,
 }
 
-priv fn decode_wait_exit(raw_status: i32) -> u32 {
-    // POSIX WIFEXITED(s): (s & 0x7f) == 0 -> WEXITSTATUS = (s >> 8) & 0xff
-    let low = raw_status & 0x7Fi32
-    if low == 0i32 {
-        ((raw_status >> 8i32) & 0xFFi32).to_u32()
-    } else {
-        (128i32 + low).to_u32()
-    }
-}
-
 priv fn build_merged_env(extras: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
     let base = std.os.environ_bytes()
     let out: Vec<str> = Vec.with_capacity<str>(base.len() + extras.len())
-    let i: u64 = 0u64
-    let bn = base.len()
-    while i < bn {
-        let entry = base[i].to_str() ?? ""
-        if !entry.is_empty() {
-            let overridden = false
-            let j: u64 = 0u64
-            let en = extras.len()
-            while j < en {
-                let (k, _) = extras[j]
-                let prefix = "$k="
-                if entry.starts_with(prefix) {
-                    overridden = true
-                    break
-                }
-                j += 1u64
-            }
-            if !overridden {
-                out.push(move entry)
-            }
+    for raw in base {
+        let entry = raw.to_str() ?? ""
+        if entry.is_empty() { continue }
+        let overridden = for pair in extras {
+            let (k, _) = pair
+            if entry.starts_with("$k=") { break true }
+        } else {
+            false
         }
-        i += 1u64
+        if !overridden { out.push(move entry) }
     }
-    let j: u64 = 0u64
-    let en = extras.len()
-    while j < en {
-        let (k, v) = extras[j]
+    for pair in extras {
+        let (k, v) = pair
         out.push("$k=$v")
-        j += 1u64
     }
     out
-}
-
-priv fn cstr_slice_to_str(buf: [u8]) -> Option<str> {
-    let n: u64 = 0u64
-    let cap = buf.len()
-    while n < cap && buf[n] != 0u8 {
-        n += 1u64
-    }
-    if n == 0u64 { return .None }
-    let s = std.text.from_utf8_slice(buf[0u64..n]) catch { Malformed => return .None }
-    .Some(move s)
 }
 
 /// Spawns `command` (or interactive `$SHELL` if `command` is empty) attached to a fresh PTY.
@@ -118,37 +70,24 @@ pub fn PosixPty.spawn(
     rows: u16,
     env_extras: [(str, str)],
 ) -> PosixPty needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
-    let open_flags = std.os.O_RDWR | pty_o_noctty() | std.os.O_CLOEXEC
-    let master = BmuxSys.posix_openpt(open_flags)?
-    let _ = BmuxSys.grantpt(master) catch {
-        std.os.Errno { code } => {
-            let _ = BmuxSys.close_raw(master)
-            fail std.os.Errno { code }
-        }
-    }
-    let _ = BmuxSys.unlockpt(master) catch {
-        std.os.Errno { code } => {
-            let _ = BmuxSys.close_raw(master)
-            fail std.os.Errno { code }
-        }
-    }
+    let o_noctty: i32 = if std.os.linux() { 0x100i32 } else { 0x20000i32 }
+    let master = BmuxSys.posix_openpt(std.os.O_RDWR | o_noctty | std.os.O_CLOEXEC)?
+    errdefer { let _ = BmuxSys.close_raw(master) }
+    let _ = BmuxSys.grantpt(master)?
+    let _ = BmuxSys.unlockpt(master)?
 
     let name_buf: [u8; 256] = [0u8; 256]
     let rc = BmuxSys.ptsname_r(master, mut name_buf)
-    if rc != 0i32 {
-        let _ = BmuxSys.close_raw(master)
-        fail std.os.Errno { code: rc }
-    }
-    let .Some(slave_path) = cstr_slice_to_str(name_buf) else {
-        let _ = BmuxSys.close_raw(master)
-        fail std.os.Errno { code: 5i32 }
+    if rc != 0i32 { fail std.os.Errno { code: rc } }
+    let n = std.bytes.find_byte_opt(name_buf, 0u8) ?? name_buf.len()
+    if n == 0u64 { fail std.os.Errno { code: 5i32 } }
+    let slave_path = std.text.from_utf8_slice(name_buf[0u64..n]) catch {
+        Malformed => fail std.os.Errno { code: 5i32 }
     }
 
-    let eff_rows: u16 = if rows == 0u16 { 24u16 } else { rows }
-    let eff_cols: u16 = if cols == 0u16 { 80u16 } else { cols }
     let ws = WinSizeRaw {
-        ws_row: eff_rows,
-        ws_col: eff_cols,
+        ws_row: if rows == 0u16 { 24u16 } else { rows },
+        ws_col: if cols == 0u16 { 80u16 } else { cols },
         ws_xpixel: 0u16,
         ws_ypixel: 0u16,
     }
@@ -157,29 +96,19 @@ pub fn PosixPty.spawn(
     // Pre-build argv and envp BEFORE fork so the child performs zero heap allocations.
     let shell_bin = std.sys.Env.var("SHELL") ?? "/bin/sh"
     let exec_path: str = if command.is_empty() { shell_bin.clone() } else { "/bin/sh" }
-    let argv: Vec<str> = if command.is_empty() {
-        [shell_bin]
-    } else {
-        ["/bin/sh", "-c", command.clone()]
-    }
+    let argv: Vec<str> = if command.is_empty() { [shell_bin] } else { ["/bin/sh", "-c", command.clone()] }
     let envp = build_merged_env(env_extras)
-    let target_cwd = cwd.clone()
-    let has_cwd = !target_cwd.is_empty()
+    let has_cwd = !cwd.is_empty()
+    let tiocsctty: u64 = if std.os.linux() { 0x540Eu64 } else { 0x20007461u64 }
 
     provide { std.mem.Arena } {
         let cwd_cstr = if has_cwd {
-            std.ffi.CStr.from_str(target_cwd) catch { Malformed => c"." }
+            std.ffi.CStr.from_str(cwd) catch { Malformed => c"." }
         } else {
             c"."
         }
 
-        let pid = BmuxSys.fork() catch {
-            std.os.Errno { code } => {
-                let _ = BmuxSys.close_raw(master)
-                fail std.os.Errno { code }
-            }
-        }
-
+        let pid = BmuxSys.fork()?
         if pid == 0i32 {
             let _ = try BmuxSys.setsid()
             let slave = std.os.Libc.open(slave_path, std.os.O_RDWR, 0u32) catch {
@@ -188,18 +117,14 @@ pub fn PosixPty.spawn(
                     return PosixPty { master_fd: -1i32, child_pid: 0i32, eof: true, exited: true, exit_code: .Some(126u32) }
                 }
             }
-            let _ = try BmuxSys.ioctl_int(slave, pty_tiocsctty(), 0i32)
+            let _ = try BmuxSys.ioctl_int(slave, tiocsctty, 0i32)
             let _ = try BmuxSys.ioctl_winsize(slave, pty_tiocswinsz(), ws)
             let _ = try BmuxSys.dup2(slave, 0i32)
             let _ = try BmuxSys.dup2(slave, 1i32)
             let _ = try BmuxSys.dup2(slave, 2i32)
-            if slave > 2i32 {
-                let _ = BmuxSys.close_raw(slave)
-            }
+            if slave > 2i32 { let _ = BmuxSys.close_raw(slave) }
             let _ = BmuxSys.close_raw(master)
-            if has_cwd {
-                let _ = try BmuxSys.chdir(cwd_cstr)
-            }
+            if has_cwd { let _ = try BmuxSys.chdir(cwd_cstr) }
             let _ = try std.sys.ProcSys.execve(exec_path, argv, envp)
             std.sys.ProcSys._exit(127i32)
         }
@@ -284,7 +209,8 @@ pub fn PosixPty.try_wait(mut p: PosixPty) -> Option<u32> needs { std.sys.ProcSys
         }
     }
     if w == p.child_pid {
-        let code = decode_wait_exit(st.value)
+        let low = st.value & 0x7Fi32
+        let code = if low == 0i32 { ((st.value >> 8i32) & 0xFFi32).to_u32() } else { (128i32 + low).to_u32() }
         p.exited = true
         p.exit_code = .Some(code)
         return .Some(code)
@@ -298,7 +224,7 @@ pub fn PosixPty.kill_and_close(mut p: PosixPty) needs { BmuxSys, std.sys.ProcSys
         p.master_fd = -1i32
     }
     if !p.exited && p.child_pid > 0i32 {
-        let _ = std.sys.ProcSys.kill(0i32 - p.child_pid, POSIX_SIGHUP)
+        let _ = std.sys.ProcSys.kill(0i32 - p.child_pid, std.os.SIGHUP)
         let _ = std.sys.ProcSys.kill(p.child_pid, POSIX_SIGKILL)
         let st = std.sys.SpawnStatus { value: 0i32 }
         let _ = try std.sys.ProcSys.wait(p.child_pid, mut st, 0i32)

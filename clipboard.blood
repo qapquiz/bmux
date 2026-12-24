@@ -4,51 +4,56 @@ namespace bmux
 
 priv const OSC52_MAX_B64_BYTES: u64 = 2_097_152u64
 
+/// Decodes a base64 clipboard payload (ignoring empty strings and `"?"` read queries).
+priv fn decode_b64_clipboard(raw_bytes: [u8]) -> Option<str> {
+    let raw = std.text.from_utf8_lossy(raw_bytes)
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "?" { return .None }
+    let dec = std.enc.base64_decode_vec_with(trimmed, .Standard, .Lenient) catch { Malformed => return .None }
+    if dec.is_empty() { return .None }
+    let text = std.text.from_utf8_lossy(dec.view_of())
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+@derive(Copy, Eq)
+priv enum Osc52State {
+    Ground,
+    Esc,
+    Digit5,
+    Digit2,
+    Semi,
+    Targets,
+    Payload,
+    PayloadEsc,
+}
+
 /// Streaming scanner that extracts OSC 52 clipboard writes (`ESC ] 52 ; <sel> ; <b64> (BEL|ST)`)
 /// from raw child PTY byte streams across arbitrary read boundaries.
 /// Clipboard read queries (`?`) are intentionally ignored.
 pub struct Osc52Scanner {
-    /// 0=ground, 1=esc, 2=osc_prefix("52;"), 3=targets, 4=payload, 5=payload_esc
-    priv state: u8,
-    priv prefix_pos: u8,
+    priv state: Osc52State,
     priv overflowed: bool,
     priv payload: std.bytes.Bytes,
 }
 
 pub fn Osc52Scanner.new() -> Osc52Scanner {
     Osc52Scanner {
-        state: 0u8,
-        prefix_pos: 0u8,
+        state: .Ground,
         overflowed: false,
         payload: std.bytes.Bytes.new(),
     }
 }
 
 priv fn Osc52Scanner.reset(mut s: Osc52Scanner) {
-    s.state = 0u8
-    s.prefix_pos = 0u8
+    s.state = .Ground
     s.overflowed = false
     s.payload.clear()
 }
 
 priv fn Osc52Scanner.finish_payload(mut s: Osc52Scanner, mut out: Vec<str>) {
     if !s.overflowed && s.payload.len() > 0u64 {
-        let raw = std.text.from_utf8_lossy(s.payload.view_of())
-        let trimmed = raw.trim()
-        // Ignore clipboard read queries (`?`) for security.
-        if !trimmed.is_empty() && trimmed != "?" {
-            let dec = std.enc.base64_decode_vec_with(trimmed, .Standard, .Lenient) catch {
-                Malformed => {
-                    s.reset()
-                    return
-                }
-            }
-            if dec.len() > 0u64 {
-                let text = std.text.from_utf8_lossy(dec.view_of())
-                if !text.is_empty() {
-                    out.push(move text)
-                }
-            }
+        if decode_b64_clipboard(s.payload.view_of()) is .Some(text) {
+            out.push(move text)
         }
     }
     s.reset()
@@ -57,149 +62,88 @@ priv fn Osc52Scanner.finish_payload(mut s: Osc52Scanner, mut out: Vec<str>) {
 /// Feeds raw PTY output bytes into the scanner, appending any decoded OSC 52 clipboard
 /// payloads into `out`.
 pub fn Osc52Scanner.feed(mut s: Osc52Scanner, bytes: [u8], mut out: Vec<str>) {
-    let i: u64 = 0u64
-    let n = bytes.len()
-    while i < n {
-        let b = bytes[i]
-        if s.state == 0u8 {
-            if b == 0x1Bu8 {
-                s.state = 1u8
-            }
-        } else if s.state == 1u8 {
-            if b == ']' {
-                s.state = 2u8
-                s.prefix_pos = 0u8
-            } else if b == 0x1Bu8 {
-                s.state = 1u8
-            } else {
-                s.state = 0u8
-            }
-        } else if s.state == 2u8 {
-            let want: u8 = if s.prefix_pos == 0u8 {
-                '5'
-            } else if s.prefix_pos == 1u8 {
-                '2'
-            } else {
-                ';'
-            }
-            if b == want {
-                s.prefix_pos += 1u8
-                if s.prefix_pos >= 3u8 {
-                    s.state = 3u8
+    for b in bytes {
+        match s.state {
+            .Ground => if b == 0x1Bu8 { s.state = .Esc }
+            .Esc => s.state = if b == ']' { .Digit5 } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Digit5 => s.state = if b == '5' { .Digit2 } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Digit2 => s.state = if b == '2' { .Semi } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Semi => s.state = if b == ';' { .Targets } else if b == 0x1Bu8 { .Esc } else { .Ground }
+            .Targets => {
+                if b == ';' {
+                    s.state = .Payload
+                    s.overflowed = false
+                    s.payload.clear()
+                } else if b == 0x1Bu8 {
+                    s.state = .Esc
+                } else if !std.text.is_ascii_alnum(b) {
+                    s.state = .Ground
                 }
-            } else if b == 0x1Bu8 {
-                s.state = 1u8
-            } else {
-                s.state = 0u8
             }
-        } else if s.state == 3u8 {
-            if b == ';' {
-                s.state = 4u8
-                s.overflowed = false
-                s.payload.clear()
-            } else if b == 0x07u8 || b == 0x18u8 || b == 0x1Au8 {
-                s.state = 0u8
-            } else if b == 0x1Bu8 {
-                s.state = 1u8
-            } else if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
-                s.state = 0u8
+            .Payload => {
+                if b == 0x07u8 {
+                    s.finish_payload(mut out)
+                } else if b == 0x1Bu8 {
+                    s.state = .PayloadEsc
+                } else if b == 0x18u8 || b == 0x1Au8 {
+                    s.reset()
+                } else if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
+                    ()
+                } else if !s.overflowed {
+                    if s.payload.len() < OSC52_MAX_B64_BYTES {
+                        s.payload.push_byte(b)
+                    } else {
+                        s.overflowed = true
+                    }
+                }
             }
-        } else if s.state == 4u8 {
-            if b == 0x07u8 {
-                s.finish_payload(mut out)
-            } else if b == 0x1Bu8 {
-                s.state = 5u8
-            } else if b == 0x18u8 || b == 0x1Au8 {
-                s.reset()
-            } else if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
-                // Skip optional base64 line wraps/whitespace.
-                ()
-            } else if !s.overflowed {
-                if s.payload.len() < OSC52_MAX_B64_BYTES {
-                    s.payload.push_byte(b)
+            .PayloadEsc => {
+                if b == '\\' {
+                    s.finish_payload(mut out)
                 } else {
-                    s.overflowed = true
+                    s.reset()
+                    if b == 0x1Bu8 { s.state = .Esc }
                 }
-            }
-        } else if s.state == 5u8 {
-            if b == '\\' {
-                s.finish_payload(mut out)
-            } else if b == 0x1Bu8 {
-                s.reset()
-                s.state = 1u8
-            } else {
-                s.reset()
             }
         }
-        i += 1u64
     }
 }
 
 /// Formats a concise single-line flash message previewing the copied text and backend.
 pub fn format_copy_preview(text: str, backend: str) -> str {
     let max_preview: u64 = 28u64
-    let preview_bytes = std.bytes.Bytes.with_capacity(max_preview + 4u64)
-    let truncated = false
-    let i: u64 = 0u64
-    let n = text.len()
-    while i < n {
-        let b = text.byte(i)
-        if preview_bytes.len() >= max_preview {
-            truncated = true
-            break
-        }
-        if b == '\n' {
-            preview_bytes.push_str("↵")
-            i += 1u64
-        } else if b == '\r' {
-            i += 1u64
-        } else if b == '\t' {
-            preview_bytes.push_byte(' ')
-            i += 1u64
-        } else if b < 32u8 {
-            i += 1u64
-        } else if b < 128u8 {
-            preview_bytes.push_byte(b)
-            i += 1u64
+    let out = std.bytes.Bytes.with_capacity(max_preview + 4u64)
+    let truncated = for c in text.chars() {
+        if out.len() >= max_preview { break true }
+        if c == '\n' {
+            out.push_str("↵")
+        } else if c == '\t' {
+            out.push_byte(' ')
+        } else if c < 32u32 {
+            ()
+        } else if c < 128u32 {
+            out.push_byte(c.to_u8())
         } else {
-            // Preserve valid multi-byte UTF-8 sequence without splitting.
-            let next_i = i + 1u64
-            while next_i < n && (text.byte(next_i) & 0xC0u8) == 0x80u8 {
-                next_i += 1u64
-            }
-            if preview_bytes.len() + (next_i - i) > max_preview {
-                truncated = true
-                break
-            }
-            let j = i
-            while j < next_i {
-                preview_bytes.push_byte(text.byte(j))
-                j += 1u64
-            }
-            i = next_i
+            let ch = std.text.from_scalar(c)
+            if out.len() + ch.len() > max_preview { break true }
+            out.push_str(ch)
         }
+    } else {
+        false
     }
-    let prev = std.text.from_utf8_lossy(preview_bytes.view_of())
+    let prev = out.to_str() ?? ""
     let dots = if truncated { "..." } else { "" }
     "copied \"$prev$dots\" (${text.len()}B, $backend)"
 }
 
 priv fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if name.contains("/") {
-        return if (std.sys.Fs.exists(name) ?? false) { .Some(name.clone()) } else { .None }
-    }
     let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
-    let dirs = path_env.split(":")
-    let i: u64 = 0u64
-    while i < dirs.len() {
-        let dir = dirs[i].trim()
-        if !dir.is_empty() {
-            let full = "$dir/$name"
-            if std.sys.Fs.exists(full) ?? false {
-                return .Some(full)
-            }
+    for dir in path_env.split(":") {
+        let d = dir.trim()
+        if !d.is_empty() {
+            let full = "$d/$name"
+            if std.sys.Fs.exists(full) ?? false { return .Some(full) }
         }
-        i += 1u64
     }
     .None
 }
@@ -210,10 +154,7 @@ priv fn pipe_to_detached_cmd(
     text: str,
 ) -> bool needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env } {
     let fds = std.sys.PipePair { read: -1i32, write: -1i32 }
-    let pipe_rc = std.sys.ProcSys.pipe(mut fds) catch {
-        std.os.Errno { .. } => return false
-    }
-    if pipe_rc < 0i32 { return false }
+    let _ = std.sys.ProcSys.pipe(mut fds) catch { std.os.Errno { .. } => return false }
 
     let empty_extras: [(str, str)] = []
     let envp = build_merged_env(empty_extras)
@@ -226,25 +167,17 @@ priv fn pipe_to_detached_cmd(
     }
     if pid1 == 0i32 {
         // Double-fork so clipboard daemons (xclip/wl-copy) are reparented to init and never block/zombie.
-        let pid2 = BmuxSys.fork() catch {
-            std.os.Errno { .. } => -1i32
-        }
+        let pid2 = BmuxSys.fork() catch { std.os.Errno { .. } => -1i32 }
         if pid2 == 0i32 {
             let _ = try BmuxSys.setsid()
             let _ = BmuxSys.close_raw(fds.write)
             let _ = try BmuxSys.dup2(fds.read, 0i32)
-            if fds.read > 2i32 {
-                let _ = BmuxSys.close_raw(fds.read)
-            }
-            let devnull = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0u32) catch {
-                std.os.Errno { .. } => -1i32
-            }
+            if fds.read > 2i32 { let _ = BmuxSys.close_raw(fds.read) }
+            let devnull = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0u32) catch { std.os.Errno { .. } => -1i32 }
             if devnull >= 0i32 {
                 let _ = try BmuxSys.dup2(devnull, 1i32)
                 let _ = try BmuxSys.dup2(devnull, 2i32)
-                if devnull > 2i32 {
-                    let _ = BmuxSys.close_raw(devnull)
-                }
+                if devnull > 2i32 { let _ = BmuxSys.close_raw(devnull) }
             }
             let _ = try std.sys.ProcSys.execve(exe_path, argv, envp)
             std.sys.ProcSys._exit(127i32)
@@ -254,27 +187,22 @@ priv fn pipe_to_detached_cmd(
 
     let _ = BmuxSys.close_raw(fds.read)
     let data = std.bytes.of_str(text)
-    let raw = data.view_of()
-    let off: u64 = 0u64
-    let total = raw.len()
-    let spins: u64 = 0u64
-    while off < total && spins < 1024u64 {
-        let n = std.os.Libc.write(fds.write, raw[off..total]) catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR {
-                    spins += 1u64
-                    continue
-                }
-                break
-            }
-        }
-        if n <= 0i64 { break }
-        off += n.to_u64()
-    }
+    let ok = (try std.os.write_raw_all(fds.write, data.view_of())).is_ok()
     let _ = BmuxSys.close_raw(fds.write)
     let st = std.sys.SpawnStatus { value: 0i32 }
     let _ = try std.sys.ProcSys.wait(pid1, mut st, 0i32)
-    off == total
+    ok
+}
+
+priv fn copy_with_tool(
+    name: str,
+    extra_args: [str],
+    text: str,
+) -> bool needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+    let .Some(exe) = find_executable_in_path(name) else { return false }
+    let argv: Vec<str> = [exe.clone()]
+    for a in extra_args { argv.push(a.clone()) }
+    pipe_to_detached_cmd(exe, argv, text)
 }
 
 /// Attempts to mirror `text` into the local system clipboard (`clipboard_cmd`, `wl-copy`,
@@ -287,34 +215,18 @@ pub fn copy_to_local_clipboard(
     if text.is_empty() { return "" }
     let trimmed_cmd = custom_cmd.trim()
     if !trimmed_cmd.is_empty() {
-        let argv: Vec<str> = ["/bin/sh", "-c", trimmed_cmd]
-        return if pipe_to_detached_cmd("/bin/sh", argv, text) { "cmd" } else { "" }
+        return if pipe_to_detached_cmd("/bin/sh", ["/bin/sh", "-c", trimmed_cmd], text) { "cmd" } else { "" }
     }
-    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(wd) {
-        if !wd.is_empty() {
-            if find_executable_in_path("wl-copy") is .Some(exe) {
-                let argv: Vec<str> = [exe.clone()]
-                if pipe_to_detached_cmd(exe, argv, text) { return "wl-copy" }
-            }
-        }
+    let no_args: [str; 0] = []
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(wd) && !wd.is_empty() {
+        if copy_with_tool("wl-copy", no_args, text) { return "wl-copy" }
     }
-    if std.sys.Env.var("DISPLAY") is .Some(disp) {
-        if !disp.is_empty() {
-            if find_executable_in_path("xclip") is .Some(exe) {
-                let argv: Vec<str> = [exe.clone(), "-selection", "clipboard"]
-                if pipe_to_detached_cmd(exe, argv, text) { return "xclip" }
-            }
-            if find_executable_in_path("xsel") is .Some(exe) {
-                let argv: Vec<str> = [exe.clone(), "--clipboard", "--input"]
-                if pipe_to_detached_cmd(exe, argv, text) { return "xsel" }
-            }
-        }
+    if std.sys.Env.var("DISPLAY") is .Some(disp) && !disp.is_empty() {
+        if copy_with_tool("xclip", ["-selection", "clipboard"], text) { return "xclip" }
+        if copy_with_tool("xsel", ["--clipboard", "--input"], text) { return "xsel" }
     }
-    if std.os.target_os() == 1u8 {
-        if find_executable_in_path("pbcopy") is .Some(exe) {
-            let argv: Vec<str> = [exe.clone()]
-            if pipe_to_detached_cmd(exe, argv, text) { return "pbcopy" }
-        }
+    if std.os.macos() && copy_with_tool("pbcopy", no_args, text) {
+        return "pbcopy"
     }
     ""
 }

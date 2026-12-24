@@ -45,208 +45,99 @@ pub fn BmuxConfig.resolve_palette(cfg: BmuxConfig, host_is_light: bool) -> Theme
 
 /// Parses prefix strings such as `"ctrl-b"`, `"ctrl-a"`, `"C-a"`, `"^a"`, or `"a"`..`"z"`.
 pub fn parse_prefix_key(raw: str) -> Option<u8> {
-    let s = raw.trim()
-    if s.is_empty() { return .None }
+    let s = std.text.ascii_lower_str(raw.trim())
     let letter: u8 = if s.len() == 1u64 {
         s.byte(0u64)
     } else if s.starts_with("^") && s.len() == 2u64 {
         s.byte(1u64)
-    } else if (s.starts_with("C-") || s.starts_with("c-")) && s.len() == 3u64 {
+    } else if s.starts_with("c-") && s.len() == 3u64 {
         s.byte(2u64)
-    } else if (s.starts_with("ctrl-") || s.starts_with("Ctrl-") || s.starts_with("CTRL-") || s.starts_with("ctrl+") || s.starts_with("Ctrl+")) && s.len() == 6u64 {
+    } else if (s.starts_with("ctrl-") || s.starts_with("ctrl+")) && s.len() == 6u64 {
         s.byte(5u64)
     } else {
         return .None
     }
-    let lower = if letter >= 65u8 && letter <= 90u8 { letter + 32u8 } else { letter }
-    if lower >= 97u8 && lower <= 122u8 { .Some(lower) } else { .None }
+    if std.text.is_ascii_lower(letter) { .Some(letter) } else { .None }
 }
 
 pub fn prefix_label(prefix_key: u8) -> str {
-    let upper = if prefix_key >= 97u8 && prefix_key <= 122u8 { prefix_key - 32u8 } else { 66u8 }
-    let b = std.bytes.Bytes.with_capacity(2u64)
-    b.push_byte('^')
-    b.push_byte(upper)
-    b.to_str() ?? "^B"
+    let upper = if std.text.is_ascii_lower(prefix_key) { prefix_key - 32u8 } else { 66u8 }
+    "^${std.text.from_scalar(upper.to_u32())}"
+}
+
+priv fn get_nonempty_str(tbl: toml.Value, key: str) -> Option<str> {
+    let trimmed = tbl.get_str(key)?.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 priv fn apply_table(mut cfg: BmuxConfig, tbl: toml.Value) {
-    if tbl.get_str("prefix") is .Some(p) {
-        if parse_prefix_key(p) is .Some(k) {
-            cfg.prefix_key = k
-        }
+    if tbl.get_str("prefix") is .Some(p) && parse_prefix_key(p) is .Some(k) {
+        cfg.prefix_key = k
     }
-    if tbl.get_bool("sidebar_visible") is .Some(v) {
-        cfg.sidebar_visible = v
+    if tbl.get_bool("sidebar_visible") is .Some(v) { cfg.sidebar_visible = v }
+    if tbl.get_bool("sidebar") is .Some(v) { cfg.sidebar_visible = v }
+    if tbl.get_int("sidebar_width") is .Some(w) && w > 0i64 {
+        cfg.sidebar_width = std.num.clamp(w, 16i64, 48i64).to_u16()
     }
-    if tbl.get_bool("sidebar") is .Some(v) {
-        cfg.sidebar_visible = v
-    }
-    if tbl.get_int("sidebar_width") is .Some(w) {
-        if w >= 16i64 && w <= 48i64 {
-            cfg.sidebar_width = w.to_u16()
-        } else if w < 16i64 && w > 0i64 {
-            cfg.sidebar_width = 16u16
-        } else if w > 48i64 {
-            cfg.sidebar_width = 48u16
-        }
-    }
-    if tbl.get_bool("mouse") is .Some(m) {
-        cfg.mouse = m
-    }
-    if tbl.get_str("shell") is .Some(sh) {
-        cfg.shell = sh
-    }
-    if tbl.get_str("clipboard_cmd") is .Some(cc) {
-        cfg.clipboard_cmd = cc.trim()
-    }
-    if tbl.get_str("theme") is .Some(th) {
-        let trimmed = th.trim()
-        if !trimmed.is_empty() {
-            cfg.theme = trimmed
-        }
-    }
-    if tbl.get_str("theme_dark") is .Some(th) {
-        let trimmed = th.trim()
-        if !trimmed.is_empty() {
-            cfg.theme_dark = trimmed
-        }
-    }
-    if tbl.get_str("theme_light") is .Some(th) {
-        let trimmed = th.trim()
-        if !trimmed.is_empty() {
-            cfg.theme_light = trimmed
-        }
-    }
-}
-
-priv fn safe_theme_filename(name: str) -> bool {
-    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
-        return false
-    }
-    true
+    if tbl.get_bool("mouse") is .Some(m) { cfg.mouse = m }
+    if tbl.get_str("shell") is .Some(sh) { cfg.shell = sh }
+    if tbl.get_str("clipboard_cmd") is .Some(cc) { cfg.clipboard_cmd = cc.trim() }
+    if get_nonempty_str(tbl, "theme") is .Some(th) { cfg.theme = th }
+    if get_nonempty_str(tbl, "theme_dark") is .Some(th) { cfg.theme_dark = th }
+    if get_nonempty_str(tbl, "theme_light") is .Some(th) { cfg.theme_light = th }
 }
 
 priv fn load_theme_from_dir(themes_dir: str, name: str) -> Option<ThemePalette> needs { std.sys.Fs } {
-    if themes_dir.is_empty() || !safe_theme_filename(name) { return .None }
-    let file_path = "$themes_dir/$name.toml"
-    let raw = std.sys.Fs.read_text(file_path) catch {
+    if themes_dir.is_empty() || name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return .None
+    }
+    let raw = std.sys.Fs.read_text("$themes_dir/$name.toml") catch {
         std.sys.IoError { .. } => return .None
         Malformed => return .None
     }
-    match ThemePalette.parse_toml(raw) {
-        .Ok(p) => .Some(p)
-        .Err(_) => .None
-    }
+    ThemePalette.parse_toml(raw).ok()
 }
 
-priv fn resolve_named_preset(name: str, fallback: ThemePalette) -> ThemePalette {
-    match ThemePalette.by_name(name) {
-        .Some(p) => p
-        .None => fallback
-    }
-}
-
-priv fn apply_theme_tables(mut cfg: BmuxConfig, doc: toml.Value) {
-    if doc.get_table("theme") is .Some(th_tbl) {
-        if th_tbl.get_str("name") is .Some(n) {
-            let trimmed = n.trim()
-            if !trimmed.is_empty() { cfg.theme = trimmed }
-        }
-        if th_tbl.get_str("dark") is .Some(n) {
-            let trimmed = n.trim()
-            if !trimmed.is_empty() { cfg.theme_dark = trimmed }
-        }
-        if th_tbl.get_str("light_theme") is .Some(n) {
-            let trimmed = n.trim()
-            if !trimmed.is_empty() { cfg.theme_light = trimmed }
-        }
-    }
-
-    if cfg.theme == "auto" {
-        cfg.palette_dark = resolve_named_preset(cfg.theme_dark, ThemePalette.dark())
-        cfg.palette_light = resolve_named_preset(cfg.theme_light, ThemePalette.light())
-    } else {
-        let resolved = resolve_named_preset(cfg.theme, ThemePalette.dark())
-        cfg.palette_dark = resolved
-        cfg.palette_light = resolved
-    }
-
-    if doc.get_table("theme") is .Some(th_tbl) {
-        cfg.palette_dark.apply_toml_table(th_tbl)
-        cfg.palette_light.apply_toml_table(th_tbl)
-    }
-    if doc.get_table("colors") is .Some(col_tbl) {
-        cfg.palette_dark.apply_toml_table(col_tbl)
-        cfg.palette_light.apply_toml_table(col_tbl)
-    }
-}
-
-/// Parses a TOML configuration document, supporting both root-level keys and
-/// optional `[ui]`, `[keys]`, `[shell]`, `[theme]`, and `[colors]` tables.
-pub fn BmuxConfig.parse_toml(src: str) -> Result<BmuxConfig, str> {
+/// Parses a TOML configuration document, supporting root-level keys, optional
+/// `[ui]`, `[keys]`, `[shell]`, `[theme]`, and `[colors]` tables, and optional custom
+/// theme files from `<themes_dir>/<name>.toml` before inline overrides.
+pub fn BmuxConfig.parse_toml_with_themes_dir(src: str, themes_dir: str) -> Result<BmuxConfig, str> needs { std.sys.Fs } {
     let doc = toml.parse(src) catch {
         toml.Error { .. } => return .Err("malformed TOML configuration")
     }
     let cfg = BmuxConfig.defaults()
     apply_table(mut cfg, doc)
-    if doc.get_table("ui") is .Some(ui_tbl) {
-        apply_table(mut cfg, ui_tbl)
-    }
-    if doc.get_table("keys") is .Some(keys_tbl) {
-        apply_table(mut cfg, keys_tbl)
-    }
-    if doc.get_table("shell") is .Some(sh_tbl) {
-        apply_table(mut cfg, sh_tbl)
-    }
-    apply_theme_tables(mut cfg, doc)
-    .Ok(move cfg)
-}
-
-/// Parses a TOML configuration document and resolves optional custom theme files
-/// from `<themes_dir>/<name>.toml` before applying inline `[theme]`/`[colors]` overrides.
-pub fn BmuxConfig.parse_toml_with_themes_dir(src: str, themes_dir: str) -> Result<BmuxConfig, str> needs { std.sys.Fs } {
-    let doc = toml.parse(src) catch {
-        toml.Error { .. } => return .Err("malformed TOML configuration")
-    }
-    let cfg = match BmuxConfig.parse_toml(src) {
-        .Ok(c) => c
-        .Err(e) => return .Err(e)
-    }
-    if cfg.theme == "auto" {
-        if load_theme_from_dir(themes_dir, cfg.theme_dark) is .Some(p) {
-            cfg.palette_dark = p
-        }
-        if load_theme_from_dir(themes_dir, cfg.theme_light) is .Some(p) {
-            cfg.palette_light = p
-        }
-    } else {
-        if load_theme_from_dir(themes_dir, cfg.theme) is .Some(p) {
-            cfg.palette_dark = p
-            cfg.palette_light = p
+    for sec in ["ui", "keys", "shell"] {
+        if doc.get_table(sec) is .Some(t) {
+            apply_table(mut cfg, t)
         }
     }
     if doc.get_table("theme") is .Some(th_tbl) {
-        cfg.palette_dark.apply_toml_table(th_tbl)
-        cfg.palette_light.apply_toml_table(th_tbl)
+        if get_nonempty_str(th_tbl, "name") is .Some(n) { cfg.theme = n }
+        if get_nonempty_str(th_tbl, "dark") is .Some(n) { cfg.theme_dark = n }
+        if get_nonempty_str(th_tbl, "light_theme") is .Some(n) { cfg.theme_light = n }
     }
-    if doc.get_table("colors") is .Some(col_tbl) {
-        cfg.palette_dark.apply_toml_table(col_tbl)
-        cfg.palette_light.apply_toml_table(col_tbl)
+    if cfg.theme == "auto" {
+        cfg.palette_dark = load_theme_from_dir(themes_dir, cfg.theme_dark) ?? (ThemePalette.by_name(cfg.theme_dark) ?? ThemePalette.dark())
+        cfg.palette_light = load_theme_from_dir(themes_dir, cfg.theme_light) ?? (ThemePalette.by_name(cfg.theme_light) ?? ThemePalette.light())
+    } else {
+        let resolved = load_theme_from_dir(themes_dir, cfg.theme) ?? (ThemePalette.by_name(cfg.theme) ?? ThemePalette.dark())
+        cfg.palette_dark = resolved
+        cfg.palette_light = resolved
+    }
+    for sec in ["theme", "colors"] {
+        if doc.get_table(sec) is .Some(tbl) {
+            cfg.palette_dark.apply_toml_table(tbl)
+            cfg.palette_light.apply_toml_table(tbl)
+        }
     }
     .Ok(move cfg)
 }
 
 pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var("BMUX_CONFIG") is .Some(p) {
-        if !p.is_empty() { return .Some(p) }
-    }
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
-        if !xdg.is_empty() { return .Some("$xdg/bmux/config.toml") }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() { return .Some("$home/.config/bmux/config.toml") }
-    }
+    if std.sys.Env.var("BMUX_CONFIG") is .Some(p) && !p.is_empty() { return .Some(p) }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() { return .Some("$xdg/bmux/config.toml") }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() { return .Some("$home/.config/bmux/config.toml") }
     .None
 }
 
@@ -261,8 +152,5 @@ pub fn BmuxConfig.load() -> BmuxConfig needs { std.sys.Env, std.sys.Fs } {
         .Ok(parent) => if parent.is_empty() { "themes" } else { "$parent/themes" }
         .Err(_) => ""
     }
-    match BmuxConfig.parse_toml_with_themes_dir(text, themes_dir) {
-        .Ok(cfg) => cfg
-        .Err(_) => BmuxConfig.defaults()
-    }
+    BmuxConfig.parse_toml_with_themes_dir(text, themes_dir).ok() ?? BmuxConfig.defaults()
 }

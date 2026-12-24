@@ -8,12 +8,7 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
             ("BMUX_PANE", "42"),
         ]
         let cmd = "printf 'pane=%s\\n\\033]7501;state=working:progress=60:app=agent\\033\\\\' \"$$BMUX_PANE\""
-        let p = PosixPty.spawn(cmd, "", 80u16, 24u16, extras) catch {
-            std.os.Errno { .. } => {
-                assert false
-                return
-            }
-        }
+        let p = PosixPty.spawn(cmd, "", 80u16, 24u16, extras)?
         defer p.kill_and_close()
 
         let term = vt.Terminal.new(24u64, 80u64)
@@ -21,30 +16,21 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
         let buf = std.bytes.Bytes.with_capacity(4096u64)
         let evs: Vec<vt.Event> = []
 
-        let ticks: u64 = 0u64
-        while ticks < 200u64 {
+        for _ in 0u64..200u64 {
             buf.clear()
-            let n = p.read_some(mut buf)
-            if n > 0u64 {
+            if p.read_some(mut buf) > 0u64 {
                 term.feed(buf.view_of())
                 evs.clear()
                 term.drain_events(mut evs)
-                let i: u64 = 0u64
-                while i < evs.len() {
-                    if evs[i] is .OscExt(ox) {
-                        if ox is .ProgramStatus { status, .. } {
-                            if status is .Report { state, fields } {
-                                let _ = tracker.apply_vt_report(42u64, state, fields.view_of())
-                            }
-                        }
+                for i in 0u64..evs.len() {
+                    if evs[i] is .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) {
+                        let _ = tracker.apply_vt_report(42u64, state, fields.view_of())
                     }
-                    i += 1u64
                 }
             }
             let _ = p.try_wait()
             if p.eof && p.exited { break }
             std.sys.Clock.sleep(std.time.millis(10i64))
-            ticks += 1u64
         }
 
         assert term.row_text(0u64).contains("pane=42")
