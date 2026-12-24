@@ -52,6 +52,66 @@ priv fn find_pane_view(panes: [PaneView], pane_id: u64) -> Option<u64> {
     .None
 }
 
+/// One visual row in the left sidebar, shared between `render_sidebar` and `hit_sidebar`.
+@derive(Copy, Eq, Show)
+pub enum SidebarRow {
+    Header,
+    HeaderSep,
+    Blank,
+    Workspace { ws_index: u64, ws_id: u64 },
+    PaneTitle { pane_index: u64, pane_id: u64 },
+    PaneMsg { pane_index: u64, pane_id: u64 },
+    PaneProgress { pane_index: u64, pane_id: u64, pct: u8 },
+    FooterSep,
+    FooterLine(u8),
+}
+
+/// Computes the exact ordered row layout of the left sidebar for height `main_h`,
+/// shared by both rendering (`render_sidebar`) and mouse hit-testing (`hit_sidebar`).
+pub fn build_sidebar_rows(frame: RenderFrame, main_h: u64) -> Vec<SidebarRow> {
+    let rows: Vec<SidebarRow> = Vec.with_capacity<SidebarRow>(main_h)
+    if main_h == 0u64 { return rows }
+    rows.push(.Header)
+    if rows.len() < main_h {
+        rows.push(.HeaderSep)
+    }
+
+    for wi in 0u64..frame.session.workspaces.len() {
+        if rows.len() >= main_h { break }
+        if wi > 0u64 {
+            if rows.len() + 1u64 >= main_h { break }
+            rows.push(.Blank)
+        }
+        let ws_id = frame.session.workspaces[wi].id
+        rows.push(.Workspace { ws_index: wi, ws_id })
+
+        for pi in 0u64..frame.session.panes.len() {
+            if rows.len() >= main_h { break }
+            if frame.session.panes[pi].workspace_id != ws_id { continue }
+            let p_id = frame.session.panes[pi].id
+            rows.push(.PaneTitle { pane_index: pi, pane_id: p_id })
+            if !frame.session.panes[pi].status.msg.is_empty() && rows.len() < main_h {
+                rows.push(.PaneMsg { pane_index: pi, pane_id: p_id })
+            }
+            if frame.session.panes[pi].status.progress is .Some(pct) && rows.len() < main_h {
+                rows.push(.PaneProgress { pane_index: pi, pane_id: p_id, pct: std.num.min(pct, 100u8) })
+            }
+        }
+    }
+
+    if main_h >= rows.len() + 4u64 {
+        let footer_top = main_h - 3u64
+        for _ in rows.len()..footer_top {
+            rows.push(.Blank)
+        }
+        rows.push(.FooterSep)
+        rows.push(.FooterLine(0u8))
+        rows.push(.FooterLine(1u8))
+    }
+
+    rows
+}
+
 priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
     let sb_w = frame.sidebar_width.to_u64()
     if sb_w == 0u64 || frame.rows < 2u16 { return }
@@ -64,56 +124,67 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
         terminal.vline(mut grid, sb_w, 0u64, main_h, .Single, terminal.style_fg_bg(theme.border_fg, theme.sidebar_sep_bg))
     }
 
-    // Header row
-    let hdr_st = terminal.style_full(theme.fg, theme.sidebar_header_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
-    terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, 1u64), hdr_st)
-    let _ = terminal.put_str_clipped(mut grid, 1u64, 0u64, if sb_w > 1u64 { sb_w - 1u64 } else { 0u64 }, "bmux:${frame.session.session_name}", hdr_st)
-
-    let row: u64 = 1u64
-    for wi in 0u64..frame.session.workspaces.len() {
-        if row >= main_h { break }
-        let ws = frame.session.workspaces[wi].clone()
-        let is_ws_active = frame.session.active_ws == .Some(ws.id)
-        let ws_bg = if is_ws_active { theme.sidebar_active_ws_bg } else { theme.sidebar_bg }
-        let ws_fg = if is_ws_active { theme.accent } else { theme.fg_dim }
-        let ws_st = terminal.style_full(ws_fg, ws_bg, terminal.Attr { bits: if is_ws_active { ui.tokens.ATTR_BOLD } else { 0u16 } })
-        terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), ws_st)
-        let marker = if is_ws_active { "*" } else { " " }
-        let _ = terminal.put_str_clipped(mut grid, 0u64, row, sb_w, "$marker${wi + 1u64} ${ws.name}", ws_st)
-        row += 1u64
-
-        for pi in 0u64..frame.session.panes.len() {
-            if row >= main_h { break }
-            if frame.session.panes[pi].workspace_id != ws.id { continue }
-            let p = frame.session.panes[pi].clone()
-            let is_p_active = frame.session.active_pane == .Some(p.id)
-            let p_bg = if is_p_active { theme.sidebar_active_pane_bg } else { theme.sidebar_bg }
-            let p_st = terminal.style_fg_bg(if is_p_active { theme.fg } else { theme.fg_dim }, p_bg)
-            terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), p_st)
-
-            let badge = compact_badge(p.status, spin_tick)
-            let badge_st = terminal.style_full(
-                state_color(theme, p.status.state),
-                p_bg,
-                terminal.Attr { bits: if p.status.needs_attention { ui.tokens.ATTR_BOLD } else { 0u16 } },
-            )
-            let pmark = if is_p_active { ">" } else { " " }
-            let left_txt = " $pmark p${p.id} ${pane_display_name(p)}"
-            let badge_w = badge.len()
-            let left_max = if sb_w > badge_w + 1u64 { sb_w - badge_w - 1u64 } else { sb_w }
-            let _ = terminal.put_str_clipped(mut grid, 0u64, row, left_max, left_txt, p_st)
-            if sb_w > badge_w {
-                let _ = terminal.put_str_clipped(mut grid, sb_w - badge_w, row, badge_w, badge, badge_st)
+    let rows = build_sidebar_rows(frame, main_h)
+    let sep_st = terminal.style_fg_bg(theme.border_fg, theme.sidebar_bg)
+    for row in 0u64..rows.len() {
+        match rows[row] {
+            .Header => {
+                let hdr_st = terminal.style_full(theme.fg, theme.sidebar_header_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), hdr_st)
+                let _ = terminal.put_str_clipped(mut grid, 1u64, row, if sb_w > 1u64 { sb_w - 1u64 } else { 0u64 }, "bmux:${frame.session.session_name}", hdr_st)
             }
-            row += 1u64
+            .HeaderSep | .FooterSep => {
+                terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
+            }
+            .Blank => ()
+            .Workspace { ws_index, ws_id } => {
+                let ws = frame.session.workspaces[ws_index].clone()
+                let is_ws_active = frame.session.active_ws == .Some(ws_id)
+                let ws_bg = if is_ws_active { theme.sidebar_active_ws_bg } else { theme.sidebar_bg }
+                let ws_fg = if is_ws_active { theme.accent } else { theme.fg_dim }
+                let ws_st = terminal.style_full(ws_fg, ws_bg, terminal.Attr { bits: if is_ws_active { ui.tokens.ATTR_BOLD } else { 0u16 } })
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), ws_st)
+                let marker = if is_ws_active { "*" } else { " " }
+                let _ = terminal.put_str_clipped(mut grid, 0u64, row, sb_w, "$marker${ws_index + 1u64} ${ws.name}", ws_st)
+            }
+            .PaneTitle { pane_index, pane_id } => {
+                let p = frame.session.panes[pane_index].clone()
+                let is_p_active = frame.session.active_pane == .Some(pane_id)
+                let p_bg = if is_p_active { theme.sidebar_active_pane_bg } else { theme.sidebar_bg }
+                let p_st = terminal.style_fg_bg(if is_p_active { theme.fg } else { theme.fg_dim }, p_bg)
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), p_st)
 
-            // Optional second line for status message when non-empty and room remains
-            if !p.status.msg.is_empty() && row < main_h {
+                let badge = compact_badge(p.status, spin_tick)
+                let badge_st = terminal.style_full(
+                    state_color(theme, p.status.state),
+                    p_bg,
+                    terminal.Attr { bits: if p.status.needs_attention { ui.tokens.ATTR_BOLD } else { 0u16 } },
+                )
+                let pmark = if is_p_active { ">" } else { " " }
+                let left_txt = " $pmark p${p.id} ${pane_display_name(p)}"
+                let badge_w = std.text.str_width(badge)
+                let left_max = if sb_w > badge_w + 1u64 { sb_w - badge_w - 1u64 } else { sb_w }
+                let _ = terminal.put_str_clipped(mut grid, 0u64, row, left_max, left_txt, p_st)
+                if sb_w > badge_w {
+                    let _ = terminal.put_str_clipped(mut grid, sb_w - badge_w, row, badge_w, badge, badge_st)
+                }
+            }
+            .PaneMsg { pane_index, pane_id } => {
+                let p = frame.session.panes[pane_index].clone()
+                let is_p_active = frame.session.active_pane == .Some(pane_id)
+                let p_bg = if is_p_active { theme.sidebar_active_pane_bg } else { theme.sidebar_bg }
                 let msg_st = terminal.style_fg_bg(theme.fg_dim, p_bg)
                 terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), msg_st)
                 let _ = terminal.put_str_clipped(mut grid, 3u64, row, if sb_w > 3u64 { sb_w - 3u64 } else { 0u64 }, p.status.msg, msg_st)
-                row += 1u64
             }
+            .PaneProgress { pane_index, pane_id, pct } => {
+                let is_p_active = frame.session.active_pane == .Some(pane_id)
+                let p_bg = if is_p_active { theme.sidebar_active_pane_bg } else { theme.sidebar_bg }
+                let prog_st = terminal.style_fg_bg(state_color(theme, frame.session.panes[pane_index].status.state), p_bg)
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), prog_st)
+                let _ = terminal.put_str_clipped(mut grid, 3u64, row, if sb_w > 3u64 { sb_w - 3u64 } else { 0u64 }, "$pct%", prog_st)
+            }
+            .FooterLine(_) => ()
         }
     }
 }

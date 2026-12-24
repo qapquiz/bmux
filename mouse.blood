@@ -365,30 +365,18 @@ pub fn MouseRouter.active_selection(m: MouseRouter) -> Option<PaneSelection> {
 
 priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
     if !frame.sidebar_visible || frame.sidebar_width == 0u16 { return .Noop }
-    if col >= frame.sidebar_width.to_u32() { return .Noop }
-    if frame.rows < 2u16 || row == 0u32 || row >= (frame.rows - 1u16).to_u32() {
-        return .Noop
+    if col >= frame.sidebar_width.to_u32() || frame.rows < 2u16 { return .Noop }
+    let main_h = (frame.rows - 1u16).to_u64()
+    let rows = build_sidebar_rows(frame, main_h)
+    let r = row.to_u64()
+    if r >= rows.len() { return .Noop }
+    match rows[r] {
+        .Workspace { ws_id, .. } => .FocusWorkspace(ws_id)
+        .PaneTitle { pane_id, .. } => .FocusPane(pane_id)
+        .PaneMsg { pane_id, .. } => .FocusPane(pane_id)
+        .PaneProgress { pane_id, .. } => .FocusPane(pane_id)
+        _ => .Noop
     }
-
-    let cur_row: u32 = 1u32
-    let main_h = (frame.rows - 1u16).to_u32()
-    for wi in 0u64..frame.session.workspaces.len() {
-        if cur_row >= main_h { break }
-        let ws_id = frame.session.workspaces[wi].id
-        if cur_row == row { return .FocusWorkspace(ws_id) }
-        cur_row += 1u32
-
-        for pi in 0u64..frame.session.panes.len() {
-            if cur_row >= main_h { break }
-            if frame.session.panes[pi].workspace_id != ws_id { continue }
-            let span: u32 = if frame.session.panes[pi].status.msg.is_empty() { 1u32 } else { 2u32 }
-            if row >= cur_row && row < cur_row + span {
-                return .FocusPane(frame.session.panes[pi].id)
-            }
-            cur_row += span
-        }
-    }
-    .Noop
 }
 
 priv fn hit_pane_frame(frame: RenderFrame, col: u32, row: u32) -> Option<(u64, Rect, u8, bool)> {

@@ -151,12 +151,15 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert row0.contains("[| 65%]")
 
     let row1 = grid_row_text(grid, 1u64)
-    assert row1.contains("*1 agents")
+    assert row1.contains("─")
     assert row1.contains("hello")
     assert row1.contains("ok 15/15")
 
     let row2 = grid_row_text(grid, 2u64)
-    assert row2.contains("p1 claude")
+    assert row2.contains("*1 agents")
+
+    let row3 = grid_row_text(grid, 3u64)
+    assert row3.contains("p1 claude")
 
     let status_row = grid_row_text(grid, 19u64)
     assert status_row.contains("bmux:dev")
