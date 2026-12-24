@@ -9,7 +9,12 @@ pub struct BmuxConfig {
     pub sidebar_width: u16,
     pub mouse: bool,
     pub shell: str,
+    /// Theme preset name (`"dark"`, `"light"`, `"ansi"`, `"tokyo-night"`, ..., `"auto"`, or custom).
     pub theme: str,
+    pub theme_dark: str,
+    pub theme_light: str,
+    pub palette_dark: ThemePalette,
+    pub palette_light: ThemePalette,
 }
 
 pub fn BmuxConfig.defaults() -> BmuxConfig {
@@ -20,6 +25,19 @@ pub fn BmuxConfig.defaults() -> BmuxConfig {
         mouse: true,
         shell: "",
         theme: "dark",
+        theme_dark: "dark",
+        theme_light: "light",
+        palette_dark: ThemePalette.dark(),
+        palette_light: ThemePalette.light(),
+    }
+}
+
+/// Resolves the active `ThemePalette` for the current host light/dark appearance.
+pub fn BmuxConfig.resolve_palette(cfg: BmuxConfig, host_is_light: bool) -> ThemePalette {
+    if cfg.theme == "auto" {
+        if host_is_light { cfg.palette_light } else { cfg.palette_dark }
+    } else {
+        cfg.palette_dark
     }
 }
 
@@ -78,14 +96,89 @@ priv fn apply_table(mut cfg: BmuxConfig, tbl: toml.Value) {
         cfg.shell = sh
     }
     if tbl.get_str("theme") is .Some(th) {
-        if th == "light" || th == "dark" {
-            cfg.theme = th
+        let trimmed = th.trim()
+        if !trimmed.is_empty() {
+            cfg.theme = trimmed
+        }
+    }
+    if tbl.get_str("theme_dark") is .Some(th) {
+        let trimmed = th.trim()
+        if !trimmed.is_empty() {
+            cfg.theme_dark = trimmed
+        }
+    }
+    if tbl.get_str("theme_light") is .Some(th) {
+        let trimmed = th.trim()
+        if !trimmed.is_empty() {
+            cfg.theme_light = trimmed
         }
     }
 }
 
+priv fn safe_theme_filename(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return false
+    }
+    true
+}
+
+priv fn load_theme_from_dir(themes_dir: str, name: str) -> Option<ThemePalette> needs { std.sys.Fs } {
+    if themes_dir.is_empty() || !safe_theme_filename(name) { return .None }
+    let file_path = "$themes_dir/$name.toml"
+    let raw = std.sys.Fs.read_text(file_path) catch {
+        std.sys.IoError { .. } => return .None
+        Malformed => return .None
+    }
+    match ThemePalette.parse_toml(raw) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+priv fn resolve_named_preset(name: str, fallback: ThemePalette) -> ThemePalette {
+    match ThemePalette.by_name(name) {
+        .Some(p) => p
+        .None => fallback
+    }
+}
+
+priv fn apply_theme_tables(mut cfg: BmuxConfig, doc: toml.Value) {
+    if doc.get_table("theme") is .Some(th_tbl) {
+        if th_tbl.get_str("name") is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() { cfg.theme = trimmed }
+        }
+        if th_tbl.get_str("dark") is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() { cfg.theme_dark = trimmed }
+        }
+        if th_tbl.get_str("light_theme") is .Some(n) {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() { cfg.theme_light = trimmed }
+        }
+    }
+
+    if cfg.theme == "auto" {
+        cfg.palette_dark = resolve_named_preset(cfg.theme_dark, ThemePalette.dark())
+        cfg.palette_light = resolve_named_preset(cfg.theme_light, ThemePalette.light())
+    } else {
+        let resolved = resolve_named_preset(cfg.theme, ThemePalette.dark())
+        cfg.palette_dark = resolved
+        cfg.palette_light = resolved
+    }
+
+    if doc.get_table("theme") is .Some(th_tbl) {
+        cfg.palette_dark.apply_toml_table(th_tbl)
+        cfg.palette_light.apply_toml_table(th_tbl)
+    }
+    if doc.get_table("colors") is .Some(col_tbl) {
+        cfg.palette_dark.apply_toml_table(col_tbl)
+        cfg.palette_light.apply_toml_table(col_tbl)
+    }
+}
+
 /// Parses a TOML configuration document, supporting both root-level keys and
-/// optional `[ui]`, `[keys]`, and `[shell]` tables.
+/// optional `[ui]`, `[keys]`, `[shell]`, `[theme]`, and `[colors]` tables.
 pub fn BmuxConfig.parse_toml(src: str) -> Result<BmuxConfig, str> {
     let doc = toml.parse(src) catch {
         toml.Error { .. } => return .Err("malformed TOML configuration")
@@ -100,6 +193,41 @@ pub fn BmuxConfig.parse_toml(src: str) -> Result<BmuxConfig, str> {
     }
     if doc.get_table("shell") is .Some(sh_tbl) {
         apply_table(mut cfg, sh_tbl)
+    }
+    apply_theme_tables(mut cfg, doc)
+    .Ok(move cfg)
+}
+
+/// Parses a TOML configuration document and resolves optional custom theme files
+/// from `<themes_dir>/<name>.toml` before applying inline `[theme]`/`[colors]` overrides.
+pub fn BmuxConfig.parse_toml_with_themes_dir(src: str, themes_dir: str) -> Result<BmuxConfig, str> needs { std.sys.Fs } {
+    let doc = toml.parse(src) catch {
+        toml.Error { .. } => return .Err("malformed TOML configuration")
+    }
+    let cfg = match BmuxConfig.parse_toml(src) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if cfg.theme == "auto" {
+        if load_theme_from_dir(themes_dir, cfg.theme_dark) is .Some(p) {
+            cfg.palette_dark = p
+        }
+        if load_theme_from_dir(themes_dir, cfg.theme_light) is .Some(p) {
+            cfg.palette_light = p
+        }
+    } else {
+        if load_theme_from_dir(themes_dir, cfg.theme) is .Some(p) {
+            cfg.palette_dark = p
+            cfg.palette_light = p
+        }
+    }
+    if doc.get_table("theme") is .Some(th_tbl) {
+        cfg.palette_dark.apply_toml_table(th_tbl)
+        cfg.palette_light.apply_toml_table(th_tbl)
+    }
+    if doc.get_table("colors") is .Some(col_tbl) {
+        cfg.palette_dark.apply_toml_table(col_tbl)
+        cfg.palette_light.apply_toml_table(col_tbl)
     }
     .Ok(move cfg)
 }
@@ -124,7 +252,11 @@ pub fn BmuxConfig.load() -> BmuxConfig needs { std.sys.Env, std.sys.Fs } {
         std.sys.IoError { .. } => return BmuxConfig.defaults()
         Malformed => return BmuxConfig.defaults()
     }
-    match BmuxConfig.parse_toml(text) {
+    let themes_dir = match (try std.path.parent(path)) {
+        .Ok(parent) => if parent.is_empty() { "themes" } else { "$parent/themes" }
+        .Err(_) => ""
+    }
+    match BmuxConfig.parse_toml_with_themes_dir(text, themes_dir) {
         .Ok(cfg) => cfg
         .Err(_) => BmuxConfig.defaults()
     }

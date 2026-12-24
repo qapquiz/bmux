@@ -44,3 +44,47 @@ test "BmuxConfig loads from MemFs and clamps sidebar width" {
         assert cfg.sidebar_width == 48u16 // clamped max
     }
 }
+
+test "BmuxConfig resolves auto theme, inline color overrides, and custom theme files" {
+    let auto_src = """
+theme = "auto"
+theme_dark = "tokyo-night"
+theme_light = "catppuccin-latte"
+
+[colors]
+accent = "#123456"
+"""
+    let cfg = match BmuxConfig.parse_toml(auto_src) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cfg.theme == "auto"
+    let dp = cfg.resolve_palette(false)
+    let lp = cfg.resolve_palette(true)
+    assert dp.sidebar_bg == ThemePalette.tokyo_night().sidebar_bg
+    assert lp.sidebar_bg == ThemePalette.catppuccin_latte().sidebar_bg
+    assert dp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
+    assert lp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
+
+    // Custom theme file under themes/<name>.toml + inline override on top.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg/themes")?
+        std.sys.write_text("/cfg/themes/sunset.toml", "base = \"dracula\"\nsidebar_bg = \"#221122\"\naccent = \"#ff8800\"\n")?
+        let csrc = "theme = \"sunset\"\n[colors]\ncopy_cursor_bg = \"#00ffcc\"\n"
+        let cfg2 = match BmuxConfig.parse_toml_with_themes_dir(csrc, "/cfg/themes") {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let p2 = cfg2.resolve_palette(false)
+        assert p2.sidebar_bg == terminal.rgb(0x22u8, 0x11u8, 0x22u8)
+        assert p2.accent == terminal.rgb(0xFFu8, 0x88u8, 0x00u8)
+        assert p2.copy_cursor_bg == terminal.rgb(0x00u8, 0xFFu8, 0xCCu8)
+        assert p2.status_bg == ThemePalette.dracula().status_bg
+    }
+}
