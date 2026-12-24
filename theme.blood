@@ -1,0 +1,669 @@
+/// Semantic color themes, built-in presets, hex/ANSI color parsing, and TOML override merging.
+namespace bmux
+
+/// Complete semantic UI palette for the `bmux` compositor (`render.blood`).
+@derive(Copy, Eq, Show)
+pub struct ThemePalette {
+    pub is_light: bool,
+    // Sidebar & borders
+    pub sidebar_bg: terminal.Color,
+    pub sidebar_header_bg: terminal.Color,
+    pub sidebar_active_ws_bg: terminal.Color,
+    pub sidebar_active_pane_bg: terminal.Color,
+    pub sidebar_sep_bg: terminal.Color,
+    pub border_fg: terminal.Color,
+    pub divider_fg: terminal.Color,
+    // Base text & primary accent
+    pub fg: terminal.Color,
+    pub fg_dim: terminal.Color,
+    pub accent: terminal.Color,
+    // Pane headers
+    pub pane_hdr_bg: terminal.Color,
+    pub pane_hdr_active_bg: terminal.Color,
+    pub pane_hdr_fg: terminal.Color,
+    pub pane_hdr_dim_fg: terminal.Color,
+    pub pane_hdr_blocked_bg: terminal.Color,
+    pub pane_hdr_error_bg: terminal.Color,
+    pub pane_hdr_copy_bg: terminal.Color,
+    pub pane_hdr_copy_fg: terminal.Color,
+    pub pane_hdr_copy_badge_fg: terminal.Color,
+    // Agent state badges (OSC 7501)
+    pub state_blocked: terminal.Color,
+    pub state_error: terminal.Color,
+    pub state_working: terminal.Color,
+    pub state_done: terminal.Color,
+    pub state_idle: terminal.Color,
+    // Selection & copy mode
+    pub selection_fg: terminal.Color,
+    pub selection_bg: terminal.Color,
+    pub copy_cursor_fg: terminal.Color,
+    pub copy_cursor_bg: terminal.Color,
+    pub copy_badge_bg: terminal.Color,
+    pub copy_sel_badge_bg: terminal.Color,
+    // Status bar
+    pub status_bg: terminal.Color,
+    pub status_fg: terminal.Color,
+    pub status_hi_fg: terminal.Color,
+    pub status_session_bg: terminal.Color,
+    pub badge_ink_fg: terminal.Color,
+    pub rename_badge_bg: terminal.Color,
+    pub flash_fg: terminal.Color,
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(a) = hex_nibble(hi) else { return .None }
+    let .Some(b) = hex_nibble(lo) else { return .None }
+    .Some((a << 4u8) | b)
+}
+
+priv fn ascii_lower_str(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? raw
+}
+
+/// Parses a theme color value: `"#RRGGBB"`, `"#RGB"`, `"default"`, `"ansi:0..15"`,
+/// `"palette:0..255"`, or standard ANSI names (`"red"`, `"bright-cyan"`, etc.).
+pub fn parse_theme_color(raw: str) -> Option<terminal.Color> {
+    let s = ascii_lower_str(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "default" || s == "none" {
+        return .Some(.Default)
+    }
+    if s.starts_with("#") {
+        if s.len() == 7u64 {
+            let .Some(r) = parse_hex_pair(s.byte(1u64), s.byte(2u64)) else { return .None }
+            let .Some(g) = parse_hex_pair(s.byte(3u64), s.byte(4u64)) else { return .None }
+            let .Some(b) = parse_hex_pair(s.byte(5u64), s.byte(6u64)) else { return .None }
+            return .Some(terminal.rgb(r, g, b))
+        }
+        if s.len() == 4u64 {
+            let .Some(r) = hex_nibble(s.byte(1u64)) else { return .None }
+            let .Some(g) = hex_nibble(s.byte(2u64)) else { return .None }
+            let .Some(b) = hex_nibble(s.byte(3u64)) else { return .None }
+            return .Some(terminal.rgb((r << 4u8) | r, (g << 4u8) | g, (b << 4u8) | b))
+        }
+        return .None
+    }
+    if s.starts_with("ansi:") && s.len() > 5u64 {
+        let idx = std.num.parse_u64(s[5u64..s.len()]) catch {
+            Malformed => return .None
+            std.Overflow => return .None
+        }
+        if idx <= 15u64 {
+            return .Some(terminal.ansi(idx.to_u8()))
+        }
+        return .None
+    }
+    if s.starts_with("palette:") && s.len() > 8u64 {
+        let idx = std.num.parse_u64(s[8u64..s.len()]) catch {
+            Malformed => return .None
+            std.Overflow => return .None
+        }
+        if idx <= 255u64 {
+            return .Some(if idx < 16u64 { terminal.ansi(idx.to_u8()) } else { terminal.palette(idx.to_u8()) })
+        }
+        return .None
+    }
+    if s == "black" { return .Some(terminal.ansi(0u8)) }
+    if s == "red" { return .Some(terminal.ansi(1u8)) }
+    if s == "green" { return .Some(terminal.ansi(2u8)) }
+    if s == "yellow" { return .Some(terminal.ansi(3u8)) }
+    if s == "blue" { return .Some(terminal.ansi(4u8)) }
+    if s == "magenta" { return .Some(terminal.ansi(5u8)) }
+    if s == "cyan" { return .Some(terminal.ansi(6u8)) }
+    if s == "white" { return .Some(terminal.ansi(7u8)) }
+    if s == "bright-black" || s == "gray" || s == "grey" { return .Some(terminal.ansi(8u8)) }
+    if s == "bright-red" { return .Some(terminal.ansi(9u8)) }
+    if s == "bright-green" { return .Some(terminal.ansi(10u8)) }
+    if s == "bright-yellow" { return .Some(terminal.ansi(11u8)) }
+    if s == "bright-blue" { return .Some(terminal.ansi(12u8)) }
+    if s == "bright-magenta" { return .Some(terminal.ansi(13u8)) }
+    if s == "bright-cyan" { return .Some(terminal.ansi(14u8)) }
+    if s == "bright-white" { return .Some(terminal.ansi(15u8)) }
+    .None
+}
+
+/// Default slate-navy dark theme.
+pub fn ThemePalette.dark() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(24u8, 31u8, 44u8),
+        sidebar_header_bg: terminal.rgb(32u8, 41u8, 59u8),
+        sidebar_active_ws_bg: terminal.rgb(35u8, 47u8, 69u8),
+        sidebar_active_pane_bg: terminal.rgb(31u8, 41u8, 59u8),
+        sidebar_sep_bg: terminal.rgb(21u8, 27u8, 38u8),
+        border_fg: terminal.rgb(48u8, 62u8, 86u8),
+        divider_fg: terminal.rgb(55u8, 70u8, 96u8),
+        fg: terminal.rgb(230u8, 238u8, 249u8),
+        fg_dim: terminal.rgb(142u8, 161u8, 188u8),
+        accent: terminal.rgb(122u8, 162u8, 247u8),
+        pane_hdr_bg: terminal.rgb(24u8, 31u8, 44u8),
+        pane_hdr_active_bg: terminal.rgb(34u8, 46u8, 68u8),
+        pane_hdr_fg: terminal.rgb(230u8, 238u8, 249u8),
+        pane_hdr_dim_fg: terminal.rgb(142u8, 161u8, 188u8),
+        pane_hdr_blocked_bg: terminal.rgb(66u8, 48u8, 20u8),
+        pane_hdr_error_bg: terminal.rgb(64u8, 26u8, 34u8),
+        pane_hdr_copy_bg: terminal.rgb(18u8, 72u8, 88u8),
+        pane_hdr_copy_fg: terminal.rgb(230u8, 249u8, 255u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(250u8, 204u8, 21u8),
+        state_blocked: terminal.rgb(240u8, 168u8, 48u8),
+        state_error: terminal.rgb(232u8, 93u8, 107u8),
+        state_working: terminal.rgb(75u8, 194u8, 197u8),
+        state_done: terminal.rgb(86u8, 194u8, 136u8),
+        state_idle: terminal.rgb(120u8, 138u8, 166u8),
+        selection_fg: terminal.rgb(245u8, 249u8, 255u8),
+        selection_bg: terminal.rgb(52u8, 96u8, 168u8),
+        copy_cursor_fg: terminal.rgb(15u8, 23u8, 42u8),
+        copy_cursor_bg: terminal.rgb(250u8, 204u8, 21u8),
+        copy_badge_bg: terminal.rgb(75u8, 194u8, 197u8),
+        copy_sel_badge_bg: terminal.rgb(250u8, 204u8, 21u8),
+        status_bg: terminal.rgb(17u8, 22u8, 32u8),
+        status_fg: terminal.rgb(142u8, 161u8, 188u8),
+        status_hi_fg: terminal.rgb(230u8, 238u8, 249u8),
+        status_session_bg: terminal.rgb(34u8, 46u8, 68u8),
+        badge_ink_fg: terminal.rgb(17u8, 22u8, 32u8),
+        rename_badge_bg: terminal.rgb(240u8, 168u8, 48u8),
+        flash_fg: terminal.rgb(86u8, 194u8, 136u8),
+    }
+}
+
+/// High-contrast daylight theme.
+pub fn ThemePalette.light() -> ThemePalette {
+    ThemePalette {
+        is_light: true,
+        sidebar_bg: terminal.rgb(241u8, 244u8, 249u8),
+        sidebar_header_bg: terminal.rgb(226u8, 232u8, 242u8),
+        sidebar_active_ws_bg: terminal.rgb(214u8, 226u8, 248u8),
+        sidebar_active_pane_bg: terminal.rgb(225u8, 233u8, 245u8),
+        sidebar_sep_bg: terminal.rgb(233u8, 238u8, 246u8),
+        border_fg: terminal.rgb(184u8, 196u8, 214u8),
+        divider_fg: terminal.rgb(174u8, 187u8, 208u8),
+        fg: terminal.rgb(24u8, 34u8, 52u8),
+        fg_dim: terminal.rgb(92u8, 108u8, 134u8),
+        accent: terminal.rgb(37u8, 99u8, 235u8),
+        pane_hdr_bg: terminal.rgb(235u8, 239u8, 246u8),
+        pane_hdr_active_bg: terminal.rgb(214u8, 226u8, 248u8),
+        pane_hdr_fg: terminal.rgb(20u8, 30u8, 48u8),
+        pane_hdr_dim_fg: terminal.rgb(92u8, 108u8, 134u8),
+        pane_hdr_blocked_bg: terminal.rgb(254u8, 236u8, 200u8),
+        pane_hdr_error_bg: terminal.rgb(252u8, 224u8, 228u8),
+        pane_hdr_copy_bg: terminal.rgb(14u8, 116u8, 144u8),
+        pane_hdr_copy_fg: terminal.rgb(255u8, 255u8, 255u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(254u8, 240u8, 138u8),
+        state_blocked: terminal.rgb(180u8, 105u8, 9u8),
+        state_error: terminal.rgb(190u8, 28u8, 54u8),
+        state_working: terminal.rgb(14u8, 116u8, 144u8),
+        state_done: terminal.rgb(21u8, 128u8, 61u8),
+        state_idle: terminal.rgb(100u8, 116u8, 139u8),
+        selection_fg: terminal.rgb(255u8, 255u8, 255u8),
+        selection_bg: terminal.rgb(37u8, 99u8, 235u8),
+        copy_cursor_fg: terminal.rgb(255u8, 255u8, 255u8),
+        copy_cursor_bg: terminal.rgb(202u8, 138u8, 4u8),
+        copy_badge_bg: terminal.rgb(14u8, 116u8, 144u8),
+        copy_sel_badge_bg: terminal.rgb(202u8, 138u8, 4u8),
+        status_bg: terminal.rgb(228u8, 234u8, 244u8),
+        status_fg: terminal.rgb(78u8, 94u8, 118u8),
+        status_hi_fg: terminal.rgb(20u8, 30u8, 48u8),
+        status_session_bg: terminal.rgb(203u8, 217u8, 240u8),
+        badge_ink_fg: terminal.rgb(255u8, 255u8, 255u8),
+        rename_badge_bg: terminal.rgb(194u8, 110u8, 12u8),
+        flash_fg: terminal.rgb(21u8, 128u8, 61u8),
+    }
+}
+
+/// Terminal-native ANSI palette that inherits the user's terminal emulator colorscheme.
+pub fn ThemePalette.ansi_native() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: .Default,
+        sidebar_header_bg: terminal.ansi(0u8),
+        sidebar_active_ws_bg: terminal.ansi(8u8),
+        sidebar_active_pane_bg: terminal.ansi(0u8),
+        sidebar_sep_bg: .Default,
+        border_fg: terminal.ansi(8u8),
+        divider_fg: terminal.ansi(8u8),
+        fg: .Default,
+        fg_dim: terminal.ansi(8u8),
+        accent: terminal.ansi(4u8),
+        pane_hdr_bg: .Default,
+        pane_hdr_active_bg: terminal.ansi(0u8),
+        pane_hdr_fg: terminal.ansi(15u8),
+        pane_hdr_dim_fg: terminal.ansi(8u8),
+        pane_hdr_blocked_bg: terminal.ansi(3u8),
+        pane_hdr_error_bg: terminal.ansi(1u8),
+        pane_hdr_copy_bg: terminal.ansi(6u8),
+        pane_hdr_copy_fg: terminal.ansi(0u8),
+        pane_hdr_copy_badge_fg: terminal.ansi(0u8),
+        state_blocked: terminal.ansi(3u8),
+        state_error: terminal.ansi(1u8),
+        state_working: terminal.ansi(6u8),
+        state_done: terminal.ansi(2u8),
+        state_idle: terminal.ansi(8u8),
+        selection_fg: terminal.ansi(15u8),
+        selection_bg: terminal.ansi(4u8),
+        copy_cursor_fg: terminal.ansi(0u8),
+        copy_cursor_bg: terminal.ansi(3u8),
+        copy_badge_bg: terminal.ansi(6u8),
+        copy_sel_badge_bg: terminal.ansi(3u8),
+        status_bg: terminal.ansi(0u8),
+        status_fg: terminal.ansi(7u8),
+        status_hi_fg: terminal.ansi(15u8),
+        status_session_bg: terminal.ansi(8u8),
+        badge_ink_fg: terminal.ansi(0u8),
+        rename_badge_bg: terminal.ansi(3u8),
+        flash_fg: terminal.ansi(2u8),
+    }
+}
+
+pub fn ThemePalette.tokyo_night() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(22u8, 22u8, 30u8),
+        sidebar_header_bg: terminal.rgb(26u8, 27u8, 38u8),
+        sidebar_active_ws_bg: terminal.rgb(40u8, 52u8, 87u8),
+        sidebar_active_pane_bg: terminal.rgb(36u8, 40u8, 59u8),
+        sidebar_sep_bg: terminal.rgb(22u8, 22u8, 30u8),
+        border_fg: terminal.rgb(59u8, 66u8, 97u8),
+        divider_fg: terminal.rgb(59u8, 66u8, 97u8),
+        fg: terminal.rgb(192u8, 202u8, 245u8),
+        fg_dim: terminal.rgb(120u8, 124u8, 153u8),
+        accent: terminal.rgb(122u8, 162u8, 247u8),
+        pane_hdr_bg: terminal.rgb(22u8, 22u8, 30u8),
+        pane_hdr_active_bg: terminal.rgb(41u8, 46u8, 66u8),
+        pane_hdr_fg: terminal.rgb(192u8, 202u8, 245u8),
+        pane_hdr_dim_fg: terminal.rgb(120u8, 124u8, 153u8),
+        pane_hdr_blocked_bg: terminal.rgb(66u8, 52u8, 28u8),
+        pane_hdr_error_bg: terminal.rgb(72u8, 32u8, 44u8),
+        pane_hdr_copy_bg: terminal.rgb(26u8, 76u8, 94u8),
+        pane_hdr_copy_fg: terminal.rgb(220u8, 245u8, 255u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(224u8, 175u8, 104u8),
+        state_blocked: terminal.rgb(224u8, 175u8, 104u8),
+        state_error: terminal.rgb(247u8, 118u8, 142u8),
+        state_working: terminal.rgb(125u8, 207u8, 255u8),
+        state_done: terminal.rgb(158u8, 206u8, 106u8),
+        state_idle: terminal.rgb(86u8, 95u8, 137u8),
+        selection_fg: terminal.rgb(230u8, 236u8, 255u8),
+        selection_bg: terminal.rgb(51u8, 70u8, 124u8),
+        copy_cursor_fg: terminal.rgb(22u8, 22u8, 30u8),
+        copy_cursor_bg: terminal.rgb(224u8, 175u8, 104u8),
+        copy_badge_bg: terminal.rgb(125u8, 207u8, 255u8),
+        copy_sel_badge_bg: terminal.rgb(224u8, 175u8, 104u8),
+        status_bg: terminal.rgb(22u8, 22u8, 30u8),
+        status_fg: terminal.rgb(169u8, 177u8, 214u8),
+        status_hi_fg: terminal.rgb(192u8, 202u8, 245u8),
+        status_session_bg: terminal.rgb(41u8, 46u8, 66u8),
+        badge_ink_fg: terminal.rgb(22u8, 22u8, 30u8),
+        rename_badge_bg: terminal.rgb(224u8, 175u8, 104u8),
+        flash_fg: terminal.rgb(158u8, 206u8, 106u8),
+    }
+}
+
+pub fn ThemePalette.catppuccin_mocha() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(24u8, 24u8, 37u8),
+        sidebar_header_bg: terminal.rgb(30u8, 30u8, 46u8),
+        sidebar_active_ws_bg: terminal.rgb(49u8, 50u8, 68u8),
+        sidebar_active_pane_bg: terminal.rgb(39u8, 40u8, 58u8),
+        sidebar_sep_bg: terminal.rgb(17u8, 17u8, 27u8),
+        border_fg: terminal.rgb(69u8, 71u8, 90u8),
+        divider_fg: terminal.rgb(69u8, 71u8, 90u8),
+        fg: terminal.rgb(205u8, 214u8, 244u8),
+        fg_dim: terminal.rgb(147u8, 153u8, 178u8),
+        accent: terminal.rgb(137u8, 180u8, 250u8),
+        pane_hdr_bg: terminal.rgb(24u8, 24u8, 37u8),
+        pane_hdr_active_bg: terminal.rgb(49u8, 50u8, 68u8),
+        pane_hdr_fg: terminal.rgb(205u8, 214u8, 244u8),
+        pane_hdr_dim_fg: terminal.rgb(147u8, 153u8, 178u8),
+        pane_hdr_blocked_bg: terminal.rgb(74u8, 62u8, 38u8),
+        pane_hdr_error_bg: terminal.rgb(76u8, 36u8, 48u8),
+        pane_hdr_copy_bg: terminal.rgb(30u8, 78u8, 86u8),
+        pane_hdr_copy_fg: terminal.rgb(225u8, 248u8, 250u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(249u8, 226u8, 175u8),
+        state_blocked: terminal.rgb(249u8, 226u8, 175u8),
+        state_error: terminal.rgb(243u8, 139u8, 168u8),
+        state_working: terminal.rgb(148u8, 226u8, 213u8),
+        state_done: terminal.rgb(166u8, 227u8, 161u8),
+        state_idle: terminal.rgb(108u8, 112u8, 134u8),
+        selection_fg: terminal.rgb(205u8, 214u8, 244u8),
+        selection_bg: terminal.rgb(69u8, 71u8, 110u8),
+        copy_cursor_fg: terminal.rgb(17u8, 17u8, 27u8),
+        copy_cursor_bg: terminal.rgb(249u8, 226u8, 175u8),
+        copy_badge_bg: terminal.rgb(148u8, 226u8, 213u8),
+        copy_sel_badge_bg: terminal.rgb(249u8, 226u8, 175u8),
+        status_bg: terminal.rgb(17u8, 17u8, 27u8),
+        status_fg: terminal.rgb(166u8, 173u8, 200u8),
+        status_hi_fg: terminal.rgb(205u8, 214u8, 244u8),
+        status_session_bg: terminal.rgb(49u8, 50u8, 68u8),
+        badge_ink_fg: terminal.rgb(17u8, 17u8, 27u8),
+        rename_badge_bg: terminal.rgb(250u8, 179u8, 135u8),
+        flash_fg: terminal.rgb(166u8, 227u8, 161u8),
+    }
+}
+
+pub fn ThemePalette.catppuccin_latte() -> ThemePalette {
+    ThemePalette {
+        is_light: true,
+        sidebar_bg: terminal.rgb(230u8, 233u8, 239u8),
+        sidebar_header_bg: terminal.rgb(220u8, 224u8, 232u8),
+        sidebar_active_ws_bg: terminal.rgb(204u8, 208u8, 218u8),
+        sidebar_active_pane_bg: terminal.rgb(214u8, 218u8, 228u8),
+        sidebar_sep_bg: terminal.rgb(220u8, 224u8, 232u8),
+        border_fg: terminal.rgb(172u8, 176u8, 190u8),
+        divider_fg: terminal.rgb(172u8, 176u8, 190u8),
+        fg: terminal.rgb(76u8, 79u8, 105u8),
+        fg_dim: terminal.rgb(108u8, 111u8, 133u8),
+        accent: terminal.rgb(30u8, 102u8, 245u8),
+        pane_hdr_bg: terminal.rgb(230u8, 233u8, 239u8),
+        pane_hdr_active_bg: terminal.rgb(204u8, 208u8, 218u8),
+        pane_hdr_fg: terminal.rgb(76u8, 79u8, 105u8),
+        pane_hdr_dim_fg: terminal.rgb(108u8, 111u8, 133u8),
+        pane_hdr_blocked_bg: terminal.rgb(249u8, 232u8, 200u8),
+        pane_hdr_error_bg: terminal.rgb(248u8, 216u8, 222u8),
+        pane_hdr_copy_bg: terminal.rgb(23u8, 146u8, 153u8),
+        pane_hdr_copy_fg: terminal.rgb(255u8, 255u8, 255u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(254u8, 243u8, 199u8),
+        state_blocked: terminal.rgb(223u8, 142u8, 29u8),
+        state_error: terminal.rgb(210u8, 15u8, 57u8),
+        state_working: terminal.rgb(23u8, 146u8, 153u8),
+        state_done: terminal.rgb(64u8, 160u8, 43u8),
+        state_idle: terminal.rgb(140u8, 143u8, 161u8),
+        selection_fg: terminal.rgb(255u8, 255u8, 255u8),
+        selection_bg: terminal.rgb(30u8, 102u8, 245u8),
+        copy_cursor_fg: terminal.rgb(255u8, 255u8, 255u8),
+        copy_cursor_bg: terminal.rgb(223u8, 142u8, 29u8),
+        copy_badge_bg: terminal.rgb(23u8, 146u8, 153u8),
+        copy_sel_badge_bg: terminal.rgb(223u8, 142u8, 29u8),
+        status_bg: terminal.rgb(220u8, 224u8, 232u8),
+        status_fg: terminal.rgb(108u8, 111u8, 133u8),
+        status_hi_fg: terminal.rgb(76u8, 79u8, 105u8),
+        status_session_bg: terminal.rgb(204u8, 208u8, 218u8),
+        badge_ink_fg: terminal.rgb(255u8, 255u8, 255u8),
+        rename_badge_bg: terminal.rgb(254u8, 100u8, 11u8),
+        flash_fg: terminal.rgb(64u8, 160u8, 43u8),
+    }
+}
+
+pub fn ThemePalette.gruvbox_dark() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(40u8, 40u8, 40u8),
+        sidebar_header_bg: terminal.rgb(50u8, 48u8, 47u8),
+        sidebar_active_ws_bg: terminal.rgb(60u8, 56u8, 54u8),
+        sidebar_active_pane_bg: terminal.rgb(56u8, 52u8, 50u8),
+        sidebar_sep_bg: terminal.rgb(29u8, 32u8, 33u8),
+        border_fg: terminal.rgb(80u8, 73u8, 69u8),
+        divider_fg: terminal.rgb(80u8, 73u8, 69u8),
+        fg: terminal.rgb(235u8, 219u8, 178u8),
+        fg_dim: terminal.rgb(168u8, 153u8, 132u8),
+        accent: terminal.rgb(131u8, 165u8, 152u8),
+        pane_hdr_bg: terminal.rgb(40u8, 40u8, 40u8),
+        pane_hdr_active_bg: terminal.rgb(60u8, 56u8, 54u8),
+        pane_hdr_fg: terminal.rgb(235u8, 219u8, 178u8),
+        pane_hdr_dim_fg: terminal.rgb(168u8, 153u8, 132u8),
+        pane_hdr_blocked_bg: terminal.rgb(86u8, 64u8, 24u8),
+        pane_hdr_error_bg: terminal.rgb(84u8, 32u8, 28u8),
+        pane_hdr_copy_bg: terminal.rgb(46u8, 86u8, 78u8),
+        pane_hdr_copy_fg: terminal.rgb(251u8, 241u8, 199u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(250u8, 189u8, 47u8),
+        state_blocked: terminal.rgb(250u8, 189u8, 47u8),
+        state_error: terminal.rgb(251u8, 73u8, 52u8),
+        state_working: terminal.rgb(142u8, 192u8, 124u8),
+        state_done: terminal.rgb(184u8, 187u8, 38u8),
+        state_idle: terminal.rgb(146u8, 131u8, 116u8),
+        selection_fg: terminal.rgb(251u8, 241u8, 199u8),
+        selection_bg: terminal.rgb(69u8, 133u8, 136u8),
+        copy_cursor_fg: terminal.rgb(29u8, 32u8, 33u8),
+        copy_cursor_bg: terminal.rgb(250u8, 189u8, 47u8),
+        copy_badge_bg: terminal.rgb(142u8, 192u8, 124u8),
+        copy_sel_badge_bg: terminal.rgb(250u8, 189u8, 47u8),
+        status_bg: terminal.rgb(29u8, 32u8, 33u8),
+        status_fg: terminal.rgb(168u8, 153u8, 132u8),
+        status_hi_fg: terminal.rgb(235u8, 219u8, 178u8),
+        status_session_bg: terminal.rgb(60u8, 56u8, 54u8),
+        badge_ink_fg: terminal.rgb(29u8, 32u8, 33u8),
+        rename_badge_bg: terminal.rgb(254u8, 128u8, 25u8),
+        flash_fg: terminal.rgb(184u8, 187u8, 38u8),
+    }
+}
+
+pub fn ThemePalette.nord() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(46u8, 52u8, 64u8),
+        sidebar_header_bg: terminal.rgb(59u8, 66u8, 82u8),
+        sidebar_active_ws_bg: terminal.rgb(67u8, 76u8, 94u8),
+        sidebar_active_pane_bg: terminal.rgb(59u8, 66u8, 82u8),
+        sidebar_sep_bg: terminal.rgb(36u8, 41u8, 51u8),
+        border_fg: terminal.rgb(76u8, 86u8, 106u8),
+        divider_fg: terminal.rgb(76u8, 86u8, 106u8),
+        fg: terminal.rgb(236u8, 239u8, 244u8),
+        fg_dim: terminal.rgb(216u8, 222u8, 233u8),
+        accent: terminal.rgb(136u8, 192u8, 208u8),
+        pane_hdr_bg: terminal.rgb(46u8, 52u8, 64u8),
+        pane_hdr_active_bg: terminal.rgb(67u8, 76u8, 94u8),
+        pane_hdr_fg: terminal.rgb(236u8, 239u8, 244u8),
+        pane_hdr_dim_fg: terminal.rgb(144u8, 156u8, 178u8),
+        pane_hdr_blocked_bg: terminal.rgb(86u8, 74u8, 46u8),
+        pane_hdr_error_bg: terminal.rgb(82u8, 40u8, 46u8),
+        pane_hdr_copy_bg: terminal.rgb(54u8, 92u8, 110u8),
+        pane_hdr_copy_fg: terminal.rgb(236u8, 239u8, 244u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(235u8, 203u8, 139u8),
+        state_blocked: terminal.rgb(235u8, 203u8, 139u8),
+        state_error: terminal.rgb(191u8, 97u8, 106u8),
+        state_working: terminal.rgb(136u8, 192u8, 208u8),
+        state_done: terminal.rgb(163u8, 190u8, 140u8),
+        state_idle: terminal.rgb(129u8, 142u8, 166u8),
+        selection_fg: terminal.rgb(236u8, 239u8, 244u8),
+        selection_bg: terminal.rgb(76u8, 106u8, 138u8),
+        copy_cursor_fg: terminal.rgb(46u8, 52u8, 64u8),
+        copy_cursor_bg: terminal.rgb(235u8, 203u8, 139u8),
+        copy_badge_bg: terminal.rgb(136u8, 192u8, 208u8),
+        copy_sel_badge_bg: terminal.rgb(235u8, 203u8, 139u8),
+        status_bg: terminal.rgb(36u8, 41u8, 51u8),
+        status_fg: terminal.rgb(180u8, 190u8, 208u8),
+        status_hi_fg: terminal.rgb(236u8, 239u8, 244u8),
+        status_session_bg: terminal.rgb(67u8, 76u8, 94u8),
+        badge_ink_fg: terminal.rgb(36u8, 41u8, 51u8),
+        rename_badge_bg: terminal.rgb(208u8, 135u8, 112u8),
+        flash_fg: terminal.rgb(163u8, 190u8, 140u8),
+    }
+}
+
+pub fn ThemePalette.dracula() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(33u8, 34u8, 44u8),
+        sidebar_header_bg: terminal.rgb(40u8, 42u8, 54u8),
+        sidebar_active_ws_bg: terminal.rgb(68u8, 71u8, 90u8),
+        sidebar_active_pane_bg: terminal.rgb(52u8, 55u8, 70u8),
+        sidebar_sep_bg: terminal.rgb(25u8, 26u8, 33u8),
+        border_fg: terminal.rgb(68u8, 71u8, 90u8),
+        divider_fg: terminal.rgb(68u8, 71u8, 90u8),
+        fg: terminal.rgb(248u8, 248u8, 242u8),
+        fg_dim: terminal.rgb(154u8, 162u8, 194u8),
+        accent: terminal.rgb(189u8, 147u8, 249u8),
+        pane_hdr_bg: terminal.rgb(33u8, 34u8, 44u8),
+        pane_hdr_active_bg: terminal.rgb(68u8, 71u8, 90u8),
+        pane_hdr_fg: terminal.rgb(248u8, 248u8, 242u8),
+        pane_hdr_dim_fg: terminal.rgb(154u8, 162u8, 194u8),
+        pane_hdr_blocked_bg: terminal.rgb(86u8, 68u8, 32u8),
+        pane_hdr_error_bg: terminal.rgb(86u8, 32u8, 40u8),
+        pane_hdr_copy_bg: terminal.rgb(34u8, 86u8, 102u8),
+        pane_hdr_copy_fg: terminal.rgb(248u8, 248u8, 242u8),
+        pane_hdr_copy_badge_fg: terminal.rgb(241u8, 250u8, 140u8),
+        state_blocked: terminal.rgb(255u8, 184u8, 108u8),
+        state_error: terminal.rgb(255u8, 85u8, 85u8),
+        state_working: terminal.rgb(139u8, 233u8, 253u8),
+        state_done: terminal.rgb(80u8, 250u8, 123u8),
+        state_idle: terminal.rgb(98u8, 114u8, 164u8),
+        selection_fg: terminal.rgb(248u8, 248u8, 242u8),
+        selection_bg: terminal.rgb(68u8, 71u8, 120u8),
+        copy_cursor_fg: terminal.rgb(33u8, 34u8, 44u8),
+        copy_cursor_bg: terminal.rgb(241u8, 250u8, 140u8),
+        copy_badge_bg: terminal.rgb(139u8, 233u8, 253u8),
+        copy_sel_badge_bg: terminal.rgb(241u8, 250u8, 140u8),
+        status_bg: terminal.rgb(25u8, 26u8, 33u8),
+        status_fg: terminal.rgb(154u8, 162u8, 194u8),
+        status_hi_fg: terminal.rgb(248u8, 248u8, 242u8),
+        status_session_bg: terminal.rgb(68u8, 71u8, 90u8),
+        badge_ink_fg: terminal.rgb(25u8, 26u8, 33u8),
+        rename_badge_bg: terminal.rgb(255u8, 184u8, 108u8),
+        flash_fg: terminal.rgb(80u8, 250u8, 123u8),
+    }
+}
+
+/// Ordered list of built-in preset names (used for `bmux theme list` and `Ctrl+b T` cycling).
+pub fn builtin_theme_names() -> Vec<str> {
+    [
+        "dark",
+        "light",
+        "ansi",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "catppuccin-latte",
+        "gruvbox-dark",
+        "nord",
+        "dracula",
+    ]
+}
+
+/// Looks up a built-in theme preset by name (case-insensitive, supports `_` or `-`).
+pub fn ThemePalette.by_name(raw_name: str) -> Option<ThemePalette> {
+    let name = ascii_lower_str(raw_name.trim())
+    if name == "dark" || name == "default" { return .Some(ThemePalette.dark()) }
+    if name == "light" { return .Some(ThemePalette.light()) }
+    if name == "ansi" || name == "terminal" { return .Some(ThemePalette.ansi_native()) }
+    if name == "tokyo-night" || name == "tokyo_night" || name == "tokyonight" {
+        return .Some(ThemePalette.tokyo_night())
+    }
+    if name == "catppuccin-mocha" || name == "catppuccin_mocha" || name == "catppuccin" {
+        return .Some(ThemePalette.catppuccin_mocha())
+    }
+    if name == "catppuccin-latte" || name == "catppuccin_latte" {
+        return .Some(ThemePalette.catppuccin_latte())
+    }
+    if name == "gruvbox-dark" || name == "gruvbox_dark" || name == "gruvbox" {
+        return .Some(ThemePalette.gruvbox_dark())
+    }
+    if name == "nord" { return .Some(ThemePalette.nord()) }
+    if name == "dracula" { return .Some(ThemePalette.dracula()) }
+    .None
+}
+
+/// Returns the next built-in preset name after `current` for interactive cycling (`Ctrl+b T`).
+pub fn next_builtin_theme(current: str) -> str {
+    let names = builtin_theme_names()
+    let cur = ascii_lower_str(current.trim())
+    let i: u64 = 0u64
+    let n = names.len()
+    while i < n {
+        if names[i] == cur {
+            let next_i = (i + 1u64) % n
+            return names[next_i].clone()
+        }
+        i += 1u64
+    }
+    names[0u64].clone()
+}
+
+priv fn override_color(tbl: toml.Value, key: str, current: terminal.Color) -> terminal.Color {
+    if tbl.get_str(key) is .Some(raw) {
+        if parse_theme_color(raw) is .Some(c) {
+            return c
+        }
+    }
+    current
+}
+
+/// Applies optional per-token color overrides (and optional `base` preset + `light` flag)
+/// from a TOML table (`[theme]` in `config.toml` or `~/.config/bmux/themes/<name>.toml`).
+pub fn ThemePalette.apply_toml_table(mut p: ThemePalette, tbl: toml.Value) {
+    if tbl.get_str("base") is .Some(base_name) {
+        if ThemePalette.by_name(base_name) is .Some(base_p) {
+            p = base_p
+        }
+    }
+    if tbl.get_bool("light") is .Some(v) {
+        p.is_light = v
+    }
+    if tbl.get_bool("is_light") is .Some(v) {
+        p.is_light = v
+    }
+    p.sidebar_bg = override_color(tbl, "sidebar_bg", p.sidebar_bg)
+    p.sidebar_header_bg = override_color(tbl, "sidebar_header_bg", p.sidebar_header_bg)
+    p.sidebar_active_ws_bg = override_color(tbl, "sidebar_active_ws_bg", p.sidebar_active_ws_bg)
+    p.sidebar_active_pane_bg = override_color(tbl, "sidebar_active_pane_bg", p.sidebar_active_pane_bg)
+    p.sidebar_sep_bg = override_color(tbl, "sidebar_sep_bg", p.sidebar_sep_bg)
+    p.border_fg = override_color(tbl, "border_fg", p.border_fg)
+    p.divider_fg = override_color(tbl, "divider_fg", p.divider_fg)
+    p.fg = override_color(tbl, "fg", p.fg)
+    p.fg_dim = override_color(tbl, "fg_dim", p.fg_dim)
+    p.accent = override_color(tbl, "accent", p.accent)
+    p.pane_hdr_bg = override_color(tbl, "pane_hdr_bg", p.pane_hdr_bg)
+    p.pane_hdr_active_bg = override_color(tbl, "pane_hdr_active_bg", p.pane_hdr_active_bg)
+    p.pane_hdr_fg = override_color(tbl, "pane_hdr_fg", p.pane_hdr_fg)
+    p.pane_hdr_dim_fg = override_color(tbl, "pane_hdr_dim_fg", p.pane_hdr_dim_fg)
+    p.pane_hdr_blocked_bg = override_color(tbl, "pane_hdr_blocked_bg", p.pane_hdr_blocked_bg)
+    p.pane_hdr_error_bg = override_color(tbl, "pane_hdr_error_bg", p.pane_hdr_error_bg)
+    p.pane_hdr_copy_bg = override_color(tbl, "pane_hdr_copy_bg", p.pane_hdr_copy_bg)
+    p.pane_hdr_copy_fg = override_color(tbl, "pane_hdr_copy_fg", p.pane_hdr_copy_fg)
+    p.pane_hdr_copy_badge_fg = override_color(tbl, "pane_hdr_copy_badge_fg", p.pane_hdr_copy_badge_fg)
+    p.state_blocked = override_color(tbl, "state_blocked", p.state_blocked)
+    p.state_error = override_color(tbl, "state_error", p.state_error)
+    p.state_working = override_color(tbl, "state_working", p.state_working)
+    p.state_done = override_color(tbl, "state_done", p.state_done)
+    p.state_idle = override_color(tbl, "state_idle", p.state_idle)
+    p.selection_fg = override_color(tbl, "selection_fg", p.selection_fg)
+    p.selection_bg = override_color(tbl, "selection_bg", p.selection_bg)
+    p.copy_cursor_fg = override_color(tbl, "copy_cursor_fg", p.copy_cursor_fg)
+    p.copy_cursor_bg = override_color(tbl, "copy_cursor_bg", p.copy_cursor_bg)
+    p.copy_badge_bg = override_color(tbl, "copy_badge_bg", p.copy_badge_bg)
+    p.copy_sel_badge_bg = override_color(tbl, "copy_sel_badge_bg", p.copy_sel_badge_bg)
+    p.status_bg = override_color(tbl, "status_bg", p.status_bg)
+    p.status_fg = override_color(tbl, "status_fg", p.status_fg)
+    p.status_hi_fg = override_color(tbl, "status_hi_fg", p.status_hi_fg)
+    p.status_session_bg = override_color(tbl, "status_session_bg", p.status_session_bg)
+    p.badge_ink_fg = override_color(tbl, "badge_ink_fg", p.badge_ink_fg)
+    p.rename_badge_bg = override_color(tbl, "rename_badge_bg", p.rename_badge_bg)
+    p.flash_fg = override_color(tbl, "flash_fg", p.flash_fg)
+}
+
+/// Parses a standalone theme TOML file (`~/.config/bmux/themes/<name>.toml`).
+pub fn ThemePalette.parse_toml(src: str) -> Result<ThemePalette, str> {
+    let doc = toml.parse(src) catch {
+        toml.Error { .. } => return .Err("malformed theme TOML")
+    }
+    let pal = ThemePalette.dark()
+    pal.apply_toml_table(doc)
+    if doc.get_table("theme") is .Some(t) {
+        pal.apply_toml_table(t)
+    }
+    if doc.get_table("colors") is .Some(c) {
+        pal.apply_toml_table(c)
+    }
+    .Ok(pal)
+}

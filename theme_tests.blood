@@ -1,0 +1,58 @@
+/// Unit tests for `theme.blood` color parsing, built-in presets, and TOML overrides.
+namespace bmux
+
+test "parse_theme_color handles hex, shorthand, default, ansi, palette, and names" {
+    assert parse_theme_color("#7aa2f7") == .Some(terminal.rgb(122u8, 162u8, 247u8))
+    assert parse_theme_color("#F0A") == .Some(terminal.rgb(255u8, 0u8, 170u8))
+    assert parse_theme_color("default") == .Some(.Default)
+    assert parse_theme_color("none") == .Some(.Default)
+    assert parse_theme_color("ansi:6") == .Some(terminal.ansi(6u8))
+    assert parse_theme_color("palette:208") == .Some(terminal.palette(208u8))
+    assert parse_theme_color("bright-cyan") == .Some(terminal.ansi(14u8))
+    assert parse_theme_color("#12345") is .None
+    assert parse_theme_color("#zzzzzz") is .None
+    assert parse_theme_color("ansi:99") is .None
+    assert parse_theme_color("") is .None
+}
+
+test "builtin theme presets resolve and cycle cleanly" {
+    let names = builtin_theme_names()
+    assert names.len() == 9u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        assert ThemePalette.by_name(names[i]) is .Some(_)
+        i += 1u64
+    }
+    assert ThemePalette.by_name("Tokyo-Night") == .Some(ThemePalette.tokyo_night())
+    assert ThemePalette.by_name("catppuccin_latte") == .Some(ThemePalette.catppuccin_latte())
+    assert ThemePalette.by_name("nonexistent") is .None
+
+    let light_p = ThemePalette.light()
+    assert light_p.is_light
+    assert !ThemePalette.dark().is_light
+    assert ThemePalette.catppuccin_latte().is_light
+
+    assert next_builtin_theme("dark") == "light"
+    assert next_builtin_theme("dracula") == "dark"
+}
+
+test "ThemePalette parses standalone TOML file with base preset and overrides" {
+    let src = """
+base = "nord"
+light = false
+accent = "#ff0088"
+selection_bg = "ansi:4"
+copy_cursor_bg = "#0f0"
+"""
+    let pal = match ThemePalette.parse_toml(src) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert pal.sidebar_bg == ThemePalette.nord().sidebar_bg
+    assert pal.accent == terminal.rgb(255u8, 0u8, 136u8)
+    assert pal.selection_bg == terminal.ansi(4u8)
+    assert pal.copy_cursor_bg == terminal.rgb(0u8, 255u8, 0u8)
+}
