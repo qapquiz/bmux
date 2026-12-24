@@ -145,10 +145,11 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
-    assert row0.contains("bmux:dev")
+    assert row0.contains("bmux")
+    assert row0.contains("dev · 2p")
     assert row0.contains("p1 claude")
-    assert row0.contains("[permission!]")
-    assert row0.contains("[| 65%]")
+    assert row0.contains("◆ perm")
+    assert row0.contains("⠋ 65%")
 
     let row1 = grid_row_text(grid, 1u64)
     assert row1.contains("─")
@@ -156,10 +157,33 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert row1.contains("ok 15/15")
 
     let row2 = grid_row_text(grid, 2u64)
-    assert row2.contains("*1 agents")
+    assert row2.contains("▾ 1 agents")
+    assert row2.contains("2p")
 
     let row3 = grid_row_text(grid, 3u64)
+    assert row3.contains("▎")
     assert row3.contains("p1 claude")
+    assert row3.contains("◆ perm")
+    assert terminal.cell_style(grid, 2u64, 3u64).bg == dark.pane_hdr_blocked_bg
+
+    let row4 = grid_row_text(grid, 4u64)
+    assert row4.contains("▎")
+    assert row4.contains("Approve deploy?")
+    assert terminal.cell_style(grid, 2u64, 4u64).bg == dark.pane_hdr_blocked_bg
+
+    let row5 = grid_row_text(grid, 5u64)
+    assert row5.contains("p2 blood")
+    assert row5.contains("⠋ 65%")
+
+    let row6 = grid_row_text(grid, 6u64)
+    assert row6.contains("━")
+    assert row6.contains("─")
+    assert row6.contains("65%")
+
+    // Pinned sidebar footer (rows 16..18 on 20-row grid)
+    assert grid_row_text(grid, 16u64).contains("─")
+    assert grid_row_text(grid, 17u64).contains("Alt+n attn")
+    assert grid_row_text(grid, 18u64).contains("^b [ copy")
 
     let status_row = grid_row_text(grid, 19u64)
     assert status_row.contains("bmux:dev")
@@ -218,4 +242,122 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert terminal.cell_style(grid, 0u64, 0u64).bg == light.sidebar_header_bg
     assert terminal.cell_style(grid, 0u64, 19u64).bg == light.status_session_bg
     assert terminal.cell_style(grid, 99u64, 19u64).bg == light.status_bg
+}
+
+test "sidebar renders background attention dot, spinner frames, badges, ellipsis truncation, and hides footer when tight" {
+    let frame = RenderFrame {
+        seq: 2u64,
+        cols: 80u16,
+        rows: 16u16,
+        sidebar_visible: true,
+        sidebar_width: 24u16,
+        session: SessionSnapshot {
+            session_name: "very-long-session-name",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .Some(3u64),
+            outer_osc7501: "",
+            workspaces: [
+                WorkspaceView { id: 1u64, name: "backend-services-main", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] },
+                WorkspaceView { id: 2u64, name: "deploy", active_pane: .Some(3u64), pane_ids: [3u64, 4u64] },
+            ],
+            panes: [
+                PaneView {
+                    id: 1u64, workspace_id: 1u64, title: "agent", cwd: "", command: "agent",
+                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
+                    status: PaneStatusSummary {
+                        pane_id: 1u64, state: .Working, kind: "", progress: .None,
+                        app: "super-long-agent-name", title: "", msg: "Running a very long migration task across shards",
+                        needs_attention: false, record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 2u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
+                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
+                    status: PaneStatusSummary {
+                        pane_id: 2u64, state: .Done, kind: "", progress: .None,
+                        app: "build", title: "", msg: "", needs_attention: true, record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 3u64, workspace_id: 2u64, title: "tf", cwd: "", command: "tf",
+                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
+                    status: PaneStatusSummary {
+                        pane_id: 3u64, state: .Error, kind: "", progress: .None,
+                        app: "terraform", title: "", msg: "", needs_attention: true, record_count: 1u64,
+                    },
+                },
+                PaneView {
+                    id: 4u64, workspace_id: 2u64, title: "auth", cwd: "", command: "auth",
+                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
+                    status: PaneStatusSummary {
+                        pane_id: 4u64, state: .Blocked, kind: "question", progress: .None,
+                        app: "codex", title: "", msg: "", needs_attention: true, record_count: 1u64,
+                    },
+                },
+            ],
+        },
+        dividers: [],
+        panes: [
+            WirePaneFrame {
+                pane_id: 1u64, rect: Rect.new(25u16, 0u16, 55u16, 15u16),
+                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
+                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
+            },
+        ],
+    }
+
+    let dark = ThemePalette.dark()
+    let grid = terminal.new_grid(80u64, 16u64)
+    let router = KeyRouter.with_prefix(98u8)
+    // spin_tick = 3 -> 4th braille frame "⠸"
+    render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, mut grid)
+
+    // Header truncates long session with ellipsis while preserving pane count.
+    let r0 = grid_row_text(grid, 0u64)
+    assert r0.contains("bmux")
+    assert r0.contains("…")
+    assert r0.contains("· 4p")
+
+    // Active workspace truncates long name with ellipsis.
+    let r2 = grid_row_text(grid, 2u64)
+    assert r2.contains("▾ 1 ")
+    assert r2.contains("…")
+
+    // Active working pane shows col-0 accent bar, 4th braille spinner frame, and truncated name + msg.
+    let r3 = grid_row_text(grid, 3u64)
+    assert r3.contains("▎")
+    assert r3.contains("⠸ run")
+    assert r3.contains("…")
+    assert terminal.cell_style(grid, 0u64, 3u64).fg == dark.accent
+
+    let r4 = grid_row_text(grid, 4u64)
+    assert r4.contains("▎")
+    assert r4.contains("…")
+
+    // Done pane badge.
+    assert grid_row_text(grid, 5u64).contains("✓ done")
+
+    // Row 6 is workspace breathing gap; Row 7 is background workspace with attention dot ◆.
+    let r7 = grid_row_text(grid, 7u64)
+    assert r7.contains("▸ 2 deploy")
+    assert r7.contains("◆")
+    assert r7.contains("2p")
+
+    // Error pane gets error tint + red accent bar + ✕ err; question pane gets ◆ ask.
+    let r8 = grid_row_text(grid, 8u64)
+    assert r8.contains("▎")
+    assert r8.contains("✕ err")
+    assert terminal.cell_style(grid, 2u64, 8u64).bg == dark.pane_hdr_error_bg
+    assert grid_row_text(grid, 9u64).contains("◆ ask")
+
+    // With 10 content rows and main_h = 15 (15 >= 10 + 4), footer still fits at rows 12..14.
+    assert grid_row_text(grid, 13u64).contains("Alt+n attn")
+
+    // Shrink height to 13 (main_h = 12 < 10 + 4) -> footer is cleanly omitted.
+    frame.rows = 13u16
+    render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, mut grid)
+    assert !grid_row_text(grid, 10u64).contains("Alt+n")
+    assert !grid_row_text(grid, 11u64).contains("^b [")
 }
