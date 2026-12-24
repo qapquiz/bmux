@@ -839,7 +839,7 @@ priv fn Daemon.handle_request(
                     }
                     let us_opt: Option<u32> = if us_key == 0u32 { .None } else { .Some(us_key) }
                     if to_vt_key_event(code, mods, kind, key, us_opt) is .Some(vt_ev) {
-                        let encoded = d.live_panes[lidx].term.encode_key(vt_ev, .Both)
+                        let encoded = encode_pane_key(d.live_panes[lidx].term, vt_ev)
                         if encoded.len() > 0u64 {
                             let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
                         }

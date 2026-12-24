@@ -148,3 +148,6 @@
   - Added `bmux --version` / `-V` / `version` (with `--json` support and CI version-sync check against `package.blood`).
   - Added Vim copy-mode motions in `mouse.blood` + `keymap.blood` + `attach.blood`: `w`/`e`/`b` (3-class word/punct/blank), `W`/`E`/`B` (whitespace WORDs), `^` (first non-blank), and `$` (last non-blank character on line, instead of far viewport edge), with cross-line wrapping and viewport-edge scrollback.
   - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E (`H^wwvey` → `"beta"`, `H$bv$y` → `"omega"`): **all passed**.
+- **2026-12-24 (`Ctrl+Enter` / raw LF newline fix for Windows Terminal + Claude Code):**
+  - Preserved raw `0x0A` (`\n`, sent by Windows Terminal for `Ctrl+Enter` and universal `Ctrl+J`) in `attach.blood` instead of letting `pkg/terminal` collapse `0x0A` into `KEY_ENTER` (`\r`), flushed `host.show(mut screen, 0u64)` immediately when `screen.modes.want != 0` so Kitty mode push isn't delayed, and added `encode_pane_key` in `keymap.blood` for legacy `Ctrl+Enter` → `\n` and `modifyOtherKeys=1` modified Enter.
+  - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E across `none`/`mok1`/`mok2`/`kitty` child modes: **all passed**.

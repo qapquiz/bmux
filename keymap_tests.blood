@@ -43,7 +43,7 @@ test "direct Alt shortcuts route attention, sidebar, workspaces, and directional
 
 priv fn km_enc(t: vt.Terminal, code: u32, mods: u8, kind: u8, key: u32) -> str {
     match to_vt_key_event(code, mods, kind, key, .None) {
-        .Some(ev) => t.encode_key(ev, .Both).to_str() ?? ""
+        .Some(ev) => encode_pane_key(t, ev).to_str() ?? ""
         .None => ""
     }
 }
@@ -62,6 +62,7 @@ test "normal keys, Ctrl chords, arrows, modified Enter, and Kitty protocol encod
     assert km_enc(t, 65u32, terminal.MOD_SHIFT, terminal.KEY_PRESS, 97u32) == "A"
     assert km_enc(t, 99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, 99u32) == "\x03"
     assert km_enc(t, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 13u32) == "\r"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS, 13u32) == "\n"
     assert km_enc(t, terminal.KEY_UP, 0u8, terminal.KEY_PRESS, 0u32) == "\x1b[A"
     assert km_enc(t, terminal.KEY_RIGHT, terminal.MOD_CTRL, terminal.KEY_PRESS, 0u32) == "\x1b[1;5C"
     assert km_enc(t, 97u32, 0u8, terminal.KEY_RELEASE, 97u32) == ""
@@ -71,7 +72,10 @@ test "normal keys, Ctrl chords, arrows, modified Enter, and Kitty protocol encod
     assert km_enc(t, terminal.KEY_UP, 0u8, terminal.KEY_PRESS, 0u32) == "\x1bOA"
     t.feed(b"\x1b[?1l")
 
-    // xterm modifyOtherKeys level 2 (CSI > 4 ; 2 m) -> Ctrl+Enter and Shift+Enter disambiguated
+    // xterm modifyOtherKeys level 1 (CSI > 4 ; 1 m) and level 2 (CSI > 4 ; 2 m)
+    t.feed(b"\x1b[>4;1m")
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS, 13u32) == "\x1b[27;5;13~"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_SHIFT, terminal.KEY_PRESS, 13u32) == "\x1b[27;2;13~"
     t.feed(b"\x1b[>4;2m")
     assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS, 13u32) == "\x1b[27;5;13~"
     assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_SHIFT, terminal.KEY_PRESS, 13u32) == "\x1b[27;2;13~"
