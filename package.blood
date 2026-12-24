@@ -1,6 +1,6 @@
 Package {
     name: "bmux"
-    version: "0.0.4"
+    version: "0.0.5"
     entry: "bmux.main"
     ffi: Ffi {
         symbols: [
