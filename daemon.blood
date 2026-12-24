@@ -16,6 +16,53 @@ priv fn make_client_tag(client_id: u64) -> u64 {
     (TAG_KIND_CLIENT << TAG_KIND_SHIFT) | (client_id & TAG_ID_MASK)
 }
 
+priv fn vt_mouse_button(button: u8) -> vt.MouseButton {
+    if button == 0u8 {
+        .Left
+    } else if button == 1u8 {
+        .Middle
+    } else if button == 2u8 {
+        .Right
+    } else if button == 3u8 {
+        .None
+    } else {
+        .Extra(button - 4u8)
+    }
+}
+
+priv fn to_vt_mouse_event(kind: u8, button: u8, col: u32, row: u32, mods: u8) -> Option<vt.MouseEvent> {
+    let km = vt.KeyMods.from_ui_bits(mods)
+    let c = col.to_u64()
+    let r = row.to_u64()
+    let px = col * 8u32 + 4u32
+    let py = row * 16u32 + 8u32
+    if kind == terminal.MOUSE_SCROLL_UP {
+        return .Some(vt.MouseEvent { button: .WheelUp, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN {
+        return .Some(vt.MouseEvent { button: .WheelDown, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_SCROLL_LEFT {
+        return .Some(vt.MouseEvent { button: .WheelLeft, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_SCROLL_RIGHT {
+        return .Some(vt.MouseEvent { button: .WheelRight, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_PRESS {
+        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Release, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_DRAG {
+        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Move, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    if kind == terminal.MOUSE_MOVE {
+        return .Some(vt.MouseEvent { button: .None, action: .Move, mods: km, col: c, row: r, px_x: px, px_y: py })
+    }
+    .None
+}
+
 priv struct LivePane {
     pub id: u64,
     pub pty: PosixPty,
@@ -448,6 +495,15 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         ri += 1u64
     }
 
+    let mouse_tracking: u8 = match pane.term.modes.mouse_tracking {
+        .None => 0u8
+        .X10 => 1u8
+        .Normal => 2u8
+        .Button => 3u8
+        .Any => 4u8
+    }
+    let alt_screen = pane.term.modes.screen is .Alternate
+
     WirePaneFrame {
         pane_id: pane.id,
         rect,
@@ -456,6 +512,8 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         cursor_col,
         scrollback_len: snap.scroll.scrollback_len,
         scroll_offset: snap.scroll.viewport_offset,
+        mouse_tracking,
+        alt_screen,
         rows: wire_rows,
     }
 }
@@ -812,6 +870,10 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
                 return
             }
+            if d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                d.live_panes[lidx].term.scroll(.Bottom)
+                d.dirty_state = true
+            }
             if !data.is_empty() {
                 let bytes = std.bytes.of_str(data)
                 let _ = d.live_panes[lidx].pty.write_bytes(bytes.view_of())
@@ -896,6 +958,55 @@ priv fn Daemon.handle_request(
             }
             d.live_panes[lidx].term.scroll(target)
             d.reply_or_mark_dirty(client_idx, .Ok)
+        }
+        .PaneMouse { pane_id, focus, kind, button, col, row, mods } => {
+            let focus_changed = false
+            if focus {
+                let prev_active = d.model.active_pane_id()
+                if d.model.focus_pane(pane_id) {
+                    if prev_active != .Some(pane_id) {
+                        focus_changed = true
+                    }
+                }
+            }
+            let .Some(lidx) = d.find_live_pane(pane_id) else {
+                if focus_changed {
+                    d.reply_or_mark_dirty(client_idx, .Ok)
+                } else if !d.clients[client_idx].attached {
+                    d.queue_response(client_idx, .Error { message: "pane $pane_id has no live terminal" })
+                }
+                return
+            }
+
+            let is_vwheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+            if is_vwheel && d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
+                d.live_panes[lidx].term.scroll(.Delta(delta))
+                d.reply_or_mark_dirty(client_idx, .Ok)
+                return
+            }
+
+            let forwarded = false
+            if to_vt_mouse_event(kind, button, col, row, mods) is .Some(vt_ev) {
+                let encoded = d.live_panes[lidx].term.encode_mouse(vt_ev)
+                if encoded.len() > 0u64 {
+                    let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                    forwarded = true
+                }
+            }
+
+            if !forwarded && is_vwheel && (d.live_panes[lidx].term.modes.screen is .Primary) {
+                let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
+                d.live_panes[lidx].term.scroll(.Delta(delta))
+                d.reply_or_mark_dirty(client_idx, .Ok)
+                return
+            }
+
+            if focus_changed {
+                d.reply_or_mark_dirty(client_idx, .Ok)
+            } else if !d.clients[client_idx].attached {
+                d.queue_response(client_idx, .Ok)
+            }
         }
         .SearchPane { pane_id, query } => {
             let pid = match d.resolve_pane_target(pane_id) {

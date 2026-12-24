@@ -236,9 +236,9 @@ pub fn run_attach(
                         continue
                     }
 
-                    if ev is .Mouse { kind, button, col, row, .. } {
+                    if ev is .Mouse { kind, button, col, row, mods, .. } {
                         if latest_frame is .Some(f) {
-                            match mouse_router.handle(f, kind, button, col, row) {
+                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode) {
                                 .Noop => ()
                                 .FocusWorkspace(ws_id) => {
                                     let _ = send_req_nonblock(sock_fd, .FocusWorkspace { ws_id })
@@ -248,6 +248,17 @@ pub fn run_attach(
                                 }
                                 .ScrollPane { pane_id, delta } => {
                                     let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(pane_id), mode: "delta", delta })
+                                }
+                                .PaneMouse { pane_id, focus, kind: mk, button: mb, col: mc, row: mr, mods: mm } => {
+                                    let _ = send_req_nonblock(sock_fd, .PaneMouse {
+                                        pane_id,
+                                        focus,
+                                        kind: mk,
+                                        button: mb,
+                                        col: mc,
+                                        row: mr,
+                                        mods: mm,
+                                    })
                                 }
                                 .ResizePane { pane_id, axis, delta_permille } => {
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id, axis: split_axis_str(axis), delta_permille })

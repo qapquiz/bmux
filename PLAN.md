@@ -113,3 +113,6 @@
   - `blood lint`: zero warnings across all `bmux` source modules
   - `blood build -o ./bmux`: `ok: built bmux.main -> ./bmux`
   - Live interactive PTY E2E (`e2e_m3.py` custom TOML `ctrl-a` prefix, `Ctrl+a ,` inline rename, `Ctrl+a [` copy mode + scrollback + OSC 52 yank, SGR mouse focus, multi-client `110x28`+`80x20` viewport negotiation & restore, plus full M2 & M1 regression suites): **all passed**.
+- **2026-12-24 (Child-pane mouse & alt-screen wheel forwarding):**
+  - Added `WirePaneFrame.mouse_tracking` / `alt_screen` and `IpcRequest.PaneMouse` so `bmux` forwards mouse wheel and pointer events (with pane-inner-local coordinates) to mouse-tracking / alternate-screen TUI apps (e.g., Claude Code, vim, htop, less) via `vt.Terminal.encode_mouse`, while keeping `Shift+wheel` and `Ctrl+b [` copy mode bound to `bmux` scrollback.
+  - `blood check`, `blood test` (`28 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (SGR mouse wheel/click forwarding + alt-screen arrow fallback): **all passed**.

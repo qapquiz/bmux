@@ -7,6 +7,15 @@ pub enum MouseAction {
     FocusWorkspace(u64),
     FocusPane(u64),
     ScrollPane { pane_id: u64, delta: i64 },
+    PaneMouse {
+        pane_id: u64,
+        focus: bool,
+        kind: u8,
+        button: u8,
+        col: u32,
+        row: u32,
+        mods: u8,
+    },
     ResizePane { pane_id: u64, axis: SplitAxis, delta_permille: i32 },
 }
 
@@ -69,19 +78,54 @@ priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
     .Noop
 }
 
-priv fn hit_pane_at(frame: RenderFrame, col: u32, row: u32) -> Option<u64> {
+priv fn hit_pane_frame(frame: RenderFrame, col: u32, row: u32) -> Option<(u64, Rect, u8, bool)> {
     let i: u64 = 0u64
     let n = frame.panes.len()
     while i < n {
-        let r = frame.panes[i].rect
+        let p = frame.panes[i]
+        let r = p.rect
         let x0 = r.x.to_u32()
         let y0 = r.y.to_u32()
         if col >= x0 && col < x0 + r.w.to_u32() && row >= y0 && row < y0 + r.h.to_u32() {
-            return .Some(frame.panes[i].pane_id)
+            return .Some((p.pane_id, r, p.mouse_tracking, p.alt_screen))
         }
         i += 1u64
     }
     .None
+}
+
+priv fn hit_pane_at(frame: RenderFrame, col: u32, row: u32) -> Option<u64> {
+    match hit_pane_frame(frame, col, row) {
+        .Some((pid, _, _, _)) => .Some(pid)
+        .None => .None
+    }
+}
+
+priv fn local_pane_coords(rect: Rect, col: u32, row: u32) -> (u32, u32, bool) {
+    let inner = pane_inner_rect(rect)
+    if inner.w == 0u16 || inner.h == 0u16 {
+        return (0u32, 0u32, false)
+    }
+    let ix = inner.x.to_u32()
+    let iy = inner.y.to_u32()
+    let iw = inner.w.to_u32()
+    let ih = inner.h.to_u32()
+    let in_inner = col >= ix && col < ix + iw && row >= iy && row < iy + ih
+    let lcol = if col <= ix {
+        0u32
+    } else if col >= ix + iw {
+        iw - 1u32
+    } else {
+        col - ix
+    }
+    let lrow = if row <= iy {
+        0u32
+    } else if row >= iy + ih {
+        ih - 1u32
+    } else {
+        row - iy
+    }
+    (lcol, lrow, in_inner)
 }
 
 priv fn hit_divider(frame: RenderFrame, col: u32, row: u32) -> Option<(SplitAxis, u64)> {
@@ -118,6 +162,14 @@ priv fn hit_divider(frame: RenderFrame, col: u32, row: u32) -> Option<(SplitAxis
 }
 
 /// Processes a `terminal.Event.Mouse` against the latest `RenderFrame`.
+///
+/// Forwarding precedence:
+/// 1. Active divider drag / sidebar clicks / divider presses are always owned by `bmux`.
+/// 2. In `copy_mode` or while holding `Shift`, wheel events scroll `bmux` scrollback directly.
+/// 3. When a hovered pane has child mouse tracking enabled or is on its alternate screen,
+///    wheel and pointer events inside the pane content area are forwarded to the child PTY
+///    as `MouseAction.PaneMouse` with 0-based pane-local cell coordinates.
+/// 4. Otherwise, wheel up/down scrolls `bmux`'s primary scrollback and left click focuses the pane.
 pub fn MouseRouter.handle(
     mut m: MouseRouter,
     frame: RenderFrame,
@@ -125,47 +177,67 @@ pub fn MouseRouter.handle(
     button: u8,
     col: u32,
     row: u32,
+    mods: u8,
+    copy_mode: bool,
 ) -> MouseAction {
-    if kind == terminal.MOUSE_RELEASE {
-        m.dragging = false
-        return .Noop
-    }
-
-    if kind == terminal.MOUSE_DRAG && m.dragging {
-        let (sb_w, stage) = compute_workspace_area(frame.cols, frame.rows, frame.sidebar_visible)
-        let _ = sb_w
-        match m.drag_axis {
-            .Horizontal => {
-                let dcol = col.to_i64() - m.last_col.to_i64()
-                if dcol == 0i64 || stage.w == 0u16 { return .Noop }
-                m.last_col = col
-                m.last_row = row
-                let permille = ((dcol * 1000i64) / stage.w.to_i64()).to_i32()
-                if permille == 0i32 { return .Noop }
-                return .ResizePane { pane_id: m.drag_pane, axis: .Horizontal, delta_permille: permille }
-            }
-            .Vertical => {
-                let drow = row.to_i64() - m.last_row.to_i64()
-                if drow == 0i64 || stage.h == 0u16 { return .Noop }
-                m.last_col = col
-                m.last_row = row
-                let permille = ((drow * 1000i64) / stage.h.to_i64()).to_i32()
-                if permille == 0i32 { return .Noop }
-                return .ResizePane { pane_id: m.drag_pane, axis: .Vertical, delta_permille: permille }
-            }
+    if m.dragging {
+        if kind == terminal.MOUSE_RELEASE {
+            m.dragging = false
+            return .Noop
         }
-    }
-
-    if kind == terminal.MOUSE_SCROLL_UP {
-        if hit_pane_at(frame, col, row) is .Some(pid) {
-            return .ScrollPane { pane_id: pid, delta: 3i64 }
+        if kind == terminal.MOUSE_DRAG {
+            let (sb_w, stage) = compute_workspace_area(frame.cols, frame.rows, frame.sidebar_visible)
+            let _ = sb_w
+            match m.drag_axis {
+                .Horizontal => {
+                    let dcol = col.to_i64() - m.last_col.to_i64()
+                    if dcol == 0i64 || stage.w == 0u16 { return .Noop }
+                    m.last_col = col
+                    m.last_row = row
+                    let permille = ((dcol * 1000i64) / stage.w.to_i64()).to_i32()
+                    if permille == 0i32 { return .Noop }
+                    return .ResizePane { pane_id: m.drag_pane, axis: .Horizontal, delta_permille: permille }
+                }
+                .Vertical => {
+                    let drow = row.to_i64() - m.last_row.to_i64()
+                    if drow == 0i64 || stage.h == 0u16 { return .Noop }
+                    m.last_col = col
+                    m.last_row = row
+                    let permille = ((drow * 1000i64) / stage.h.to_i64()).to_i32()
+                    if permille == 0i32 { return .Noop }
+                    return .ResizePane { pane_id: m.drag_pane, axis: .Vertical, delta_permille: permille }
+                }
+            }
         }
         return .Noop
     }
 
-    if kind == terminal.MOUSE_SCROLL_DOWN {
-        if hit_pane_at(frame, col, row) is .Some(pid) {
-            return .ScrollPane { pane_id: pid, delta: -3i64 }
+    let shift_held = (mods & terminal.MOD_SHIFT) != 0u8
+
+    if kind == terminal.MOUSE_SCROLL_UP
+        || kind == terminal.MOUSE_SCROLL_DOWN
+        || kind == terminal.MOUSE_SCROLL_LEFT
+        || kind == terminal.MOUSE_SCROLL_RIGHT
+    {
+        if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, alt_screen)) {
+            if !copy_mode && !shift_held && (tracking > 0u8 || alt_screen) {
+                let (lcol, lrow, _) = local_pane_coords(rect, col, row)
+                return .PaneMouse {
+                    pane_id: pid,
+                    focus: false,
+                    kind,
+                    button,
+                    col: lcol,
+                    row: lrow,
+                    mods,
+                }
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                return .ScrollPane { pane_id: pid, delta: 3i64 }
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                return .ScrollPane { pane_id: pid, delta: -3i64 }
+            }
         }
         return .Noop
     }
@@ -183,8 +255,53 @@ pub fn MouseRouter.handle(
             m.last_row = row
             return .Noop
         }
-        if hit_pane_at(frame, col, row) is .Some(pid) {
+        if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, _)) {
+            let (lcol, lrow, in_inner) = local_pane_coords(rect, col, row)
+            if !copy_mode && !shift_held && in_inner && tracking > 0u8 {
+                return .PaneMouse {
+                    pane_id: pid,
+                    focus: true,
+                    kind,
+                    button,
+                    col: lcol,
+                    row: lrow,
+                    mods,
+                }
+            }
             return .FocusPane(pid)
+        }
+        return .Noop
+    }
+
+    if copy_mode || shift_held {
+        return .Noop
+    }
+
+    if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, _)) {
+        if tracking == 0u8 { return .Noop }
+        let (lcol, lrow, in_inner) = local_pane_coords(rect, col, row)
+        if !in_inner { return .Noop }
+        let allow = if kind == terminal.MOUSE_PRESS {
+            tracking >= 1u8
+        } else if kind == terminal.MOUSE_RELEASE {
+            tracking >= 2u8
+        } else if kind == terminal.MOUSE_DRAG {
+            tracking >= 3u8
+        } else if kind == terminal.MOUSE_MOVE {
+            tracking >= 4u8
+        } else {
+            false
+        }
+        if allow {
+            return .PaneMouse {
+                pane_id: pid,
+                focus: false,
+                kind,
+                button,
+                col: lcol,
+                row: lrow,
+                mods,
+            }
         }
     }
 

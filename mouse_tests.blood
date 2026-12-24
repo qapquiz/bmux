@@ -69,28 +69,80 @@ test "mouse clicks focus sidebar workspaces, panes, and split panes" {
     let f = mouse_test_frame()
 
     // Row 1 = ws 1, Row 2 = pane 1, Row 3 = pane 1 msg ("Approve?"), Row 4 = pane 2, Row 5 = ws 2
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 1u32) == .FocusWorkspace(1u64)
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 2u32) == .FocusPane(1u64)
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 3u32) == .FocusPane(1u64)
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 4u32) == .FocusPane(2u64)
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 5u32) == .FocusWorkspace(2u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 1u32, 0u8, false) == .FocusWorkspace(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 2u32, 0u8, false) == .FocusPane(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 3u32, 0u8, false) == .FocusPane(1u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 4u32, 0u8, false) == .FocusPane(2u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 5u32, 0u8, false) == .FocusWorkspace(2u64)
 
     // Click inside right split pane (x=70, y=5)
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 70u32, 5u32) == .FocusPane(2u64)
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 70u32, 5u32, 0u8, false) == .FocusPane(2u64)
 }
 
 test "mouse wheel scrolls hovered pane and divider drag emits resize" {
     let m = MouseRouter.new()
     let f = mouse_test_frame()
 
-    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32) == .ScrollPane { pane_id: 1u64, delta: 3i64 }
-    assert m.handle(f, terminal.MOUSE_SCROLL_DOWN, 0u8, 70u32, 5u32) == .ScrollPane { pane_id: 2u64, delta: -3i64 }
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32, 0u8, false) == .ScrollPane { pane_id: 1u64, delta: 3i64 }
+    assert m.handle(f, terminal.MOUSE_SCROLL_DOWN, 0u8, 70u32, 5u32, 0u8, false) == .ScrollPane { pane_id: 2u64, delta: -3i64 }
 
     // Press divider at x=63, drag right 7 cols, release
-    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 10u32) == .Noop
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 10u32, 0u8, false) == .Noop
     assert m.dragging
-    let act = m.handle(f, terminal.MOUSE_DRAG, 0u8, 70u32, 10u32)
+    let act = m.handle(f, terminal.MOUSE_DRAG, 0u8, 70u32, 10u32, 0u8, false)
     assert act is .ResizePane { pane_id: 1u64, axis: .Horizontal, .. }
-    assert m.handle(f, terminal.MOUSE_RELEASE, 0u8, 70u32, 10u32) == .Noop
+    assert m.handle(f, terminal.MOUSE_RELEASE, 0u8, 70u32, 10u32, 0u8, false) == .Noop
     assert !m.dragging
+}
+
+test "mouse events forward to child panes with mouse tracking or alt screen" {
+    let m = MouseRouter.new()
+    let f = mouse_test_frame()
+    // Pane 1: rect=(27, 0, 36, 21), inner=(27, 1, 36, 20). Enable SGR button tracking (3).
+    f.panes[0u64].mouse_tracking = 3u8
+    // Pane 2: rect=(64, 0, 36, 21), inner=(64, 1, 36, 20). Alternate screen without explicit mouse tracking.
+    f.panes[1u64].alt_screen = true
+
+    // Wheel up at (30, 5) inside pane 1 -> PaneMouse with local coords (3, 4) (row 0 is header).
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32, 0u8, false)
+        == .PaneMouse { pane_id: 1u64, focus: false, kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 3u32, row: 4u32, mods: 0u8 }
+
+    // Wheel down at (70, 5) inside alt-screen pane 2 -> PaneMouse with local coords (6, 4).
+    assert m.handle(f, terminal.MOUSE_SCROLL_DOWN, 1u8, 70u32, 5u32, 0u8, false)
+        == .PaneMouse { pane_id: 2u64, focus: false, kind: terminal.MOUSE_SCROLL_DOWN, button: 1u8, col: 6u32, row: 4u32, mods: 0u8 }
+
+    // Shift+wheel or copy_mode bypasses child app mouse tracking to scroll bmux scrollback.
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32, terminal.MOD_SHIFT, false)
+        == .ScrollPane { pane_id: 1u64, delta: 3i64 }
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 30u32, 5u32, 0u8, true)
+        == .ScrollPane { pane_id: 1u64, delta: 3i64 }
+
+    // Left-click inside pane 1 content forwards with focus=true; header click only focuses.
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 30u32, 5u32, 0u8, false)
+        == .PaneMouse { pane_id: 1u64, focus: true, kind: terminal.MOUSE_PRESS, button: 0u8, col: 3u32, row: 4u32, mods: 0u8 }
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 30u32, 0u32, 0u8, false)
+        == .FocusPane(1u64)
+
+    // Drag forwards when tracking >= 3, hover move suppressed until tracking == 4.
+    assert m.handle(f, terminal.MOUSE_DRAG, 0u8, 31u32, 6u32, 0u8, false)
+        == .PaneMouse { pane_id: 1u64, focus: false, kind: terminal.MOUSE_DRAG, button: 0u8, col: 4u32, row: 5u32, mods: 0u8 }
+    assert m.handle(f, terminal.MOUSE_MOVE, 3u8, 31u32, 6u32, 0u8, false) == .Noop
+    f.panes[0u64].mouse_tracking = 4u8
+    assert m.handle(f, terminal.MOUSE_MOVE, 3u8, 31u32, 6u32, 0u8, false)
+        == .PaneMouse { pane_id: 1u64, focus: false, kind: terminal.MOUSE_MOVE, button: 3u8, col: 4u32, row: 5u32, mods: 0u8 }
+}
+
+test "vt mouse encoding emits SGR wheel and alt-screen scroll arrows" {
+    let t = vt.Terminal.new(20u64, 40u64)
+    // Enable normal mouse tracking + SGR encoding (as Claude Code / vim / htop do).
+    t.feed(b"\x1b[?1000h\x1b[?1006h")
+    let up = to_vt_mouse_event(terminal.MOUSE_SCROLL_UP, 0u8, 3u32, 4u32, 0u8)
+    assert up is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[<64;4;5M"
+    let dn = to_vt_mouse_event(terminal.MOUSE_SCROLL_DOWN, 1u8, 3u32, 4u32, 0u8)
+    assert dn is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[<65;4;5M"
+
+    // Disable mouse tracking and enter alternate screen -> wheel encodes 3x arrow keys.
+    t.feed(b"\x1b[?1000l\x1b[?1049h")
+    assert up is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[A\x1b[A\x1b[A"
+    assert dn is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[B\x1b[B\x1b[B"
 }

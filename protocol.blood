@@ -83,6 +83,8 @@ pub struct WirePaneFrame {
     pub cursor_col: u64,
     pub scrollback_len: u64,
     pub scroll_offset: u64,
+    pub mouse_tracking: u8 = 0u8,
+    pub alt_screen: bool = false,
     pub rows: Vec<WireRow>,
 }
 
@@ -176,6 +178,15 @@ pub enum IpcRequest {
         pane_id: Option<u64>,
         mode: str,
         delta: i64,
+    },
+    PaneMouse {
+        pane_id: u64,
+        focus: bool,
+        kind: u8,
+        button: u8,
+        col: u32,
+        row: u32,
+        mods: u8,
     },
     SearchPane {
         pane_id: Option<u64>,
