@@ -148,11 +148,89 @@ priv fn render_sidebar(frame: RenderFrame, spin_tick: u64, mut grid: terminal.Gr
     }
 }
 
+priv fn is_word_cell_text(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0u64)
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+priv fn render_pane_selection(
+    ix: u64,
+    iy: u64,
+    iw: u64,
+    ih: u64,
+    sel: PaneSelection,
+    mut grid: terminal.Grid,
+) {
+    if iw == 0u64 || ih == 0u64 { return }
+    let ar = sel.anchor_row.to_u64()
+    let ac = sel.anchor_col.to_u64()
+    let fr = sel.focus_row.to_u64()
+    let fc = sel.focus_col.to_u64()
+    let (r0, c0, r1, c1) = if ar < fr || (ar == fr && ac <= fc) {
+        (ar, ac, fr, fc)
+    } else {
+        (fr, fc, ar, ac)
+    }
+    if r0 >= ih { return }
+    let er = if r1 >= ih { ih - 1u64 } else { r1 }
+    let sc0 = if c0 >= iw { iw - 1u64 } else { c0 }
+    let ec1 = if c1 >= iw { iw - 1u64 } else { c1 }
+
+    // Expand endpoints visually for word/line double/triple clicks.
+    if sel.kind == 2u8 {
+        sc0 = 0u64
+        ec1 = iw - 1u64
+    } else if sel.kind == 1u8 {
+        let start_word = is_word_cell_text(terminal.cell_text(grid, ix + sc0, iy + r0))
+        while sc0 > 0u64 && is_word_cell_text(terminal.cell_text(grid, ix + sc0 - 1u64, iy + r0)) == start_word {
+            sc0 -= 1u64
+        }
+        let end_word = is_word_cell_text(terminal.cell_text(grid, ix + ec1, iy + er))
+        while ec1 + 1u64 < iw && is_word_cell_text(terminal.cell_text(grid, ix + ec1 + 1u64, iy + er)) == end_word {
+            ec1 += 1u64
+        }
+    }
+
+    let sel_st = terminal.style_fg_bg(terminal.rgb(245u8, 249u8, 255u8), terminal.rgb(52u8, 96u8, 168u8))
+    let r = r0
+    while r <= er {
+        let col_start = if r == r0 { sc0 } else { 0u64 }
+        let col_end = if r == er { ec1 } else { iw - 1u64 }
+        let c = col_start
+        // If selection starts on the trailing continuation half of a wide glyph, step back one cell.
+        if c > 0u64 && terminal.cell_width(grid, ix + c, iy + r) == 0u8 {
+            c -= 1u64
+        }
+        while c <= col_end && c < iw {
+            let w = terminal.cell_width(grid, ix + c, iy + r)
+            if w == 0u8 {
+                c += 1u64
+                continue
+            }
+            let txt = terminal.cell_text(grid, ix + c, iy + r)
+            if txt.is_empty() {
+                let _ = terminal.put_str_clipped(mut grid, ix + c, iy + r, 1u64, " ", sel_st)
+                c += 1u64
+            } else {
+                terminal.put_grapheme(mut grid, ix + c, iy + r, txt, sel_st)
+                c += if w == 2u8 { 2u64 } else { 1u64 }
+            }
+        }
+        r += 1u64
+    }
+}
+
 priv fn render_pane(
     pane: WirePaneFrame,
     pane_meta_opt: Option<PaneView>,
     is_active: bool,
     spin_tick: u64,
+    selection: Option<PaneSelection>,
     mut grid: terminal.Grid,
 ) {
     let r = pane.rect
@@ -258,6 +336,12 @@ priv fn render_pane(
             rni += 1u64
         }
         ri += 1u64
+    }
+
+    if selection is .Some(sel) {
+        if sel.pane_id == pane.pane_id {
+            render_pane_selection(ix, iy, iw, ih, sel, mut grid)
+        }
     }
     terminal.pop_clip(mut grid)
 
@@ -374,6 +458,7 @@ pub fn render_frame_into_grid(
     rename_buf: str,
     flash_msg: str,
     spin_tick: u64,
+    selection: Option<PaneSelection>,
     mut grid: terminal.Grid,
 ) {
     if grid.cols != frame.cols.to_u64() || grid.rows != frame.rows.to_u64() {
@@ -405,7 +490,7 @@ pub fn render_frame_into_grid(
             .Some(idx) => .Some(frame.session.panes[idx].clone())
             .None => .None
         }
-        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, mut grid)
+        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, selection, mut grid)
         pi += 1u64
     }
 

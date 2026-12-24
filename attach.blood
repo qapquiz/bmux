@@ -194,7 +194,7 @@ pub fn run_attach(
                         let seq = terminal.clip_seq(text)
                         let sb = std.bytes.of_str(seq)
                         let _ = host.write(sb.view_of())
-                        flash_msg = "yanked to clipboard (OSC 52)"
+                        flash_msg = "copied ${text.len()}B to clipboard (OSC 52)"
                         flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
                         needs_redraw = true
                     }
@@ -238,7 +238,8 @@ pub fn run_attach(
 
                     if ev is .Mouse { kind, button, col, row, mods, .. } {
                         if latest_frame is .Some(f) {
-                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode) {
+                            let prev_sel = mouse_router.active_selection()
+                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now) {
                                 .Noop => ()
                                 .FocusWorkspace(ws_id) => {
                                     let _ = send_req_nonblock(sock_fd, .FocusWorkspace { ws_id })
@@ -263,6 +264,23 @@ pub fn run_attach(
                                 .ResizePane { pane_id, axis, delta_permille } => {
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id, axis: split_axis_str(axis), delta_permille })
                                 }
+                                .SelectionChanged => {
+                                    needs_redraw = true
+                                }
+                                .CopySelection(sel) => {
+                                    let _ = send_req_nonblock(sock_fd, .YankSelection {
+                                        pane_id: sel.pane_id,
+                                        anchor_col: sel.anchor_col,
+                                        anchor_row: sel.anchor_row,
+                                        focus_col: sel.focus_col,
+                                        focus_row: sel.focus_row,
+                                        kind: sel.kind,
+                                    })
+                                    needs_redraw = true
+                                }
+                            }
+                            if mouse_router.active_selection() != prev_sel {
+                                needs_redraw = true
                             }
                         }
                         ev_guard += 1u64
@@ -402,6 +420,7 @@ pub fn run_attach(
                     router.rename_buf,
                     flash_msg,
                     spin_tick,
+                    mouse_router.active_selection(),
                     mut screen.grid,
                 )
                 rev += 1u64

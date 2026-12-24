@@ -1,6 +1,18 @@
 /// Pure mouse hit-testing and divider-drag router for the attached TUI client.
 namespace bmux
 
+/// Active drag-selection range in 0-based pane-content cell coordinates.
+@derive(Copy, Eq, Show)
+pub struct PaneSelection {
+    pub pane_id: u64,
+    pub anchor_col: u32,
+    pub anchor_row: u32,
+    pub focus_col: u32,
+    pub focus_row: u32,
+    /// `0` = char, `1` = word, `2` = line.
+    pub kind: u8,
+}
+
 @derive(Copy, Eq, Show)
 pub enum MouseAction {
     Noop,
@@ -17,6 +29,8 @@ pub enum MouseAction {
         mods: u8,
     },
     ResizePane { pane_id: u64, axis: SplitAxis, delta_permille: i32 },
+    SelectionChanged,
+    CopySelection(PaneSelection),
 }
 
 @derive(Copy, Eq, Show)
@@ -26,6 +40,14 @@ pub struct MouseRouter {
     pub drag_pane: u64,
     pub last_col: u32,
     pub last_row: u32,
+    pub selecting: bool,
+    pub select_moved: bool,
+    pub sel: Option<PaneSelection>,
+    pub last_click_ns: u64,
+    pub last_click_pane: u64,
+    pub last_click_col: u32,
+    pub last_click_row: u32,
+    pub click_streak: u8,
 }
 
 pub fn MouseRouter.new() -> MouseRouter {
@@ -35,7 +57,20 @@ pub fn MouseRouter.new() -> MouseRouter {
         drag_pane: 0u64,
         last_col: 0u32,
         last_row: 0u32,
+        selecting: false,
+        select_moved: false,
+        sel: .None,
+        last_click_ns: 0u64,
+        last_click_pane: 0u64,
+        last_click_col: 0u32,
+        last_click_row: 0u32,
+        click_streak: 0u8,
     }
+}
+
+/// Returns the visible selection highlight (empty for a single un-dragged click).
+pub fn MouseRouter.active_selection(m: MouseRouter) -> Option<PaneSelection> {
+    if m.select_moved { m.sel } else { .None }
 }
 
 priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
@@ -76,6 +111,18 @@ priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
         wi += 1u64
     }
     .Noop
+}
+
+priv fn find_pane_rect(frame: RenderFrame, pane_id: u64) -> Option<Rect> {
+    let i: u64 = 0u64
+    let n = frame.panes.len()
+    while i < n {
+        if frame.panes[i].pane_id == pane_id {
+            return .Some(frame.panes[i].rect)
+        }
+        i += 1u64
+    }
+    .None
 }
 
 priv fn hit_pane_frame(frame: RenderFrame, col: u32, row: u32) -> Option<(u64, Rect, u8, bool)> {
@@ -163,13 +210,15 @@ priv fn hit_divider(frame: RenderFrame, col: u32, row: u32) -> Option<(SplitAxis
 
 /// Processes a `terminal.Event.Mouse` against the latest `RenderFrame`.
 ///
-/// Forwarding precedence:
+/// Forwarding & selection precedence:
 /// 1. Active divider drag / sidebar clicks / divider presses are always owned by `bmux`.
-/// 2. In `copy_mode` or while holding `Shift`, wheel events scroll `bmux` scrollback directly.
-/// 3. When a hovered pane has child mouse tracking enabled or is on its alternate screen,
-///    wheel and pointer events inside the pane content area are forwarded to the child PTY
-///    as `MouseAction.PaneMouse` with 0-based pane-local cell coordinates.
-/// 4. Otherwise, wheel up/down scrolls `bmux`'s primary scrollback and left click focuses the pane.
+/// 2. Active left-button drag selection stays clamped inside the starting pane and copies on release.
+/// 3. In `copy_mode` or while holding `Shift`/`Alt`, wheel scrolls `bmux` scrollback and
+///    left-drag selects text even inside mouse-tracking apps (like Claude Code / vim).
+/// 4. When a hovered pane has child mouse tracking enabled or is on its alternate screen,
+///    unmodified wheel and pointer events inside the pane content area are forwarded to the child PTY.
+/// 5. Otherwise, wheel up/down scrolls `bmux`'s primary scrollback and left-click focuses + starts
+///    pane-aware text selection (with double-click word and triple-click line selection).
 pub fn MouseRouter.handle(
     mut m: MouseRouter,
     frame: RenderFrame,
@@ -179,6 +228,7 @@ pub fn MouseRouter.handle(
     row: u32,
     mods: u8,
     copy_mode: bool,
+    now_ns: u64,
 ) -> MouseAction {
     if m.dragging {
         if kind == terminal.MOUSE_RELEASE {
@@ -212,7 +262,48 @@ pub fn MouseRouter.handle(
         return .Noop
     }
 
+    if m.selecting {
+        if kind == terminal.MOUSE_DRAG {
+            if m.sel is .Some(s) {
+                if find_pane_rect(frame, s.pane_id) is .Some(rect) {
+                    let (lcol, lrow, _) = local_pane_coords(rect, col, row)
+                    if lcol != s.focus_col || lrow != s.focus_row {
+                        m.sel = .Some(PaneSelection {
+                            pane_id: s.pane_id,
+                            anchor_col: s.anchor_col,
+                            anchor_row: s.anchor_row,
+                            focus_col: lcol,
+                            focus_row: lrow,
+                            kind: s.kind,
+                        })
+                        if lcol != s.anchor_col || lrow != s.anchor_row {
+                            m.select_moved = true
+                        }
+                        return .SelectionChanged
+                    }
+                }
+            }
+            return .Noop
+        }
+        if kind == terminal.MOUSE_RELEASE {
+            m.selecting = false
+            let moved = m.select_moved
+            let cur = m.sel
+            m.select_moved = false
+            m.sel = .None
+            if moved {
+                if cur is .Some(s) {
+                    return .CopySelection(s)
+                }
+            }
+            return .Noop
+        }
+        return .Noop
+    }
+
     let shift_held = (mods & terminal.MOD_SHIFT) != 0u8
+    let alt_held = (mods & terminal.MOD_ALT) != 0u8
+    let force_bmux = copy_mode || shift_held || alt_held
 
     if kind == terminal.MOUSE_SCROLL_UP
         || kind == terminal.MOUSE_SCROLL_DOWN
@@ -220,7 +311,7 @@ pub fn MouseRouter.handle(
         || kind == terminal.MOUSE_SCROLL_RIGHT
     {
         if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, alt_screen)) {
-            if !copy_mode && !shift_held && (tracking > 0u8 || alt_screen) {
+            if !force_bmux && (tracking > 0u8 || alt_screen) {
                 let (lcol, lrow, _) = local_pane_coords(rect, col, row)
                 return .PaneMouse {
                     pane_id: pid,
@@ -257,7 +348,10 @@ pub fn MouseRouter.handle(
         }
         if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, _)) {
             let (lcol, lrow, in_inner) = local_pane_coords(rect, col, row)
-            if !copy_mode && !shift_held && in_inner && tracking > 0u8 {
+            if !in_inner {
+                return .FocusPane(pid)
+            }
+            if !force_bmux && tracking > 0u8 {
                 return .PaneMouse {
                     pane_id: pid,
                     focus: true,
@@ -268,12 +362,45 @@ pub fn MouseRouter.handle(
                     mods,
                 }
             }
+            // Start pane-aware text selection (double-click = word, triple-click = line).
+            let same_spot = m.last_click_ns > 0u64
+                && now_ns >= m.last_click_ns
+                && (now_ns - m.last_click_ns) <= 400_000_000u64
+                && m.last_click_pane == pid
+                && m.last_click_col == lcol
+                && m.last_click_row == lrow
+            if same_spot {
+                m.click_streak = if m.click_streak >= 3u8 { 1u8 } else { m.click_streak + 1u8 }
+            } else {
+                m.click_streak = 1u8
+            }
+            m.last_click_ns = now_ns
+            m.last_click_pane = pid
+            m.last_click_col = lcol
+            m.last_click_row = lrow
+            let sel_kind: u8 = if m.click_streak == 2u8 {
+                1u8
+            } else if m.click_streak >= 3u8 {
+                2u8
+            } else {
+                0u8
+            }
+            m.selecting = true
+            m.select_moved = sel_kind != 0u8
+            m.sel = .Some(PaneSelection {
+                pane_id: pid,
+                anchor_col: lcol,
+                anchor_row: lrow,
+                focus_col: lcol,
+                focus_row: lrow,
+                kind: sel_kind,
+            })
             return .FocusPane(pid)
         }
         return .Noop
     }
 
-    if copy_mode || shift_held {
+    if force_bmux {
         return .Noop
     }
 

@@ -1073,6 +1073,48 @@ priv fn Daemon.handle_request(
             let text = std.text.join(lines, "\n")
             d.queue_response(client_idx, .Yanked { pane_id: pid, text })
         }
+        .YankSelection { pane_id, anchor_col, anchor_row, focus_col, focus_row, kind } => {
+            let .Some(lidx) = d.find_live_pane(pane_id) else {
+                if !d.clients[client_idx].attached {
+                    d.queue_response(client_idx, .Error { message: "pane $pane_id has no live terminal" })
+                }
+                return
+            }
+            let sel_kind: vt.SelectionKind = if kind == 1u8 {
+                .Word
+            } else if kind == 2u8 {
+                .Line
+            } else {
+                .Char
+            }
+            let text = match d.live_panes[lidx].term.modes.screen {
+                .Primary => {
+                    let ar = d.live_panes[lidx].term.primary.viewport_abs_row(anchor_row.to_u64())
+                    let fr = d.live_panes[lidx].term.primary.viewport_abs_row(focus_row.to_u64())
+                    let sel = vt.Selection {
+                        anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),
+                        focus: vt.AbsPoint.new(fr, focus_col.to_u64()),
+                        kind: sel_kind,
+                    }
+                    vt.selection_extract_text(d.live_panes[lidx].term.primary, sel)
+                }
+                .Alternate => {
+                    let ar = d.live_panes[lidx].term.alt.viewport_abs_row(anchor_row.to_u64())
+                    let fr = d.live_panes[lidx].term.alt.viewport_abs_row(focus_row.to_u64())
+                    let sel = vt.Selection {
+                        anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),
+                        focus: vt.AbsPoint.new(fr, focus_col.to_u64()),
+                        kind: sel_kind,
+                    }
+                    vt.selection_extract_text(d.live_panes[lidx].term.alt, sel)
+                }
+            }
+            if !text.is_empty() {
+                d.queue_response(client_idx, .Yanked { pane_id, text })
+            } else if !d.clients[client_idx].attached {
+                d.queue_response(client_idx, .Yanked { pane_id, text: "" })
+            }
+        }
         .GetStatus { pane_id } => {
             let ordered = d.ordered_pane_ids()
             let outer = d.status.format_outer_osc7501(ordered.view_of())

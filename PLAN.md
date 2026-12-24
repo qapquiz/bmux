@@ -116,3 +116,6 @@
 - **2026-12-24 (Child-pane mouse & alt-screen wheel forwarding):**
   - Added `WirePaneFrame.mouse_tracking` / `alt_screen` and `IpcRequest.PaneMouse` so `bmux` forwards mouse wheel and pointer events (with pane-inner-local coordinates) to mouse-tracking / alternate-screen TUI apps (e.g., Claude Code, vim, htop, less) via `vt.Terminal.encode_mouse`, while keeping `Shift+wheel` and `Ctrl+b [` copy mode bound to `bmux` scrollback.
   - `blood check`, `blood test` (`28 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (SGR mouse wheel/click forwarding + alt-screen arrow fallback): **all passed**.
+- **2026-12-24 (Pane-aware drag-to-select & OSC 52 copy):**
+  - Added `PaneSelection` in `mouse.blood` (left-click + drag, double-click word, triple-click line, clamped strictly inside the starting pane; `Alt`+drag or `Ctrl+b [` copy mode bypasses mouse-tracking apps like Claude Code), live selection highlighting in `render.blood`, and `IpcRequest.YankSelection` backed by `vt.selection_extract_text` in `daemon.blood` (supporting primary, scrollback, and alternate screens).
+  - `blood check`, `blood test` (`29 passed, 0 failed`), `blood lint` (`0 warnings`), `blood build -o ./bmux`, and live PTY E2E (drag-select `"BETA"` + double-click `"GAMMA"` → OSC 52 clipboard): **all passed**.

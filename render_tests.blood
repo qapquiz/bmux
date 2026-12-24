@@ -139,7 +139,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     }
 
     let grid = terminal.new_grid(100u64, 20u64)
-    render_frame_into_grid(frame, true, "^B", false, false, "", false, "", "", 0u64, mut grid)
+    render_frame_into_grid(frame, true, "^B", false, false, "", false, "", "", 0u64, .None, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux:dev")
@@ -165,4 +165,23 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert grid.cursor_visible
     assert grid.cursor_col == 32u64
     assert grid.cursor_row == 1u64
+
+    // Live selection highlight preserves cell text and only styles selected cells inside pane 1.
+    let sel = PaneSelection {
+        pane_id: 1u64,
+        anchor_col: 1u32,
+        anchor_row: 0u32,
+        focus_col: 3u32,
+        focus_row: 0u32,
+        kind: 0u8,
+    }
+    render_frame_into_grid(frame, false, "^B", false, false, "", false, "", "", 0u64, .Some(sel), mut grid)
+    assert grid_row_text(grid, 1u64).contains("hello")
+    let sel_bg = terminal.rgb(52u8, 96u8, 168u8)
+    assert terminal.cell_style(grid, 27u64, 1u64).bg != sel_bg
+    assert terminal.cell_style(grid, 28u64, 1u64).bg == sel_bg
+    assert terminal.cell_style(grid, 30u64, 1u64).bg == sel_bg
+    assert terminal.cell_style(grid, 31u64, 1u64).bg != sel_bg
+    // Neighboring pane 2 is untouched.
+    assert terminal.cell_style(grid, 64u64, 1u64).bg != sel_bg
 }
