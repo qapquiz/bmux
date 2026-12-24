@@ -10,13 +10,13 @@ priv fn wire_to_term_color(c: WireColor) -> terminal.Color {
     }
 }
 
-priv fn state_color(st: AgentState) -> terminal.Color {
+priv fn state_color(theme: ThemePalette, st: AgentState) -> terminal.Color {
     match st {
-        .Blocked => terminal.rgb(240u8, 168u8, 48u8)
-        .Error => terminal.rgb(232u8, 93u8, 107u8)
-        .Working => terminal.rgb(75u8, 194u8, 197u8)
-        .Done => terminal.rgb(86u8, 194u8, 136u8)
-        .Idle => terminal.rgb(120u8, 138u8, 166u8)
+        .Blocked => theme.state_blocked
+        .Error => theme.state_error
+        .Working => theme.state_working
+        .Done => theme.state_done
+        .Idle => theme.state_idle
     }
 }
 
@@ -59,30 +59,30 @@ priv fn find_pane_view(panes: [PaneView], pane_id: u64) -> Option<u64> {
     .None
 }
 
-priv fn render_sidebar(frame: RenderFrame, spin_tick: u64, mut grid: terminal.Grid) {
+priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
     let sb_w = frame.sidebar_width.to_u64()
     if sb_w == 0u64 || frame.rows < 2u16 { return }
     let main_h = (frame.rows - 1u16).to_u64()
 
-    let bg = terminal.rgb(24u8, 31u8, 44u8)
-    let bg_active_ws = terminal.rgb(35u8, 47u8, 69u8)
-    let bg_active_pane = terminal.rgb(31u8, 41u8, 59u8)
-    let fg_main = terminal.rgb(230u8, 238u8, 249u8)
-    let fg_dim = terminal.rgb(142u8, 161u8, 188u8)
-    let fg_border = terminal.rgb(48u8, 62u8, 86u8)
-    let fg_focus = terminal.rgb(122u8, 162u8, 247u8)
+    let bg = theme.sidebar_bg
+    let bg_active_ws = theme.sidebar_active_ws_bg
+    let bg_active_pane = theme.sidebar_active_pane_bg
+    let fg_main = theme.fg
+    let fg_dim = theme.fg_dim
+    let fg_border = theme.border_fg
+    let fg_focus = theme.accent
 
     let base_st = terminal.style_fg_bg(fg_main, bg)
     terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, main_h), base_st)
 
     // Vertical separator right of sidebar
     if sb_w < frame.cols.to_u64() {
-        let sep_st = terminal.style_fg_bg(fg_border, terminal.rgb(21u8, 27u8, 38u8))
+        let sep_st = terminal.style_fg_bg(fg_border, theme.sidebar_sep_bg)
         terminal.vline(mut grid, sb_w, 0u64, main_h, .Single, sep_st)
     }
 
     // Header row
-    let hdr_bg = terminal.rgb(32u8, 41u8, 59u8)
+    let hdr_bg = theme.sidebar_header_bg
     let hdr_st = terminal.style_full(fg_main, hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
     terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, 1u64), hdr_st)
     let _ = terminal.put_str_clipped(mut grid, 1u64, 0u64, if sb_w > 1u64 { sb_w - 1u64 } else { 0u64 }, "bmux:${frame.session.session_name}", hdr_st)
@@ -113,7 +113,7 @@ priv fn render_sidebar(frame: RenderFrame, spin_tick: u64, mut grid: terminal.Gr
                 terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), p_st)
 
                 let badge = compact_badge(p.status, spin_tick)
-                let badge_col = state_color(p.status.state)
+                let badge_col = state_color(theme, p.status.state)
                 let badge_attr = if p.status.needs_attention { ui.tokens.ATTR_BOLD } else { 0u16 }
                 let badge_st = terminal.style_full(badge_col, p_bg, terminal.Attr { bits: badge_attr })
 
@@ -164,6 +164,7 @@ priv fn render_pane_selection(
     iw: u64,
     ih: u64,
     sel: PaneSelection,
+    theme: ThemePalette,
     mut grid: terminal.Grid,
 ) {
     if iw == 0u64 || ih == 0u64 { return }
@@ -196,7 +197,7 @@ priv fn render_pane_selection(
         }
     }
 
-    let sel_st = terminal.style_fg_bg(terminal.rgb(245u8, 249u8, 255u8), terminal.rgb(52u8, 96u8, 168u8))
+    let sel_st = terminal.style_fg_bg(theme.selection_fg, theme.selection_bg)
     let r = r0
     while r <= er {
         let col_start = if r == r0 { sc0 } else { 0u64 }
@@ -231,6 +232,7 @@ priv fn render_copy_cursor(
     iw: u64,
     ih: u64,
     cc: CopyCursor,
+    theme: ThemePalette,
     mut grid: terminal.Grid,
 ) {
     let cx = cc.col.to_u64()
@@ -242,8 +244,8 @@ priv fn render_copy_cursor(
         cx
     }
     let cur_st = terminal.style_full(
-        terminal.rgb(15u8, 23u8, 42u8),
-        terminal.rgb(250u8, 204u8, 21u8),
+        theme.copy_cursor_fg,
+        theme.copy_cursor_bg,
         terminal.Attr { bits: ui.tokens.ATTR_BOLD },
     )
     let txt = terminal.cell_text(grid, ix + draw_c, iy + cy)
@@ -261,6 +263,7 @@ priv fn render_pane(
     spin_tick: u64,
     selection: Option<PaneSelection>,
     copy_cursor: Option<CopyCursor>,
+    theme: ThemePalette,
     mut grid: terminal.Grid,
 ) {
     let r = pane.rect
@@ -310,22 +313,22 @@ priv fn render_pane(
         }
 
         let hdr_bg = if pane_copy is .Some(_) {
-            terminal.rgb(18u8, 72u8, 88u8)
+            theme.pane_hdr_copy_bg
         } else if mut_state == .Blocked {
-            terminal.rgb(66u8, 48u8, 20u8)
+            theme.pane_hdr_blocked_bg
         } else if mut_state == .Error && needs_attn {
-            terminal.rgb(64u8, 26u8, 34u8)
+            theme.pane_hdr_error_bg
         } else if is_active {
-            terminal.rgb(34u8, 46u8, 68u8)
+            theme.pane_hdr_active_bg
         } else {
-            terminal.rgb(24u8, 31u8, 44u8)
+            theme.pane_hdr_bg
         }
         let hdr_fg = if pane_copy is .Some(_) {
-            terminal.rgb(230u8, 249u8, 255u8)
+            theme.pane_hdr_copy_fg
         } else if is_active {
-            terminal.rgb(230u8, 238u8, 249u8)
+            theme.pane_hdr_fg
         } else {
-            terminal.rgb(142u8, 161u8, 188u8)
+            theme.pane_hdr_dim_fg
         }
         let hdr_attr = if is_active || pane_copy is .Some(_) { ui.tokens.ATTR_BOLD } else { 0u16 }
         let hdr_st = terminal.style_full(hdr_fg, hdr_bg, terminal.Attr { bits: hdr_attr })
@@ -337,9 +340,9 @@ priv fn render_pane(
         let _ = terminal.put_str_clipped(mut grid, r.x.to_u64() + 1u64, r.y.to_u64(), if left_w > 1u64 { left_w - 1u64 } else { 0u64 }, hdr_label, hdr_st)
         if rw > bw + 1u64 {
             let b_fg = if pane_copy is .Some(_) {
-                terminal.rgb(250u8, 204u8, 21u8)
+                theme.pane_hdr_copy_badge_fg
             } else {
-                state_color(mut_state)
+                state_color(theme, mut_state)
             }
             let b_st = terminal.style_full(b_fg, hdr_bg, terminal.Attr { bits: if needs_attn || pane_copy is .Some(_) { ui.tokens.ATTR_BOLD } else { 0u16 } })
             let _ = terminal.put_str_clipped(mut grid, r.x.to_u64() + rw - bw - 1u64, r.y.to_u64(), bw, badge_txt, b_st)
@@ -396,16 +399,16 @@ priv fn render_pane(
 
     if selection is .Some(sel) {
         if sel.pane_id == pane.pane_id {
-            render_pane_selection(ix, iy, iw, ih, sel, mut grid)
+            render_pane_selection(ix, iy, iw, ih, sel, theme, mut grid)
         }
     } else if pane_copy_cur is .Some(cc) {
         if cc.to_pane_selection(pane.scroll_offset, ih.to_u32()) is .Some(ksel) {
-            render_pane_selection(ix, iy, iw, ih, ksel, mut grid)
+            render_pane_selection(ix, iy, iw, ih, ksel, theme, mut grid)
         }
     }
 
     if pane_copy_cur is .Some(cc) {
-        render_copy_cursor(ix, iy, iw, ih, cc, mut grid)
+        render_copy_cursor(ix, iy, iw, ih, cc, theme, mut grid)
     }
     terminal.pop_clip(mut grid)
 
@@ -425,15 +428,16 @@ priv fn render_status_bar(
     rename_active: bool,
     rename_buf: str,
     flash_msg: str,
+    theme: ThemePalette,
     mut grid: terminal.Grid,
 ) {
     if frame.rows < 2u16 || frame.cols == 0u16 { return }
     let y = (frame.rows - 1u16).to_u64()
     let w = frame.cols.to_u64()
 
-    let bg = terminal.rgb(17u8, 22u8, 32u8)
-    let fg = terminal.rgb(142u8, 161u8, 188u8)
-    let fg_hi = terminal.rgb(230u8, 238u8, 249u8)
+    let bg = theme.status_bg
+    let fg = theme.status_fg
+    let fg_hi = theme.status_hi_fg
     let base_st = terminal.style_fg_bg(fg, bg)
     terminal.clear_rect(mut grid, terminal.rect(0u64, y, w, 1u64), base_st)
 
@@ -455,20 +459,20 @@ priv fn render_status_bar(
     }
 
     let col: u64 = 0u64
-    let sess_st = terminal.style_full(fg_hi, terminal.rgb(34u8, 46u8, 68u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+    let sess_st = terminal.style_full(fg_hi, theme.status_session_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
     let sess_txt = " bmux:${frame.session.session_name} "
     col += terminal.put_str_clipped(mut grid, col, y, w - col, sess_txt, sess_st)
 
     if rename_active && col < w {
-        let ren_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(240u8, 168u8, 48u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        let ren_st = terminal.style_full(theme.badge_ink_fg, theme.rename_badge_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " RENAME ", ren_st)
         let s_st = terminal.style_fg_bg(fg_hi, bg)
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " $rename_buf", s_st)
     } else if copy_mode && col < w {
         let is_sel = copy_cursor is .Some(CopyCursor { selecting: true, .. })
-        let badge_bg = if is_sel { terminal.rgb(250u8, 204u8, 21u8) } else { terminal.rgb(75u8, 194u8, 197u8) }
+        let badge_bg = if is_sel { theme.copy_sel_badge_bg } else { theme.copy_badge_bg }
         let badge_txt = if is_sel { " COPY SEL " } else { " COPY " }
-        let copy_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), badge_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        let copy_st = terminal.style_full(theme.badge_ink_fg, badge_bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
         col += terminal.put_str_clipped(mut grid, col, y, w - col, badge_txt, copy_st)
         if copy_cursor is .Some(cc) && col < w {
             let line1 = cc.row.to_u64() + 1u64
@@ -481,28 +485,28 @@ priv fn render_status_bar(
             col += terminal.put_str_clipped(mut grid, col, y, w - col, " /$search_buf", s_st)
         }
     } else if prefix_active && col < w {
-        let pref_st = terminal.style_full(terminal.rgb(17u8, 22u8, 32u8), terminal.rgb(122u8, 162u8, 247u8), terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+        let pref_st = terminal.style_full(theme.badge_ink_fg, theme.accent, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
         col += terminal.put_str_clipped(mut grid, col, y, w - col, " $prefix_str ", pref_st)
     }
 
     if !flash_msg.is_empty() && !rename_active && col < w {
-        let fl_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
+        let fl_st = terminal.style_fg_bg(theme.flash_fg, bg)
         col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $flash_msg", fl_st)
     } else if !copy_mode && !rename_active {
         if blocked_n > 0u64 && col < w {
-            let blk_st = terminal.style_full(terminal.rgb(240u8, 168u8, 48u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+            let blk_st = terminal.style_full(theme.state_blocked, bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
             col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $blocked_n blocked", blk_st)
         }
         if error_n > 0u64 && col < w {
-            let err_st = terminal.style_full(terminal.rgb(232u8, 93u8, 107u8), bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
+            let err_st = terminal.style_full(theme.state_error, bg, terminal.Attr { bits: ui.tokens.ATTR_BOLD })
             col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $error_n error", err_st)
         }
         if working_n > 0u64 && col < w {
-            let wrk_st = terminal.style_fg_bg(terminal.rgb(75u8, 194u8, 197u8), bg)
+            let wrk_st = terminal.style_fg_bg(theme.state_working, bg)
             col += terminal.put_str_clipped(mut grid, col, y, w - col, "  $working_n working", wrk_st)
         }
         if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 && col < w {
-            let ok_st = terminal.style_fg_bg(terminal.rgb(86u8, 194u8, 136u8), bg)
+            let ok_st = terminal.style_fg_bg(theme.state_done, bg)
             col += terminal.put_str_clipped(mut grid, col, y, w - col, "  all clear", ok_st)
         }
     }
@@ -520,7 +524,7 @@ priv fn render_status_bar(
 }
 
 /// Composes a full `RenderFrame` (sidebar + split dividers + VT panes + cursor + status bar)
-/// into `grid`.
+/// into `grid` using `theme`.
 pub fn render_frame_into_grid(
     frame: RenderFrame,
     prefix_active: bool,
@@ -534,6 +538,7 @@ pub fn render_frame_into_grid(
     spin_tick: u64,
     selection: Option<PaneSelection>,
     copy_cursor: Option<CopyCursor>,
+    theme: ThemePalette,
     mut grid: terminal.Grid,
 ) {
     if grid.cols != frame.cols.to_u64() || grid.rows != frame.rows.to_u64() {
@@ -542,10 +547,10 @@ pub fn render_frame_into_grid(
     terminal.clear(mut grid)
     terminal.hide_cursor(mut grid)
 
-    render_sidebar(frame, spin_tick, mut grid)
+    render_sidebar(frame, theme, spin_tick, mut grid)
 
     // Draw split dividers
-    let div_st = terminal.style_fg_bg(terminal.rgb(55u8, 70u8, 96u8), .Default)
+    let div_st = terminal.style_fg_bg(theme.divider_fg, .Default)
     let di: u64 = 0u64
     while di < frame.dividers.len() {
         let d = frame.dividers[di]
@@ -565,9 +570,9 @@ pub fn render_frame_into_grid(
             .Some(idx) => .Some(frame.session.panes[idx].clone())
             .None => .None
         }
-        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, selection, copy_cursor, mut grid)
+        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, selection, copy_cursor, theme, mut grid)
         pi += 1u64
     }
 
-    render_status_bar(frame, prefix_active, prefix_str, copy_mode, copy_cursor, search_active, search_buf, rename_active, rename_buf, flash_msg, mut grid)
+    render_status_bar(frame, prefix_active, prefix_str, copy_mode, copy_cursor, search_active, search_buf, rename_active, rename_buf, flash_msg, theme, mut grid)
 }
