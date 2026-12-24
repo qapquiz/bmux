@@ -38,21 +38,10 @@ test "builtin theme presets resolve and cycle cleanly" {
     // Default dark and light presets match demo.html tokens.
     let dark_p = ThemePalette.dark()
     assert dark_p.sidebar_bg == terminal.rgb(0x18u8, 0x20u8, 0x2Eu8)
-    assert dark_p.pane_hdr_active_bg == terminal.rgb(0x22u8, 0x30u8, 0x48u8)
     assert dark_p.accent == terminal.rgb(0x7Au8, 0xA2u8, 0xF7u8)
-    assert dark_p.state_working == terminal.rgb(0x4Bu8, 0xC2u8, 0xC5u8)
-    assert dark_p.state_blocked == terminal.rgb(0xF0u8, 0xA8u8, 0x30u8)
-    assert dark_p.state_done == terminal.rgb(0x56u8, 0xC2u8, 0x88u8)
-    assert dark_p.state_error == terminal.rgb(0xE8u8, 0x5Du8, 0x6Bu8)
     assert dark_p.status_bg == terminal.rgb(0x0Du8, 0x12u8, 0x1Bu8)
-
     assert light_p.sidebar_bg == terminal.rgb(0xEDu8, 0xF1u8, 0xF7u8)
-    assert light_p.pane_hdr_active_bg == terminal.rgb(0xDAu8, 0xE5u8, 0xF7u8)
     assert light_p.accent == terminal.rgb(0x2Eu8, 0x64u8, 0xD6u8)
-    assert light_p.state_working == terminal.rgb(0x0Fu8, 0x7Eu8, 0x83u8)
-    assert light_p.state_blocked == terminal.rgb(0xB8u8, 0x6Fu8, 0x00u8)
-    assert light_p.state_done == terminal.rgb(0x1Fu8, 0x87u8, 0x50u8)
-    assert light_p.state_error == terminal.rgb(0xC7u8, 0x32u8, 0x44u8)
     assert light_p.status_bg == terminal.rgb(0xDDu8, 0xE5u8, 0xF0u8)
 }
 

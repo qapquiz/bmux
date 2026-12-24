@@ -16,7 +16,61 @@ priv fn grid_row_text(g: terminal.Grid, row: u64) -> str {
     out.to_str() ?? ""
 }
 
+priv fn test_pane_view(
+    id: u64,
+    workspace_id: u64,
+    app: str,
+    state: AgentState,
+    kind: str,
+    progress: Option<u8>,
+    msg: str,
+    needs_attention: bool,
+) -> PaneView {
+    PaneView {
+        id,
+        workspace_id,
+        title: app.clone(),
+        cwd: "/tmp",
+        command: app.clone(),
+        alive: true,
+        exit_code: .None,
+        rows: 18u64,
+        cols: 36u64,
+        status: PaneStatusSummary {
+            pane_id: id,
+            state,
+            kind: kind.clone(),
+            progress,
+            app: app.clone(),
+            title: "",
+            msg: msg.clone(),
+            needs_attention,
+            record_count: 1u64,
+        },
+    }
+}
+
+priv fn test_wire_pane(pane_id: u64, rect: Rect) -> WirePaneFrame {
+    WirePaneFrame {
+        pane_id,
+        rect,
+        cursor_visible: false,
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        scrollback_len: 0u64,
+        scroll_offset: 0u64,
+        rows: [],
+    }
+}
+
 test "compositor renders sidebar badges, split panes, cursor, and prefix status bar" {
+    let p1 = test_wire_pane(1u64, Rect.new(27u16, 0u16, 36u16, 19u16))
+    p1.cursor_visible = true
+    p1.cursor_col = 5u64
+    p1.rows = [WireRow { bg_spans: [], runs: [WireRun { start_col: 0u64, text: "hello", fg: .Rgb { r: 255u8, g: 255u8, b: 255u8 }, bg: .Default, attrs: ui.tokens.ATTR_BOLD }] }]
+    let p2 = test_wire_pane(2u64, Rect.new(64u16, 0u16, 36u16, 19u16))
+    p2.rows = [WireRow { bg_spans: [], runs: [WireRun { start_col: 0u64, text: "ok 15/15", fg: .Indexed(2u8), bg: .Default, attrs: 0u16 }] }]
+
     let frame = RenderFrame {
         seq: 1u64,
         cols: 100u16,
@@ -30,112 +84,14 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
             active_pane: .Some(1u64),
             attention_pane: .Some(1u64),
             outer_osc7501: "\x1b]7501;state=blocked:kind=permission:app=claude\x1b\\",
-            workspaces: [
-                WorkspaceView {
-                    id: 1u64,
-                    name: "agents",
-                    active_pane: .Some(1u64),
-                    pane_ids: [1u64, 2u64],
-                },
-            ],
+            workspaces: [WorkspaceView { id: 1u64, name: "agents", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] }],
             panes: [
-                PaneView {
-                    id: 1u64,
-                    workspace_id: 1u64,
-                    title: "claude",
-                    cwd: "/tmp",
-                    command: "claude",
-                    alive: true,
-                    exit_code: .None,
-                    rows: 18u64,
-                    cols: 36u64,
-                    status: PaneStatusSummary {
-                        pane_id: 1u64,
-                        state: .Blocked,
-                        kind: "permission",
-                        progress: .None,
-                        app: "claude",
-                        title: "",
-                        msg: "Approve deploy?",
-                        needs_attention: true,
-                        record_count: 1u64,
-                    },
-                },
-                PaneView {
-                    id: 2u64,
-                    workspace_id: 1u64,
-                    title: "blood",
-                    cwd: "/tmp",
-                    command: "blood test",
-                    alive: true,
-                    exit_code: .None,
-                    rows: 18u64,
-                    cols: 36u64,
-                    status: PaneStatusSummary {
-                        pane_id: 2u64,
-                        state: .Working,
-                        kind: "",
-                        progress: .Some(65u8),
-                        app: "blood",
-                        title: "",
-                        msg: "",
-                        needs_attention: false,
-                        record_count: 1u64,
-                    },
-                },
+                test_pane_view(1u64, 1u64, "claude", .Blocked, "permission", .None, "Approve deploy?", true),
+                test_pane_view(2u64, 1u64, "blood", .Working, "", .Some(65u8), "", false),
             ],
         },
-        dividers: [
-            Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 19u16 },
-        ],
-        panes: [
-            WirePaneFrame {
-                pane_id: 1u64,
-                rect: Rect.new(27u16, 0u16, 36u16, 19u16),
-                cursor_visible: true,
-                cursor_row: 0u64,
-                cursor_col: 5u64,
-                scrollback_len: 0u64,
-                scroll_offset: 0u64,
-                rows: [
-                    WireRow {
-                        bg_spans: [],
-                        runs: [
-                            WireRun {
-                                start_col: 0u64,
-                                text: "hello",
-                                fg: .Rgb { r: 255u8, g: 255u8, b: 255u8 },
-                                bg: .Default,
-                                attrs: ui.tokens.ATTR_BOLD,
-                            },
-                        ],
-                    },
-                ],
-            },
-            WirePaneFrame {
-                pane_id: 2u64,
-                rect: Rect.new(64u16, 0u16, 36u16, 19u16),
-                cursor_visible: false,
-                cursor_row: 0u64,
-                cursor_col: 0u64,
-                scrollback_len: 0u64,
-                scroll_offset: 0u64,
-                rows: [
-                    WireRow {
-                        bg_spans: [],
-                        runs: [
-                            WireRun {
-                                start_col: 0u64,
-                                text: "ok 15/15",
-                                fg: .Indexed(2u8),
-                                bg: .Default,
-                                attrs: 0u16,
-                            },
-                        ],
-                    },
-                ],
-            },
-        ],
+        dividers: [Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 19u16 }],
+        panes: [move p1, move p2],
     }
 
     let dark = ThemePalette.dark()
@@ -266,49 +222,14 @@ test "sidebar renders background attention dot, spinner frames, badges, ellipsis
                 WorkspaceView { id: 2u64, name: "deploy", active_pane: .Some(3u64), pane_ids: [3u64, 4u64] },
             ],
             panes: [
-                PaneView {
-                    id: 1u64, workspace_id: 1u64, title: "agent", cwd: "", command: "agent",
-                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
-                    status: PaneStatusSummary {
-                        pane_id: 1u64, state: .Working, kind: "", progress: .None,
-                        app: "super-long-agent-name", title: "", msg: "Running a very long migration task across shards",
-                        needs_attention: false, record_count: 1u64,
-                    },
-                },
-                PaneView {
-                    id: 2u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
-                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
-                    status: PaneStatusSummary {
-                        pane_id: 2u64, state: .Done, kind: "", progress: .None,
-                        app: "build", title: "", msg: "", needs_attention: true, record_count: 1u64,
-                    },
-                },
-                PaneView {
-                    id: 3u64, workspace_id: 2u64, title: "tf", cwd: "", command: "tf",
-                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
-                    status: PaneStatusSummary {
-                        pane_id: 3u64, state: .Error, kind: "", progress: .None,
-                        app: "terraform", title: "", msg: "", needs_attention: true, record_count: 1u64,
-                    },
-                },
-                PaneView {
-                    id: 4u64, workspace_id: 2u64, title: "auth", cwd: "", command: "auth",
-                    alive: true, exit_code: .None, rows: 14u64, cols: 55u64,
-                    status: PaneStatusSummary {
-                        pane_id: 4u64, state: .Blocked, kind: "question", progress: .None,
-                        app: "codex", title: "", msg: "", needs_attention: true, record_count: 1u64,
-                    },
-                },
+                test_pane_view(1u64, 1u64, "super-long-agent-name", .Working, "", .None, "Running a very long migration task across shards", false),
+                test_pane_view(2u64, 1u64, "build", .Done, "", .None, "", true),
+                test_pane_view(3u64, 2u64, "terraform", .Error, "", .None, "", true),
+                test_pane_view(4u64, 2u64, "codex", .Blocked, "question", .None, "", true),
             ],
         },
         dividers: [],
-        panes: [
-            WirePaneFrame {
-                pane_id: 1u64, rect: Rect.new(25u16, 0u16, 55u16, 15u16),
-                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
-                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
-            },
-        ],
+        panes: [test_wire_pane(1u64, Rect.new(25u16, 0u16, 55u16, 15u16))],
     }
 
     let dark = ThemePalette.dark()
@@ -385,23 +306,8 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
                 WorkspaceView { id: 1u64, name: "ops", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] },
             ],
             panes: [
-                PaneView {
-                    id: 1u64, workspace_id: 1u64, title: "claude", cwd: "", command: "claude",
-                    alive: true, exit_code: .None, rows: 8u64, cols: 36u64,
-                    status: PaneStatusSummary {
-                        pane_id: 1u64, state: .Done, kind: "", progress: .None,
-                        app: "claude", title: "", msg: "Finished deploying all microservices cleanly",
-                        needs_attention: false, record_count: 1u64,
-                    },
-                },
-                PaneView {
-                    id: 2u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
-                    alive: true, exit_code: .None, rows: 8u64, cols: 56u64,
-                    status: PaneStatusSummary {
-                        pane_id: 2u64, state: .Idle, kind: "", progress: .None,
-                        app: "sh", title: "", msg: "", needs_attention: false, record_count: 0u64,
-                    },
-                },
+                test_pane_view(1u64, 1u64, "claude", .Done, "", .None, "Finished deploying all microservices cleanly", false),
+                test_pane_view(2u64, 1u64, "sh", .Idle, "", .None, "", false),
             ],
         },
         dividers: [
@@ -410,16 +316,8 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
             Divider { axis: .Horizontal, x: 63u16, y: 10u16, len: 9u16 },
         ],
         panes: [
-            WirePaneFrame {
-                pane_id: 1u64, rect: Rect.new(27u16, 0u16, 36u16, 9u16),
-                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
-                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
-            },
-            WirePaneFrame {
-                pane_id: 2u64, rect: Rect.new(64u16, 0u16, 56u16, 9u16),
-                cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
-                scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
-            },
+            test_wire_pane(1u64, Rect.new(27u16, 0u16, 36u16, 9u16)),
+            test_wire_pane(2u64, Rect.new(64u16, 0u16, 56u16, 9u16)),
         ],
     }
 
@@ -463,13 +361,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     frame.cols = 62u16
     frame.sidebar_width = 20u16
     frame.dividers = []
-    frame.panes = [
-        WirePaneFrame {
-            pane_id: 1u64, rect: Rect.new(21u16, 0u16, 41u16, 19u16),
-            cursor_visible: false, cursor_row: 0u64, cursor_col: 0u64,
-            scrollback_len: 0u64, scroll_offset: 0u64, rows: [],
-        },
-    ]
+    frame.panes = [test_wire_pane(1u64, Rect.new(21u16, 0u16, 41u16, 19u16))]
     render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
     let st_narrow = grid_row_text(grid, 19u64)
     assert st_narrow.contains("NORMAL")

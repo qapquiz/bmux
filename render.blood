@@ -25,23 +25,8 @@ priv fn legible_fg(fg: terminal.Color, bg: terminal.Color, fallback: terminal.Co
 }
 
 priv fn braille_spinner(spin_tick: u64) -> str {
-    match spin_tick % 10u64 {
-        0u64 => "⠋"
-        1u64 => "⠙"
-        2u64 => "⠹"
-        3u64 => "⠸"
-        4u64 => "⠼"
-        5u64 => "⠴"
-        6u64 => "⠦"
-        7u64 => "⠧"
-        8u64 => "⠇"
-        _ => "⠏"
-    }
-}
-
-priv fn prefix_hint(prefix_key: u8) -> str {
-    let ch = if std.text.is_ascii_lower(prefix_key) { prefix_key } else { 98u8 }
-    "^${std.text.from_scalar(ch.to_u32())}"
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[spin_tick % 10u64].clone()
 }
 
 priv fn compact_badge(sum: PaneStatusSummary, spin_tick: u64) -> str {
@@ -86,10 +71,10 @@ pub enum SidebarRow {
     Header,
     HeaderSep,
     Blank,
-    Workspace { ws_index: u64, ws_id: u64 },
-    PaneTitle { pane_index: u64, pane_id: u64 },
-    PaneMsg { pane_index: u64, pane_id: u64 },
-    PaneProgress { pane_index: u64, pane_id: u64, pct: u8 },
+    Workspace(u64),
+    PaneTitle(u64),
+    PaneMsg(u64),
+    PaneProgress(u64, u8),
     FooterSep,
     FooterLine(u8),
 }
@@ -111,25 +96,23 @@ pub fn build_sidebar_rows(frame: RenderFrame, main_h: u64) -> Vec<SidebarRow> {
             rows.push(.Blank)
         }
         let ws_id = frame.session.workspaces[wi].id
-        rows.push(.Workspace { ws_index: wi, ws_id })
+        rows.push(.Workspace(wi))
 
         for pi in 0u64..frame.session.panes.len() {
             if rows.len() >= main_h { break }
             if frame.session.panes[pi].workspace_id != ws_id { continue }
-            let p_id = frame.session.panes[pi].id
-            rows.push(.PaneTitle { pane_index: pi, pane_id: p_id })
+            rows.push(.PaneTitle(pi))
             if !frame.session.panes[pi].status.msg.is_empty() && rows.len() < main_h {
-                rows.push(.PaneMsg { pane_index: pi, pane_id: p_id })
+                rows.push(.PaneMsg(pi))
             }
             if frame.session.panes[pi].status.progress is .Some(pct) && rows.len() < main_h {
-                rows.push(.PaneProgress { pane_index: pi, pane_id: p_id, pct: std.num.min(pct, 100u8) })
+                rows.push(.PaneProgress(pi, std.num.min(pct, 100u8)))
             }
         }
     }
 
     if main_h >= rows.len() + 4u64 {
-        let footer_top = main_h - 3u64
-        for _ in rows.len()..footer_top {
+        for _ in rows.len()..(main_h - 3u64) {
             rows.push(.Blank)
         }
         rows.push(.FooterSep)
@@ -140,32 +123,30 @@ pub fn build_sidebar_rows(frame: RenderFrame, main_h: u64) -> Vec<SidebarRow> {
     rows
 }
 
-priv fn pane_card_chrome(p: PaneView, is_active: bool, theme: ThemePalette) -> (terminal.Color, Option<terminal.Color>) {
-    if p.status.state == .Blocked {
-        return (theme.pane_hdr_blocked_bg, .Some(theme.state_blocked))
-    }
-    if p.status.state == .Error && p.status.needs_attention {
-        return (theme.pane_hdr_error_bg, .Some(theme.state_error))
-    }
-    if is_active {
-        return (theme.sidebar_active_pane_bg, .Some(theme.accent))
-    }
-    (theme.sidebar_bg, .None)
-}
-
-priv fn draw_card_row_bg(
-    mut grid: terminal.Grid,
+priv fn draw_pane_card_bg(
+    frame: RenderFrame,
+    pane_index: u64,
     row: u64,
     sb_w: u64,
-    bg: terminal.Color,
-    bar: Option<terminal.Color>,
     theme: ThemePalette,
-) {
-    terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), terminal.style_fg_bg(theme.fg, bg))
-    if bar is .Some(bc) && sb_w > 0u64 {
-        let bar_st = terminal.style_fg_bg(legible_fg(bc, bg, theme.fg), bg)
-        terminal.put_grapheme(mut grid, 0u64, row, "▎", bar_st)
+    mut grid: terminal.Grid,
+) -> terminal.Color {
+    let p = frame.session.panes[pane_index]
+    let is_active = frame.session.active_pane == .Some(p.id)
+    let (bg, bar): (terminal.Color, Option<terminal.Color>) = if p.status.state == .Blocked {
+        (theme.pane_hdr_blocked_bg, .Some(theme.state_blocked))
+    } else if p.status.state == .Error && p.status.needs_attention {
+        (theme.pane_hdr_error_bg, .Some(theme.state_error))
+    } else if is_active {
+        (theme.sidebar_active_pane_bg, .Some(theme.accent))
+    } else {
+        (theme.sidebar_bg, .None)
     }
+    terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), terminal.style_fg_bg(theme.fg, bg))
+    if bar is .Some(bc) {
+        terminal.put_grapheme(mut grid, 0u64, row, "▎", terminal.style_fg_bg(legible_fg(bc, bg, theme.fg), bg))
+    }
+    bg
 }
 
 priv fn put_footer_pair(
@@ -179,22 +160,17 @@ priv fn put_footer_pair(
     if sb_w <= 2u64 { return }
     let (k1, l1) = left
     let (k2, l2) = right
-    let max_w = sb_w - 1u64
     let key_st = terminal.style_fg_bg(theme.fg_dim, theme.sidebar_bg)
     let lbl_st = terminal.style_fg_bg(theme.state_idle, theme.sidebar_bg)
-    let sep = " · "
-    let full_w = std.text.str_width(k1) + 1u64 + std.text.str_width(l1)
-        + std.text.str_width(sep) + std.text.str_width(k2) + 1u64 + std.text.str_width(l2)
-    let col: u64 = 1u64
-    if full_w <= max_w {
-        col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, k1, key_st)
-        col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, " $l1$sep", lbl_st)
+    let full = "$k1 $l1 · $k2 $l2"
+    if std.text.str_width(full) <= sb_w - 1u64 {
+        let col = terminal.put_str_clipped(mut grid, 1u64, row, sb_w - 1u64, k1, key_st)
+        col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, " $l1 · ", lbl_st)
         col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, k2, key_st)
         let _ = terminal.put_str_clipped(mut grid, col, row, sb_w - col, " $l2", lbl_st)
         return
     }
-    let compact = "$k1 $l1$sep$k2 $l2"
-    let _ = terminal.put_str_fit(mut grid, 1u64, row, max_w, compact, lbl_st, .Right)
+    let _ = terminal.put_str_fit(mut grid, 1u64, row, sb_w - 1u64, full, lbl_st, .Right)
 }
 
 priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
@@ -203,8 +179,6 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
     let main_h = (frame.rows - 1u16).to_u64()
 
     terminal.clear_rect(mut grid, terminal.rect(0u64, 0u64, sb_w, main_h), terminal.style_fg_bg(theme.fg, theme.sidebar_bg))
-
-    // Vertical separator right of sidebar
     if sb_w < frame.cols.to_u64() {
         terminal.vline(mut grid, sb_w, 0u64, main_h, .Single, terminal.style_fg_bg(theme.border_fg, theme.sidebar_sep_bg))
     }
@@ -212,7 +186,7 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
     let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
     let rows = build_sidebar_rows(frame, main_h)
     let sep_st = terminal.style_fg_bg(theme.border_fg, theme.sidebar_bg)
-    let pfx = prefix_hint(prefix_key)
+    let pfx = std.text.ascii_lower_str(prefix_label(prefix_key))
     for row in 0u64..rows.len() {
         match rows[row] {
             .Header => {
@@ -220,53 +194,40 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                 let hdr_bold = terminal.style_full(theme.fg, hdr_bg, bold)
                 let hdr_dim = terminal.style_fg_bg(theme.fg_dim, hdr_bg)
                 terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), hdr_dim)
-                if sb_w <= 6u64 {
-                    if sb_w > 1u64 {
-                        let _ = terminal.put_str_fit(mut grid, 1u64, row, sb_w - 1u64, "bmux", hdr_bold, .Right)
-                    }
-                    continue
-                }
-                let _ = terminal.put_str_clipped(mut grid, 1u64, row, 4u64, "bmux", hdr_bold)
-                let right_max = sb_w - 7u64
-                let count_txt = " · ${frame.session.panes.len()}p"
-                let full_right = "${frame.session.session_name}$count_txt"
-                let full_w = std.text.str_width(full_right)
-                let count_w = std.text.str_width(count_txt)
-                if full_w <= right_max {
-                    let _ = terminal.put_str_clipped(mut grid, sb_w - 1u64 - full_w, row, full_w, full_right, hdr_dim)
-                } else if right_max > count_w + 2u64 {
-                    let sess_max = right_max - count_w
-                    let start_x = sb_w - 1u64 - right_max
-                    let next_x = terminal.put_str_fit(mut grid, start_x, row, sess_max, frame.session.session_name, hdr_dim, .Right)
-                    let _ = terminal.put_str_clipped(mut grid, next_x, row, count_w, count_txt, hdr_dim)
-                } else {
-                    let short_count = "${frame.session.panes.len()}p"
-                    let sc_w = std.text.str_width(short_count)
-                    if sc_w <= right_max {
-                        let _ = terminal.put_str_clipped(mut grid, sb_w - 1u64 - sc_w, row, sc_w, short_count, hdr_dim)
+                let _ = terminal.put_str_fit(mut grid, 1u64, row, sb_w - 1u64, "bmux", hdr_bold, .Right)
+                if sb_w > 7u64 {
+                    let right_max = sb_w - 7u64
+                    let count_txt = " · ${frame.session.panes.len()}p"
+                    let full_right = "${frame.session.session_name}$count_txt"
+                    let full_w = std.text.str_width(full_right)
+                    let count_w = std.text.str_width(count_txt)
+                    if full_w <= right_max {
+                        let _ = terminal.put_str_clipped(mut grid, sb_w - 1u64 - full_w, row, full_w, full_right, hdr_dim)
+                    } else if right_max > count_w + 2u64 {
+                        let start_x = sb_w - 1u64 - right_max
+                        let next_x = terminal.put_str_fit(mut grid, start_x, row, right_max - count_w, frame.session.session_name, hdr_dim, .Right)
+                        let _ = terminal.put_str_clipped(mut grid, next_x, row, count_w, count_txt, hdr_dim)
                     }
                 }
             }
-            .HeaderSep | .FooterSep => {
-                terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
-            }
+            .HeaderSep | .FooterSep => terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
             .Blank => ()
-            .Workspace { ws_index, ws_id } => {
-                let ws = frame.session.workspaces[ws_index].clone()
-                let is_ws_active = frame.session.active_ws == .Some(ws_id)
+            .Workspace(ws_index) => {
+                let ws = frame.session.workspaces[ws_index]
+                let is_ws_active = frame.session.active_ws == .Some(ws.id)
                 let ws_bg = if is_ws_active { theme.sidebar_active_ws_bg } else { theme.sidebar_bg }
-                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), terminal.style_fg_bg(theme.fg_dim, ws_bg))
+                let dim_st = terminal.style_fg_bg(theme.fg_dim, ws_bg)
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), dim_st)
 
                 let ws_panes: u64 = 0u64
                 let has_blocked = false
                 let has_error = false
-                for pi in 0u64..frame.session.panes.len() {
-                    if frame.session.panes[pi].workspace_id != ws_id { continue }
+                for p in frame.session.panes {
+                    if p.workspace_id != ws.id { continue }
                     ws_panes += 1u64
-                    let pst = frame.session.panes[pi].status.state
-                    if pst == .Blocked {
+                    if p.status.state == .Blocked {
                         has_blocked = true
-                    } else if pst == .Error && frame.session.panes[pi].status.needs_attention {
+                    } else if p.status.state == .Error && p.status.needs_attention {
                         has_error = true
                     }
                 }
@@ -281,48 +242,29 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                     if show_dot {
                         let dot_fg = if has_blocked { theme.state_blocked } else { theme.state_error }
                         terminal.put_grapheme(mut grid, rx, row, "◆", terminal.style_full(dot_fg, ws_bg, bold))
-                        let _ = terminal.put_str_clipped(mut grid, rx + 2u64, row, count_w, count_txt, terminal.style_fg_bg(theme.fg_dim, ws_bg))
-                    } else {
-                        let _ = terminal.put_str_clipped(mut grid, rx, row, count_w, count_txt, terminal.style_fg_bg(theme.fg_dim, ws_bg))
                     }
+                    let _ = terminal.put_str_clipped(mut grid, sb_w - 1u64 - count_w, row, count_w, count_txt, dim_st)
                 }
 
-                let left_end = if has_right { sb_w - 2u64 - right_w } else if sb_w > 1u64 { sb_w - 1u64 } else { sb_w }
-                let col: u64 = 1u64
+                let left_end = if has_right { sb_w - 2u64 - right_w } else { sb_w - 1u64 }
+                let m_st = if is_ws_active { terminal.style_full(theme.accent, ws_bg, bold) } else { dim_st }
+                terminal.put_grapheme(mut grid, 1u64, row, if is_ws_active { "▾" } else { "▸" }, m_st)
+                let col = terminal.put_str_clipped(mut grid, 2u64, row, if left_end > 2u64 { left_end - 2u64 } else { 0u64 }, " ${ws_index + 1u64} ", terminal.style_fg_bg(theme.state_idle, ws_bg))
                 if col < left_end {
-                    let marker = if is_ws_active { "▾" } else { "▸" }
-                    let m_st = if is_ws_active {
-                        terminal.style_full(theme.accent, ws_bg, bold)
-                    } else {
-                        terminal.style_fg_bg(theme.fg_dim, ws_bg)
-                    }
-                    terminal.put_grapheme(mut grid, col, row, marker, m_st)
-                    col += 1u64
-                }
-                if col < left_end {
-                    let idx_st = terminal.style_fg_bg(theme.state_idle, ws_bg)
-                    col = terminal.put_str_clipped(mut grid, col, row, left_end - col, " ${ws_index + 1u64} ", idx_st)
-                }
-                if col < left_end {
-                    let name_st = if is_ws_active {
-                        terminal.style_full(theme.fg, ws_bg, bold)
-                    } else {
-                        terminal.style_fg_bg(theme.fg_dim, ws_bg)
-                    }
+                    let name_st = if is_ws_active { terminal.style_full(theme.fg, ws_bg, bold) } else { dim_st }
                     let _ = terminal.put_str_fit(mut grid, col, row, left_end - col, ws.name, name_st, .Right)
                 }
             }
-            .PaneTitle { pane_index, pane_id } => {
-                let p = frame.session.panes[pane_index].clone()
-                let is_p_active = frame.session.active_pane == .Some(pane_id)
-                let (p_bg, bar) = pane_card_chrome(p, is_p_active, theme)
-                draw_card_row_bg(mut grid, row, sb_w, p_bg, bar, theme)
+            .PaneTitle(pane_index) => {
+                let p = frame.session.panes[pane_index]
+                let is_p_active = frame.session.active_pane == .Some(p.id)
+                let p_bg = draw_pane_card_bg(frame, pane_index, row, sb_w, theme, mut grid)
 
                 let badge = compact_badge(p.status, spin_tick)
                 let badge_w = std.text.str_width(badge)
                 let has_badge = sb_w > badge_w + 5u64
-                let badge_x = if has_badge { sb_w - 1u64 - badge_w } else { sb_w }
-                let left_end = if has_badge { badge_x - 1u64 } else if sb_w > 1u64 { sb_w - 1u64 } else { sb_w }
+                let badge_x = sb_w - 1u64 - badge_w
+                let left_end = if has_badge { badge_x - 1u64 } else { sb_w - 1u64 }
 
                 if left_end > 2u64 {
                     let id_txt = "p${p.id} "
@@ -345,21 +287,15 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                     let _ = terminal.put_str_clipped(mut grid, badge_x, row, badge_w, badge, b_st)
                 }
             }
-            .PaneMsg { pane_index, pane_id } => {
-                let p = frame.session.panes[pane_index].clone()
-                let is_p_active = frame.session.active_pane == .Some(pane_id)
-                let (p_bg, bar) = pane_card_chrome(p, is_p_active, theme)
-                draw_card_row_bg(mut grid, row, sb_w, p_bg, bar, theme)
+            .PaneMsg(pane_index) => {
+                let p_bg = draw_pane_card_bg(frame, pane_index, row, sb_w, theme, mut grid)
                 if sb_w > 3u64 {
                     let msg_st = terminal.style_fg_bg(legible_fg(theme.fg_dim, p_bg, theme.badge_ink_fg), p_bg)
-                    let _ = terminal.put_str_fit(mut grid, 2u64, row, sb_w - 3u64, p.status.msg, msg_st, .Right)
+                    let _ = terminal.put_str_fit(mut grid, 2u64, row, sb_w - 3u64, frame.session.panes[pane_index].status.msg, msg_st, .Right)
                 }
             }
-            .PaneProgress { pane_index, pane_id, pct } => {
-                let p = frame.session.panes[pane_index].clone()
-                let is_p_active = frame.session.active_pane == .Some(pane_id)
-                let (p_bg, bar) = pane_card_chrome(p, is_p_active, theme)
-                draw_card_row_bg(mut grid, row, sb_w, p_bg, bar, theme)
+            .PaneProgress(pane_index, pct) => {
+                let p_bg = draw_pane_card_bg(frame, pane_index, row, sb_w, theme, mut grid)
                 if sb_w > 3u64 {
                     let avail = sb_w - 3u64
                     let pct_txt = " $pct%"
@@ -369,15 +305,11 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                         let bar_w = avail - pct_w
                         let filled = (bar_w * pct.to_u64() + 50u64) / 100u64
                         if pct > 0u8 && filled == 0u64 { filled = 1u64 }
-                        if filled > bar_w { filled = bar_w }
-                        let fill_st = terminal.style_fg_bg(legible_fg(state_color(theme, p.status.state), p_bg, theme.accent), p_bg)
+                        let fill_st = terminal.style_fg_bg(legible_fg(state_color(theme, frame.session.panes[pane_index].status.state), p_bg, theme.accent), p_bg)
                         let track_st = terminal.style_fg_bg(legible_fg(theme.border_fg, p_bg, theme.fg_dim), p_bg)
                         for i in 0u64..bar_w {
-                            if i < filled {
-                                terminal.put_grapheme(mut grid, 2u64 + i, row, "━", fill_st)
-                            } else {
-                                terminal.put_grapheme(mut grid, 2u64 + i, row, "─", track_st)
-                            }
+                            let (glyph, st) = if i < filled { ("━", fill_st) } else { ("─", track_st) }
+                            terminal.put_grapheme(mut grid, 2u64 + i, row, glyph, st)
                         }
                         let _ = terminal.put_str_clipped(mut grid, 2u64 + bar_w, row, pct_w, pct_txt, pct_st)
                     } else {
@@ -564,6 +496,7 @@ priv fn render_pane(
         let left_end = if has_badge { badge_x - 1u64 } else if rw > 1u64 { rx0 + rw - 1u64 } else { rx0 + rw }
 
         let col = rx0 + 1u64
+        let dim_fg = legible_fg(if pane_copy is .Some(_) { theme.pane_hdr_copy_fg } else { theme.pane_hdr_dim_fg }, hdr_bg, hdr_fg)
         if col < left_end {
             let dot = if is_active { "●" } else { "○" }
             let raw_dot_fg = if pane_copy is .Some(_) {
@@ -582,16 +515,13 @@ priv fn render_pane(
             col += 2u64
         }
         if has_meta && col < left_end {
-            let id_fg = if pane_copy is .Some(_) { theme.pane_hdr_copy_fg } else { theme.pane_hdr_dim_fg }
-            let id_st = terminal.style_fg_bg(legible_fg(id_fg, hdr_bg, hdr_fg), hdr_bg)
-            col = terminal.put_str_clipped(mut grid, col, ry, left_end - col, "p${pane.pane_id} ", id_st)
+            col = terminal.put_str_clipped(mut grid, col, ry, left_end - col, "p${pane.pane_id} ", terminal.style_fg_bg(dim_fg, hdr_bg))
         }
         if col < left_end {
             col = terminal.put_str_fit(mut grid, col, ry, left_end - col, title_txt, hdr_st, .Right)
         }
         if !msg_txt.is_empty() && col + 4u64 <= left_end {
-            let msg_fg = if pane_copy is .Some(_) { theme.pane_hdr_copy_fg } else { theme.pane_hdr_dim_fg }
-            let msg_st = terminal.style_full(legible_fg(msg_fg, hdr_bg, hdr_fg), hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_DIM })
+            let msg_st = terminal.style_full(dim_fg, hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_DIM })
             let _ = terminal.put_str_fit(mut grid, col, ry, left_end - col, " — $msg_txt", msg_st, .Right)
         }
         if has_badge {
@@ -659,53 +589,21 @@ priv fn render_pane(
     }
 }
 
-priv fn has_vert_line(frame: RenderFrame, sb_w: u64, main_h: u64, x: u64, y: u64) -> bool {
-    if sb_w > 0u64 && sb_w < frame.cols.to_u64() && x == sb_w && y < main_h {
+priv fn has_div_line(frame: RenderFrame, axis: SplitAxis, sb_w: u64, main_h: u64, x: u64, y: u64) -> bool {
+    if axis == .Horizontal && sb_w > 0u64 && sb_w < frame.cols.to_u64() && x == sb_w && y < main_h {
         return true
     }
     for d in frame.dividers {
-        if d.axis == .Horizontal {
-            let dx = d.x.to_u64()
-            let dy = d.y.to_u64()
-            if x == dx && y >= dy && y < dy + d.len.to_u64() {
-                return true
-            }
+        if d.axis != axis { continue }
+        let dx = d.x.to_u64()
+        let dy = d.y.to_u64()
+        let hit = match axis {
+            .Horizontal => x == dx && y >= dy && y < dy + d.len.to_u64()
+            .Vertical => y == dy && x >= dx && x < dx + d.len.to_u64()
         }
+        if hit { return true }
     }
     false
-}
-
-priv fn has_horiz_line(frame: RenderFrame, x: u64, y: u64) -> bool {
-    for d in frame.dividers {
-        if d.axis == .Vertical {
-            let dx = d.x.to_u64()
-            let dy = d.y.to_u64()
-            if y == dy && x >= dx && x < dx + d.len.to_u64() {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn box_junction(up: bool, down: bool, left: bool, right: bool) -> str {
-    let m: u8 = (if up { 1u8 } else { 0u8 })
-        | (if down { 2u8 } else { 0u8 })
-        | (if left { 4u8 } else { 0u8 })
-        | (if right { 8u8 } else { 0u8 })
-    match m {
-        15u8 => "┼"
-        11u8 => "├"
-        7u8 => "┤"
-        14u8 => "┬"
-        13u8 => "┴"
-        10u8 => "┌"
-        6u8 => "┐"
-        9u8 => "└"
-        5u8 => "┘"
-        1u8 | 2u8 | 3u8 => "│"
-        _ => "─"
-    }
 }
 
 priv fn put_junction(
@@ -714,16 +612,15 @@ priv fn put_junction(
     main_h: u64,
     x: u64,
     y: u64,
-    div_st: terminal.Style,
-    sb_border_st: terminal.Style,
+    st: terminal.Style,
     mut grid: terminal.Grid,
 ) {
-    let up = y > 0u64 && has_vert_line(frame, sb_w, main_h, x, y - 1u64)
-    let down = has_vert_line(frame, sb_w, main_h, x, y + 1u64)
-    let left = x > 0u64 && has_horiz_line(frame, x - 1u64, y)
-    let right = has_horiz_line(frame, x + 1u64, y)
-    let st = if sb_w > 0u64 && x == sb_w { sb_border_st } else { div_st }
-    terminal.put_grapheme(mut grid, x, y, box_junction(up, down, left, right), st)
+    let glyphs = ["─", "│", "│", "│", "─", "┘", "┐", "┤", "─", "└", "┌", "├", "─", "┴", "┬", "┼"]
+    let m: u64 = (if y > 0u64 && has_div_line(frame, .Horizontal, sb_w, main_h, x, y - 1u64) { 1u64 } else { 0u64 })
+        | (if has_div_line(frame, .Horizontal, sb_w, main_h, x, y + 1u64) { 2u64 } else { 0u64 })
+        | (if x > 0u64 && has_div_line(frame, .Vertical, sb_w, main_h, x - 1u64, y) { 4u64 } else { 0u64 })
+        | (if has_div_line(frame, .Vertical, sb_w, main_h, x + 1u64, y) { 8u64 } else { 0u64 })
+    terminal.put_grapheme(mut grid, x, y, glyphs[m], st)
 }
 
 priv fn render_dividers(frame: RenderFrame, theme: ThemePalette, mut grid: terminal.Grid) {
@@ -746,20 +643,18 @@ priv fn render_dividers(frame: RenderFrame, theme: ThemePalette, mut grid: termi
         let hx0 = h.x.to_u64()
         let hx1 = hx0 + h.len.to_u64()
 
-        if sb_w > 0u64 && sb_w < frame.cols.to_u64() && hy < main_h {
-            if sb_w + 1u64 == hx0 || sb_w == hx1 || (sb_w >= hx0 && sb_w < hx1) {
-                put_junction(frame, sb_w, main_h, sb_w, hy, div_st, sb_border_st, mut grid)
-            }
+        if sb_w > 0u64 && sb_w < frame.cols.to_u64() && hy < main_h && sb_w + 1u64 >= hx0 && sb_w <= hx1 {
+            put_junction(frame, sb_w, main_h, sb_w, hy, sb_border_st, mut grid)
         }
         for v in frame.dividers {
             if v.axis != .Horizontal { continue }
             let vx = v.x.to_u64()
             let vy0 = v.y.to_u64()
             let vy1 = vy0 + v.len.to_u64()
-            let on_v = hy >= vy0 && hy < vy1 && (vx + 1u64 == hx0 || vx == hx1 || (vx >= hx0 && vx < hx1))
+            let on_v = hy >= vy0 && hy < vy1 && vx + 1u64 >= hx0 && vx <= hx1
             let on_h = vx >= hx0 && vx < hx1 && (hy + 1u64 == vy0 || hy == vy1)
             if on_v || on_h {
-                put_junction(frame, sb_w, main_h, vx, hy, div_st, sb_border_st, mut grid)
+                put_junction(frame, sb_w, main_h, vx, hy, div_st, mut grid)
             }
         }
     }
@@ -861,35 +756,35 @@ priv fn render_status_bar(
     // 3. Mode details / flash / icon-prefixed attention summary
     if router.rename_active {
         put_seg(mut grid, mut col, y, w, " ${router.rename_buf}", terminal.style_fg_bg(fg_hi, bg))
-    } else if router.copy_mode {
-        if copy_cursor is .Some(cc) {
-            put_seg(mut grid, mut col, y, w, " p${cc.pane_id} L${cc.row.to_u64() + 1u64}:C${cc.col.to_u64() + 1u64}", terminal.style_fg_bg(fg_hi, bg))
-        }
-        if router.search_active {
-            put_seg(mut grid, mut col, y, w, " /${router.search_buf}", terminal.style_fg_bg(fg_hi, bg))
+    } else {
+        if router.copy_mode {
+            if copy_cursor is .Some(cc) {
+                put_seg(mut grid, mut col, y, w, " p${cc.pane_id} L${cc.row.to_u64() + 1u64}:C${cc.col.to_u64() + 1u64}", terminal.style_fg_bg(fg_hi, bg))
+            }
+            if router.search_active {
+                put_seg(mut grid, mut col, y, w, " /${router.search_buf}", terminal.style_fg_bg(fg_hi, bg))
+            }
         }
         if !flash_msg.is_empty() {
             put_seg(mut grid, mut col, y, w, "  $flash_msg", terminal.style_fg_bg(theme.flash_fg, bg))
-        }
-    } else if !flash_msg.is_empty() {
-        put_seg(mut grid, mut col, y, w, "  $flash_msg", terminal.style_fg_bg(theme.flash_fg, bg))
-    } else {
-        if blocked_n > 0u64 {
-            put_seg(mut grid, mut col, y, w, "  ◆ $blocked_n blocked", terminal.style_full(theme.state_blocked, bg, bold))
-        }
-        if error_n > 0u64 {
-            put_seg(mut grid, mut col, y, w, "  ✕ $error_n error", terminal.style_full(theme.state_error, bg, bold))
-        }
-        if working_n > 0u64 {
-            put_seg(mut grid, mut col, y, w, "  ${braille_spinner(spin_tick)} $working_n working", terminal.style_fg_bg(theme.state_working, bg))
-        }
-        if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 {
-            put_seg(mut grid, mut col, y, w, "  ✓ all clear", terminal.style_fg_bg(theme.state_done, bg))
+        } else if !router.copy_mode {
+            if blocked_n > 0u64 {
+                put_seg(mut grid, mut col, y, w, "  ◆ $blocked_n blocked", terminal.style_full(theme.state_blocked, bg, bold))
+            }
+            if error_n > 0u64 {
+                put_seg(mut grid, mut col, y, w, "  ✕ $error_n error", terminal.style_full(theme.state_error, bg, bold))
+            }
+            if working_n > 0u64 {
+                put_seg(mut grid, mut col, y, w, "  ${braille_spinner(spin_tick)} $working_n working", terminal.style_fg_bg(theme.state_working, bg))
+            }
+            if blocked_n == 0u64 && error_n == 0u64 && working_n == 0u64 {
+                put_seg(mut grid, mut col, y, w, "  ✓ all clear", terminal.style_fg_bg(theme.state_done, bg))
+            }
         }
     }
 
     // 4. Progressive right-aligned keycap hints
-    let pfx = prefix_hint(router.prefix_key)
+    let pfx = std.text.ascii_lower_str(prefix_label(router.prefix_key))
     let hints: Vec<(str, str)> = if router.rename_active {
         [("Enter", "confirm"), ("Esc", "cancel")]
     } else if router.copy_mode {

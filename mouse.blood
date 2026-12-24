@@ -371,10 +371,8 @@ priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
     let r = row.to_u64()
     if r >= rows.len() { return .Noop }
     match rows[r] {
-        .Workspace { ws_id, .. } => .FocusWorkspace(ws_id)
-        .PaneTitle { pane_id, .. } => .FocusPane(pane_id)
-        .PaneMsg { pane_id, .. } => .FocusPane(pane_id)
-        .PaneProgress { pane_id, .. } => .FocusPane(pane_id)
+        .Workspace(wi) => .FocusWorkspace(frame.session.workspaces[wi].id)
+        .PaneTitle(pi) | .PaneMsg(pi) | .PaneProgress(pi, _) => .FocusPane(frame.session.panes[pi].id)
         _ => .Noop
     }
 }
