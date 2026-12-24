@@ -30,7 +30,7 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
-VER="v0.1.0"
+VER="v0.1.1"
 curl -fsSLO "https://github.com/qapquiz/bmux/releases/download/${VER}/bmux-${VER}-${TARGET}.tar.gz"
 tar -xzf "bmux-${VER}-${TARGET}.tar.gz"
 install -m 755 "bmux-${VER}-${TARGET}/bmux" ~/.local/bin/bmux
