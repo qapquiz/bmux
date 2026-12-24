@@ -85,6 +85,7 @@ pub struct WirePaneFrame {
     pub scroll_offset: u64,
     pub mouse_tracking: u8 = 0u8,
     pub alt_screen: bool = false,
+    pub kitty_event_types: bool = false,
     pub rows: Vec<WireRow>,
 }
 
@@ -98,6 +99,35 @@ pub struct RenderFrame {
     pub session: SessionSnapshot,
     pub dividers: Vec<Divider>,
     pub panes: Vec<WirePaneFrame>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PaneInputEvent {
+    Key {
+        pane_id: Option<u64>,
+        code: u32,
+        mods: u8,
+        kind: u8,
+        key: u32,
+        us_key: u32,
+    },
+    Paste {
+        pane_id: Option<u64>,
+        text: str,
+    },
+    Focus {
+        pane_id: Option<u64>,
+        gained: bool,
+    },
+    Mouse {
+        pane_id: u64,
+        focus: bool,
+        kind: u8,
+        button: u8,
+        col: u32,
+        row: u32,
+        mods: u8,
+    },
 }
 
 @derive(Eq, Show, std.Json)
@@ -172,6 +202,7 @@ pub enum IpcRequest {
         data: str,
         enter: bool,
     },
+    PaneInput(PaneInputEvent),
     ReadPane {
         pane_id: Option<u64>,
         lines: u64,
@@ -181,15 +212,6 @@ pub enum IpcRequest {
         pane_id: Option<u64>,
         mode: str,
         delta: i64,
-    },
-    PaneMouse {
-        pane_id: u64,
-        focus: bool,
-        kind: u8,
-        button: u8,
-        col: u32,
-        row: u32,
-        mods: u8,
     },
     SearchPane {
         pane_id: Option<u64>,

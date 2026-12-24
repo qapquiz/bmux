@@ -505,6 +505,7 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         .Any => 4u8
     }
     let alt_screen = pane.term.modes.screen is .Alternate
+    let kitty_event_types = pane.term.kitty_flags().event_types()
 
     WirePaneFrame {
         pane_id: pane.id,
@@ -516,6 +517,7 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         scroll_offset: snap.scroll.viewport_offset,
         mouse_tracking,
         alt_screen,
+        kitty_event_types,
         rows: wire_rows,
     }
 }
@@ -904,6 +906,134 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Ok)
             }
         }
+        .PaneInput(inp) => {
+            match inp {
+                .Key { pane_id, code, mods, kind, key, us_key } => {
+                    let pid = match d.resolve_pane_target(pane_id) {
+                        .Ok(id) => id
+                        .Err(msg) => {
+                            if !d.clients[client_idx].attached {
+                                d.queue_response(client_idx, .Error { message: msg })
+                            }
+                            return
+                        }
+                    }
+                    let .Some(lidx) = d.find_live_pane(pid) else {
+                        if !d.clients[client_idx].attached {
+                            d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
+                        }
+                        return
+                    }
+                    if kind != terminal.KEY_RELEASE && d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                        d.live_panes[lidx].term.scroll(.Bottom)
+                        d.dirty_state = true
+                    }
+                    let us_opt: Option<u32> = if us_key == 0u32 { .None } else { .Some(us_key) }
+                    if to_vt_key_event(code, mods, kind, key, us_opt) is .Some(vt_ev) {
+                        let encoded = d.live_panes[lidx].term.encode_key(vt_ev, .Both)
+                        if encoded.len() > 0u64 {
+                            let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                        }
+                    }
+                    if !d.clients[client_idx].attached {
+                        d.queue_response(client_idx, .Ok)
+                    }
+                }
+                .Paste { pane_id, text } => {
+                    let pid = match d.resolve_pane_target(pane_id) {
+                        .Ok(id) => id
+                        .Err(msg) => {
+                            if !d.clients[client_idx].attached {
+                                d.queue_response(client_idx, .Error { message: msg })
+                            }
+                            return
+                        }
+                    }
+                    let .Some(lidx) = d.find_live_pane(pid) else {
+                        if !d.clients[client_idx].attached {
+                            d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
+                        }
+                        return
+                    }
+                    if d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                        d.live_panes[lidx].term.scroll(.Bottom)
+                        d.dirty_state = true
+                    }
+                    if !text.is_empty() {
+                        let encoded = d.live_panes[lidx].term.encode_paste(text)
+                        if encoded.len() > 0u64 {
+                            let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                        }
+                    }
+                    if !d.clients[client_idx].attached {
+                        d.queue_response(client_idx, .Ok)
+                    }
+                }
+                .Focus { pane_id, gained } => {
+                    let pid = match d.resolve_pane_target(pane_id) {
+                        .Ok(id) => id
+                        .Err(_) => return
+                    }
+                    let .Some(lidx) = d.find_live_pane(pid) else { return }
+                    let encoded = d.live_panes[lidx].term.encode_focus(gained)
+                    if encoded.len() > 0u64 {
+                        let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                    }
+                    if !d.clients[client_idx].attached {
+                        d.queue_response(client_idx, .Ok)
+                    }
+                }
+                .Mouse { pane_id, focus, kind, button, col, row, mods } => {
+                    let focus_changed = false
+                    if focus {
+                        let prev_active = d.model.active_pane_id()
+                        if d.model.focus_pane(pane_id) {
+                            if prev_active != .Some(pane_id) {
+                                focus_changed = true
+                            }
+                        }
+                    }
+                    let .Some(lidx) = d.find_live_pane(pane_id) else {
+                        if focus_changed {
+                            d.reply_or_mark_dirty(client_idx, .Ok)
+                        } else if !d.clients[client_idx].attached {
+                            d.queue_response(client_idx, .Error { message: "pane $pane_id has no live terminal" })
+                        }
+                        return
+                    }
+
+                    let is_vwheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+                    if is_vwheel && d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                        let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
+                        d.live_panes[lidx].term.scroll(.Delta(delta))
+                        d.reply_or_mark_dirty(client_idx, .Ok)
+                        return
+                    }
+
+                    let forwarded = false
+                    if to_vt_mouse_event(kind, button, col, row, mods) is .Some(vt_ev) {
+                        let encoded = d.live_panes[lidx].term.encode_mouse(vt_ev)
+                        if encoded.len() > 0u64 {
+                            let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                            forwarded = true
+                        }
+                    }
+
+                    if !forwarded && is_vwheel && (d.live_panes[lidx].term.modes.screen is .Primary) {
+                        let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
+                        d.live_panes[lidx].term.scroll(.Delta(delta))
+                        d.reply_or_mark_dirty(client_idx, .Ok)
+                        return
+                    }
+
+                    if focus_changed {
+                        d.reply_or_mark_dirty(client_idx, .Ok)
+                    } else if !d.clients[client_idx].attached {
+                        d.queue_response(client_idx, .Ok)
+                    }
+                }
+            }
+        }
         .ReadPane { pane_id, lines, scrollback } => {
             let pid = match d.resolve_pane_target(pane_id) {
                 .Ok(id) => id
@@ -977,55 +1107,6 @@ priv fn Daemon.handle_request(
             }
             d.live_panes[lidx].term.scroll(target)
             d.reply_or_mark_dirty(client_idx, .Ok)
-        }
-        .PaneMouse { pane_id, focus, kind, button, col, row, mods } => {
-            let focus_changed = false
-            if focus {
-                let prev_active = d.model.active_pane_id()
-                if d.model.focus_pane(pane_id) {
-                    if prev_active != .Some(pane_id) {
-                        focus_changed = true
-                    }
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pane_id) else {
-                if focus_changed {
-                    d.reply_or_mark_dirty(client_idx, .Ok)
-                } else if !d.clients[client_idx].attached {
-                    d.queue_response(client_idx, .Error { message: "pane $pane_id has no live terminal" })
-                }
-                return
-            }
-
-            let is_vwheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
-            if is_vwheel && d.live_panes[lidx].term.viewport_offset() > 0u64 {
-                let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
-                d.live_panes[lidx].term.scroll(.Delta(delta))
-                d.reply_or_mark_dirty(client_idx, .Ok)
-                return
-            }
-
-            let forwarded = false
-            if to_vt_mouse_event(kind, button, col, row, mods) is .Some(vt_ev) {
-                let encoded = d.live_panes[lidx].term.encode_mouse(vt_ev)
-                if encoded.len() > 0u64 {
-                    let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
-                    forwarded = true
-                }
-            }
-
-            if !forwarded && is_vwheel && (d.live_panes[lidx].term.modes.screen is .Primary) {
-                let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
-                d.live_panes[lidx].term.scroll(.Delta(delta))
-                d.reply_or_mark_dirty(client_idx, .Ok)
-                return
-            }
-
-            if focus_changed {
-                d.reply_or_mark_dirty(client_idx, .Ok)
-            } else if !d.clients[client_idx].attached {
-                d.queue_response(client_idx, .Ok)
-            }
         }
         .SearchPane { pane_id, query } => {
             let pid = match d.resolve_pane_target(pane_id) {

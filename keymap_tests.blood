@@ -41,18 +41,53 @@ test "direct Alt shortcuts route attention, sidebar, workspaces, and directional
     assert r.handle_event(km_key(51u32, terminal.MOD_ALT), empty) == .FocusWorkspaceIndex(2u64)
 }
 
-test "normal keys, Ctrl chords, arrows, and releases encode properly" {
+priv fn km_enc(t: vt.Terminal, code: u32, mods: u8, kind: u8, key: u32) -> str {
+    match to_vt_key_event(code, mods, kind, key, .None) {
+        .Some(ev) => t.encode_key(ev, .Both).to_str() ?? ""
+        .None => ""
+    }
+}
+
+test "normal keys, Ctrl chords, arrows, modified Enter, and Kitty protocol encode properly" {
     let r = KeyRouter.with_prefix(98u8)
     let empty: [u8] = []
 
-    assert r.handle_event(km_key(97u32, 0u8), empty) == .Forward("a")
-    assert r.handle_event(km_key(99u32, terminal.MOD_CTRL), empty) == .Forward("\x03")
-    assert r.handle_event(km_key(terminal.KEY_ENTER, 0u8), empty) == .Forward("\r")
-    assert r.handle_event(km_key(terminal.KEY_UP, 0u8), empty) == .Forward("\x1b[A")
-    assert r.handle_event(km_key(terminal.KEY_RIGHT, terminal.MOD_CTRL), empty) == .Forward("\x1b[1;5C")
+    assert r.handle_event(km_key(97u32, 0u8), empty) == .ForwardKey { code: 97u32, mods: 0u8, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None }
+    assert r.handle_event(km_key(terminal.KEY_ENTER, terminal.MOD_CTRL), empty)
+        == .ForwardKey { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 0u32, us_key: .None }
 
-    let rel = terminal.Event.Key { code: 97u32, mods: 0u8, kind: terminal.KEY_RELEASE }
-    assert r.handle_event(rel, empty) == .Noop
+    // Legacy terminal encoding (normal shell)
+    let t = vt.Terminal.new(20u64, 80u64)
+    assert km_enc(t, 97u32, 0u8, terminal.KEY_PRESS, 97u32) == "a"
+    assert km_enc(t, 65u32, terminal.MOD_SHIFT, terminal.KEY_PRESS, 97u32) == "A"
+    assert km_enc(t, 99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, 99u32) == "\x03"
+    assert km_enc(t, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 13u32) == "\r"
+    assert km_enc(t, terminal.KEY_UP, 0u8, terminal.KEY_PRESS, 0u32) == "\x1b[A"
+    assert km_enc(t, terminal.KEY_RIGHT, terminal.MOD_CTRL, terminal.KEY_PRESS, 0u32) == "\x1b[1;5C"
+    assert km_enc(t, 97u32, 0u8, terminal.KEY_RELEASE, 97u32) == ""
+
+    // DECCKM application cursor mode (?1h)
+    t.feed(b"\x1b[?1h")
+    assert km_enc(t, terminal.KEY_UP, 0u8, terminal.KEY_PRESS, 0u32) == "\x1bOA"
+    t.feed(b"\x1b[?1l")
+
+    // xterm modifyOtherKeys level 2 (CSI > 4 ; 2 m) -> Ctrl+Enter and Shift+Enter disambiguated
+    t.feed(b"\x1b[>4;2m")
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS, 13u32) == "\x1b[27;5;13~"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_SHIFT, terminal.KEY_PRESS, 13u32) == "\x1b[27;2;13~"
+    t.feed(b"\x1b[>4;0m")
+
+    // Kitty keyboard protocol disambiguate (CSI > 1 u, used by Claude Code / Neovim / Helix)
+    t.feed(b"\x1b[>1u")
+    assert km_enc(t, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, 13u32) == "\r"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS, 13u32) == "\x1b[13;5u"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_SHIFT, terminal.KEY_PRESS, 13u32) == "\x1b[13;2u"
+    assert km_enc(t, terminal.KEY_ENTER, terminal.MOD_ALT, terminal.KEY_PRESS, 13u32) == "\x1b[13;3u"
+    assert km_enc(t, 99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, 99u32) == "\x1b[99;5u"
+
+    // Bracketed paste (?2004h)
+    t.feed(b"\x1b[?2004h")
+    assert (t.encode_paste("line1\nline2").to_str() ?? "") == "\x1b[200~line1\nline2\x1b[201~"
 }
 
 test "copy mode scrolls, searches, yanks, and exits cleanly" {

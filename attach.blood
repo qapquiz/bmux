@@ -40,6 +40,19 @@ priv fn split_axis_str(a: SplitAxis) -> str {
     }
 }
 
+priv fn active_pane_wants_key_releases(frame_opt: Option<RenderFrame>) -> bool {
+    let .Some(f) = frame_opt else { return false }
+    let .Some(ap) = f.session.active_pane else { return false }
+    let i: u64 = 0u64
+    while i < f.panes.len() {
+        if f.panes[i].pane_id == ap {
+            return f.panes[i].kitty_event_types
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn frame_has_working_pane(f: RenderFrame) -> bool {
     let i: u64 = 0u64
     while i < f.session.panes.len() {
@@ -242,6 +255,12 @@ pub fn run_attach(
                         continue
                     }
 
+                    if ev is .Focus { gained } {
+                        let _ = send_req_nonblock(sock_fd, .PaneInput(.Focus { pane_id: .None, gained }))
+                        ev_guard += 1u64
+                        continue
+                    }
+
                     if ev is .Background { light, .. } {
                         host_is_light = light
                         if active_theme_name == "auto" {
@@ -272,7 +291,7 @@ pub fn run_attach(
                                     let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(pane_id), mode: "delta", delta })
                                 }
                                 .PaneMouse { pane_id, focus, kind: mk, button: mb, col: mc, row: mr, mods: mm } => {
-                                    let _ = send_req_nonblock(sock_fd, .PaneMouse {
+                                    let _ = send_req_nonblock(sock_fd, .PaneInput(.Mouse {
                                         pane_id,
                                         focus,
                                         kind: mk,
@@ -280,7 +299,7 @@ pub fn run_attach(
                                         col: mc,
                                         row: mr,
                                         mods: mm,
-                                    })
+                                    }))
                                 }
                                 .ResizePane { pane_id, axis, delta_permille } => {
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id, axis: split_axis_str(axis), delta_permille })
@@ -337,6 +356,25 @@ pub fn run_attach(
                         }
                         .Forward(data) => {
                             let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
+                        }
+                        .ForwardKey { code, mods, kind, key, us_key } => {
+                            if kind != terminal.KEY_RELEASE || active_pane_wants_key_releases(latest_frame) {
+                                let uk: u32 = match us_key {
+                                    .Some(v) => v
+                                    .None => 0u32
+                                }
+                                let _ = send_req_nonblock(sock_fd, .PaneInput(.Key {
+                                    pane_id: .None,
+                                    code,
+                                    mods,
+                                    kind,
+                                    key,
+                                    us_key: uk,
+                                }))
+                            }
+                        }
+                        .ForwardPaste(text) => {
+                            let _ = send_req_nonblock(sock_fd, .PaneInput(.Paste { pane_id: .None, text }))
                         }
                         .SplitHorizontal => {
                             let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
