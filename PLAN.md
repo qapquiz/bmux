@@ -144,3 +144,7 @@
 - **2026-12-24 (Whole-project simplification pass):**
   - Removed **1,530 net lines** across 20 `.blood` files (`+1,348 / -2,878`): eliminated dead/single-use helpers (`LayoutTree.empty`, `compute_workspace_area`, `BmuxConfig.parse_toml`, `ascii_lower_str`, `push_utf8_scalar`, `find_pane_rect`, `hit_pane_at`, etc.), deduplicated IPC/pane/focus/config/theme/prompt/selection paths, replaced manual loops/clamps/UTF-8/framing code with Blood stdlib primitives, and merged the redundant `MemFs` test in `config_tests.blood`.
   - `blood check`, `blood test` (`35 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead`, `0 test-only exports`), `blood build -o ./bmux`, and live CLI/daemon E2E smoke test: **all passed**.
+- **2026-12-24 (`--version` CLI & copy-mode Vim word/line motions):**
+  - Added `bmux --version` / `-V` / `version` (with `--json` support and CI version-sync check against `package.blood`).
+  - Added Vim copy-mode motions in `mouse.blood` + `keymap.blood` + `attach.blood`: `w`/`e`/`b` (3-class word/punct/blank), `W`/`E`/`B` (whitespace WORDs), `^` (first non-blank), and `$` (last non-blank character on line, instead of far viewport edge), with cross-line wrapping and viewport-edge scrollback.
+  - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E (`H^wwvey` → `"beta"`, `H$bv$y` → `"omega"`): **all passed**.

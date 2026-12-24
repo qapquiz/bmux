@@ -416,8 +416,11 @@ pub fn run_attach(
                             .CopyJump(target) => {
                                 if latest_frame is .Some(f) && copy_cursor is .Some(cc_ro) {
                                     let cc = cc_ro
-                                    cc.jump(f, target)
+                                    let scroll_delta = cc.jump(f, target)
                                     copy_cursor = .Some(cc)
+                                    if scroll_delta != 0i64 {
+                                        let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(cc.pane_id), mode: "delta", delta: scroll_delta })
+                                    }
                                     needs_redraw = true
                                 }
                             }
@@ -455,7 +458,7 @@ pub fn run_attach(
                             .ScrollPane { mode, delta } => {
                                 if latest_frame is .Some(f) && (mode == "top" || mode == "bottom") && copy_cursor is .Some(cc_ro) {
                                     let cc = cc_ro
-                                    cc.jump(f, if mode == "top" { "vp_top" } else { "vp_bot" })
+                                    let _ = cc.jump(f, if mode == "top" { "vp_top" } else { "vp_bot" })
                                     copy_cursor = .Some(cc)
                                     needs_redraw = true
                                 }

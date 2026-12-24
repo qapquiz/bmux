@@ -287,7 +287,16 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 if code == 108u32 || code == terminal.KEY_RIGHT { return .CopyMove { dcol: 1i32, drow: 0i32 } }
                 if code == 107u32 || code == terminal.KEY_UP { return .CopyMove { dcol: 0i32, drow: -1i32 } }
                 if code == 106u32 || code == terminal.KEY_DOWN { return .CopyMove { dcol: 0i32, drow: 1i32 } }
-                if code == 48u32 || code == 94u32 { return .CopyJump("line_start") }
+                if !has_ctrl {
+                    if code == 119u32 { return .CopyJump("word_next") }     // w
+                    if code == 87u32 { return .CopyJump("big_word_next") }  // W
+                    if code == 101u32 { return .CopyJump("word_end") }      // e
+                    if code == 69u32 { return .CopyJump("big_word_end") }   // E
+                    if code == 98u32 { return .CopyJump("word_prev") }      // b
+                    if code == 66u32 { return .CopyJump("big_word_prev") }  // B
+                }
+                if code == 48u32 { return .CopyJump("line_start") }
+                if code == 94u32 { return .CopyJump("line_first_nonblank") }
                 if code == 36u32 { return .CopyJump("line_end") }
                 if code == 72u32 { return .CopyJump("vp_top") }
                 if code == 77u32 { return .CopyJump("vp_mid") }

@@ -109,7 +109,8 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 | Key | Action |
 |---|---|
 | `h` / `j` / `k` / `l` or Arrow keys | Move the amber block cursor (auto-scrolls at top/bottom edge) |
-| `0` / `^`, `$` | Jump cursor to start / end of line |
+| `w` / `e` / `b`, `W` / `E` / `B` | Vim word / WORD motions (next word, end of word, previous word; wraps across lines) |
+| `0`, `^`, `$` | Jump to column 0 / first non-blank / last non-blank character on line |
 | `H` / `M` / `L` | Jump cursor to top / middle / bottom of viewport |
 | `PgUp` / `Ctrl+u`, `PgDn` / `Ctrl+d` | Page up / down |
 | `g` / `Home`, `G` / `End` | Jump to top of scrollback / live bottom |
@@ -155,6 +156,7 @@ bmux status set [--pane ID] --state <idle|working|blocked|done|error|clear> \
 bmux wait [--pane ID] --state blocked,done,error [--timeout SEC] [--json]
 bmux attention [--json]
 bmux theme list [--json]
+bmux --version [--json]
 ```
 
 Every spawned pane automatically receives:
@@ -208,7 +210,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 35 unit & live PTY/VT tests
+blood test         # 36 unit & live PTY/VT tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

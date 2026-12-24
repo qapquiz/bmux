@@ -103,7 +103,15 @@ test "copy mode scrolls, searches, yanks, and exits cleanly" {
     assert r.handle_event(km_key(107u32, 0u8), empty) == .CopyMove { dcol: 0i32, drow: -1i32 }
     assert r.handle_event(km_key(106u32, 0u8), empty) == .CopyMove { dcol: 0i32, drow: 1i32 }
     assert r.handle_event(km_key(48u32, 0u8), empty) == .CopyJump("line_start")
+    assert r.handle_event(km_key(94u32, 0u8), empty) == .CopyJump("line_first_nonblank")
     assert r.handle_event(km_key(36u32, 0u8), empty) == .CopyJump("line_end")
+    assert r.handle_event(km_key(119u32, 0u8), empty) == .CopyJump("word_next")
+    assert r.handle_event(km_key(87u32, 0u8), empty) == .CopyJump("big_word_next")
+    assert r.handle_event(km_key(101u32, 0u8), empty) == .CopyJump("word_end")
+    assert r.handle_event(km_key(69u32, 0u8), empty) == .CopyJump("big_word_end")
+    assert r.handle_event(km_key(98u32, 0u8), empty) == .CopyJump("word_prev")
+    assert r.handle_event(km_key(66u32, 0u8), empty) == .CopyJump("big_word_prev")
+    assert r.handle_event(km_key(119u32, terminal.MOD_CTRL), empty) == .Noop
     assert r.handle_event(km_key(terminal.KEY_PAGE_UP, 0u8), empty) == .ScrollPane { mode: "page_up", delta: 0i64 }
     assert r.handle_event(km_key(103u32, 0u8), empty) == .ScrollPane { mode: "top", delta: 0i64 }
     assert r.handle_event(km_key(71u32, 0u8), empty) == .ScrollPane { mode: "bottom", delta: 0i64 }

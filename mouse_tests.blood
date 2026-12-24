@@ -198,18 +198,18 @@ test "copy-mode cursor enters visible position, moves, auto-scrolls at edges, an
     assert cc.col == 5u32 && cc.row == 8u32
 
     // Jump top and push up -> returns scroll delta +1
-    cc.jump(f, "vp_top")
+    assert cc.jump(f, "vp_top") == 0i64
     assert cc.row == 0u32
     assert cc.move_by(f, 0i32, -1i32) == 1i64
     assert cc.row == 0u32
 
     // Jump bottom and push down -> returns scroll delta -1
-    cc.jump(f, "vp_bot")
+    assert cc.jump(f, "vp_bot") == 0i64
     assert cc.row == 19u32
     assert cc.move_by(f, 0i32, 1i32) == -1i64
 
     // Toggle char visual selection, move, and verify PaneSelection shifts with scroll_offset
-    cc.jump(f, "vp_mid")
+    assert cc.jump(f, "vp_mid") == 0i64
     cc.toggle_select(f, false)
     assert cc.selecting && cc.anchor_row == 9u32 && cc.anchor_col == 5u32
     assert cc.move_by(f, 4i32, -1i32) == 0i64
@@ -231,4 +231,68 @@ test "vt mouse encoding emits SGR wheel and alt-screen scroll arrows" {
     t.feed(b"\x1b[?1000l\x1b[?1049h")
     assert up is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[A\x1b[A\x1b[A"
     assert dn is .Some(ev) && (t.encode_mouse(ev).to_str() ?? "") == "\x1b[B\x1b[B\x1b[B"
+}
+
+priv fn assert_jump_seq(mut cc: CopyCursor, f: RenderFrame, motion: str, steps: [(u32, u32)]) {
+    for (er, ec) in steps {
+        assert cc.jump(f, motion) == 0i64 && cc.row == er && cc.col == ec
+    }
+}
+
+test "copy-mode Vim word motions (w/e/b, W/E/B) and ^/$ non-blank jumps" {
+    let f = mouse_test_frame()
+    // Row 0: "  foo.bar(baz)  qux" (cols 2..18)
+    // Row 1: "" (blank)
+    // Row 2: "   hello_world 42!" (cols 3..17)
+    f.panes[0u64].rows = [
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 2u64, text: "foo.bar(baz)  qux", fg: .Default, bg: .Default, attrs: 0u16 }] },
+        WireRow { bg_spans: [], runs: [] },
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 3u64, text: "hello_world 42!", fg: .Default, bg: .Default, attrs: 0u16 }] },
+    ]
+    f.panes[0u64].scroll_offset = 0u64
+    f.panes[0u64].scrollback_len = 5u64
+    f.panes[0u64].cursor_visible = true
+    f.panes[0u64].cursor_row = 0u64
+    f.panes[0u64].cursor_col = 0u64
+
+    let .Some(cc) = CopyCursor.enter_for_frame(f) else {
+        assert false
+        return
+    }
+    // ^ jumps to first non-blank, $ to last non-blank (0 on blank row), 0 to col 0.
+    assert cc.jump(f, "line_first_nonblank") == 0i64 && cc.col == 2u32
+    assert cc.jump(f, "line_end") == 0i64 && cc.col == 18u32
+    assert cc.jump(f, "line_start") == 0i64 && cc.col == 0u32
+    cc.row = 1u32
+    cc.col = 5u32
+    assert cc.jump(f, "line_end") == 0i64 && cc.col == 0u32
+
+    // w / W across word/punct boundaries and blank lines.
+    cc.row = 0u32
+    cc.col = 2u32
+    assert_jump_seq(mut cc, f, "word_next", [(0u32, 5u32), (0u32, 6u32), (0u32, 9u32), (0u32, 10u32), (0u32, 13u32), (0u32, 16u32), (2u32, 3u32), (2u32, 15u32), (2u32, 17u32)])
+    cc.row = 0u32
+    cc.col = 2u32
+    assert_jump_seq(mut cc, f, "big_word_next", [(0u32, 16u32), (2u32, 3u32), (2u32, 15u32)])
+
+    // e / E to end of word / WORD.
+    cc.row = 0u32
+    cc.col = 2u32
+    assert_jump_seq(mut cc, f, "word_end", [(0u32, 4u32), (0u32, 5u32), (0u32, 8u32), (0u32, 9u32), (0u32, 12u32), (0u32, 13u32), (0u32, 18u32), (2u32, 13u32), (2u32, 16u32), (2u32, 17u32)])
+    cc.row = 0u32
+    cc.col = 2u32
+    assert_jump_seq(mut cc, f, "big_word_end", [(0u32, 13u32), (0u32, 18u32), (2u32, 13u32), (2u32, 17u32)])
+
+    // b / B backwards across lines.
+    assert_jump_seq(mut cc, f, "word_prev", [(2u32, 15u32), (2u32, 3u32), (0u32, 16u32), (0u32, 13u32), (0u32, 10u32), (0u32, 9u32), (0u32, 6u32), (0u32, 5u32), (0u32, 2u32)])
+    cc.row = 2u32
+    cc.col = 17u32
+    assert_jump_seq(mut cc, f, "big_word_prev", [(2u32, 15u32), (2u32, 3u32), (0u32, 16u32), (0u32, 2u32)])
+
+    // Edge scrollback requests (+1 at top with history, -1 at bottom while scrolled up).
+    assert cc.jump(f, "word_prev") == 1i64
+    f.panes[0u64].scroll_offset = 2u64
+    cc.row = 2u32
+    cc.col = 17u32
+    assert cc.jump(f, "word_next") == -1i64
 }

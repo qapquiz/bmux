@@ -89,23 +89,173 @@ pub fn CopyCursor.move_by(mut c: CopyCursor, frame: RenderFrame, dcol: i32, drow
     0i64
 }
 
-/// Jumps the copy cursor to line start/end or viewport top/middle/bottom.
-pub fn CopyCursor.jump(mut c: CopyCursor, frame: RenderFrame, target: str) {
-    let .Some(idx) = find_pane_frame_index(frame, c.pane_id) else { return }
-    let inner = pane_inner_rect(frame.panes[idx].rect)
-    if inner.w == 0u16 || inner.h == 0u16 { return }
-    let max_c = inner.w.to_u32() - 1u32
-    let max_r = inner.h.to_u32() - 1u32
-    if target == "line_start" {
+/// Classifies a scalar for Vim word motions: `0` = blank, `1` = word (or any non-blank for WORD), `2` = punct.
+priv fn vim_char_class(c: std.text.Char, big_word: bool) -> u8 {
+    if c <= 32u32 { return 0u8 }
+    if big_word { return 1u8 }
+    let is_word = (c >= 48u32 && c <= 57u32)
+        || (c >= 65u32 && c <= 90u32)
+        || (c >= 97u32 && c <= 122u32)
+        || c == 95u32
+        || c >= 128u32
+    if is_word { 1u8 } else { 2u8 }
+}
+
+/// Builds a flat `width`-column Vim character-class buffer for a single visible `WireRow`.
+priv fn extract_row_classes(pane: WirePaneFrame, row: u64, width: u64, big_word: bool) -> Vec<u8> {
+    let classes: Vec<u8> = Vec.with_capacity<u8>(width)
+    for _ in 0u64..width { classes.push(0u8) }
+    if row >= pane.rows.len() { return classes }
+    for run in pane.rows[row].runs {
+        let col = run.start_col
+        for ch in run.text.chars() {
+            let w = std.text.char_width(ch)
+            if w == 0u64 { continue }
+            if col >= width { break }
+            let cls = vim_char_class(ch, big_word)
+            classes[col] = cls
+            if w == 2u64 && col + 1u64 < width { classes[col + 1u64] = cls }
+            col += w
+        }
+    }
+    classes
+}
+
+/// Finds the first or last non-blank column on `row` (returns `None` on blank rows).
+priv fn find_row_nonblank(pane: WirePaneFrame, row: u64, width: u64, from_end: bool) -> Option<u32> {
+    let classes = extract_row_classes(pane, row, width, true)
+    if from_end {
+        let i = width
+        while i > 0u64 {
+            i -= 1u64
+            if classes[i] != 0u8 { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    for i in 0u64..width {
+        if classes[i] != 0u8 { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Vim `w` / `W` motion: move to the start of the next word across visible pane rows.
+priv fn move_word_next(mut c: CopyCursor, pane: WirePaneFrame, sr: u64, start_col: u64, iw: u64, ih: u64, big_word: bool) -> i64 {
+    let classes = extract_row_classes(pane, sr, iw, big_word)
+    let sc = start_col
+    let cur_cls = classes[sc]
+    let last_end = sc
+    if cur_cls != 0u8 {
+        while sc < iw && classes[sc] == cur_cls { sc += 1u64 }
+        last_end = sc - 1u64
+    }
+    while sc < iw && classes[sc] == 0u8 { sc += 1u64 }
+    if sc < iw {
+        c.row = sr.to_u32()
+        c.col = sc.to_u32()
+        return 0i64
+    }
+    for r in (sr + 1u64)..ih {
+        if find_row_nonblank(pane, r, iw, false) is .Some(col) {
+            c.row = r.to_u32()
+            c.col = col
+            return 0i64
+        }
+    }
+    if pane.scroll_offset > 0u64 {
+        c.row = (ih - 1u64).to_u32()
         c.col = 0u32
-    } else if target == "line_end" {
-        c.col = max_c
-    } else if target == "vp_top" {
-        c.row = 0u32
-    } else if target == "vp_mid" {
-        c.row = max_r / 2u32
-    } else if target == "vp_bot" {
-        c.row = max_r
+        return -1i64
+    }
+    if last_end > c.col.to_u64() { c.col = last_end.to_u32() }
+    0i64
+}
+
+/// Vim `e` / `E` motion: move to the end of the current or next word across visible pane rows.
+priv fn move_word_end(mut c: CopyCursor, pane: WirePaneFrame, sr: u64, start_col: u64, iw: u64, ih: u64, big_word: bool) -> i64 {
+    let r = sr
+    let col = start_col + 1u64
+    if col >= iw {
+        r += 1u64
+        col = 0u64
+    }
+    while r < ih {
+        let row_cls = extract_row_classes(pane, r, iw, big_word)
+        while col < iw && row_cls[col] == 0u8 { col += 1u64 }
+        if col < iw {
+            let cls = row_cls[col]
+            while col + 1u64 < iw && row_cls[col + 1u64] == cls { col += 1u64 }
+            c.row = r.to_u32()
+            c.col = col.to_u32()
+            return 0i64
+        }
+        r += 1u64
+        col = 0u64
+    }
+    if pane.scroll_offset > 0u64 {
+        c.row = (ih - 1u64).to_u32()
+        c.col = 0u32
+        return -1i64
+    }
+    0i64
+}
+
+/// Vim `b` / `B` motion: move to the start of the current or previous word across visible pane rows.
+priv fn move_word_prev(mut c: CopyCursor, pane: WirePaneFrame, sr: u64, start_col: u64, iw: u64, big_word: bool) -> i64 {
+    let r = sr
+    let col = start_col
+    if col > 0u64 {
+        col -= 1u64
+    } else if r > 0u64 {
+        r -= 1u64
+        col = iw - 1u64
+    } else {
+        return if pane.scroll_offset < pane.scrollback_len { 1i64 } else { 0i64 }
+    }
+    loop {
+        let row_cls = extract_row_classes(pane, r, iw, big_word)
+        let cur = col
+        while cur > 0u64 && row_cls[cur] == 0u8 { cur -= 1u64 }
+        if row_cls[cur] != 0u8 {
+            let cls = row_cls[cur]
+            while cur > 0u64 && row_cls[cur - 1u64] == cls { cur -= 1u64 }
+            c.row = r.to_u32()
+            c.col = cur.to_u32()
+            return 0i64
+        }
+        if r == 0u64 { break }
+        r -= 1u64
+        col = iw - 1u64
+    }
+    c.row = 0u32
+    c.col = 0u32
+    if pane.scroll_offset < pane.scrollback_len { 1i64 } else { 0i64 }
+}
+
+/// Jumps the copy cursor to line/viewport positions or Vim word boundaries (`w`/`e`/`b`/`W`/`E`/`B`).
+/// Returns `+1` / `-1` if a word motion pushed past the top/bottom viewport edge with scrollback remaining.
+pub fn CopyCursor.jump(mut c: CopyCursor, frame: RenderFrame, target: str) -> i64 {
+    let .Some(idx) = find_pane_frame_index(frame, c.pane_id) else { return 0i64 }
+    let pane = frame.panes[idx]
+    let inner = pane_inner_rect(pane.rect)
+    if inner.w == 0u16 || inner.h == 0u16 { return 0i64 }
+    let iw = inner.w.to_u64()
+    let ih = inner.h.to_u64()
+    let sr = std.num.min(c.row.to_u64(), ih - 1u64)
+    let sc = std.num.min(c.col.to_u64(), iw - 1u64)
+    match target {
+        "line_start" => { c.col = 0u32; 0i64 }
+        "line_first_nonblank" => { c.col = find_row_nonblank(pane, sr, iw, false) ?? 0u32; 0i64 }
+        "line_end" => { c.col = find_row_nonblank(pane, sr, iw, true) ?? 0u32; 0i64 }
+        "vp_top" => { c.row = 0u32; 0i64 }
+        "vp_mid" => { c.row = (inner.h.to_u32() - 1u32) / 2u32; 0i64 }
+        "vp_bot" => { c.row = inner.h.to_u32() - 1u32; 0i64 }
+        "word_next" => move_word_next(mut c, pane, sr, sc, iw, ih, false)
+        "big_word_next" => move_word_next(mut c, pane, sr, sc, iw, ih, true)
+        "word_end" => move_word_end(mut c, pane, sr, sc, iw, ih, false)
+        "big_word_end" => move_word_end(mut c, pane, sr, sc, iw, ih, true)
+        "word_prev" => move_word_prev(mut c, pane, sr, sc, iw, false)
+        "big_word_prev" => move_word_prev(mut c, pane, sr, sc, iw, true)
+        _ => 0i64
     }
 }
 
