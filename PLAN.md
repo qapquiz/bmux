@@ -100,6 +100,22 @@
 - [x] **M4.4 Live switching & child sync (`attach.blood`, `keymap.blood`, `protocol.blood`, `daemon.blood`, `cli.blood`):** Live `Event.Background` auto light/dark switching, `Ctrl+b r` live config/theme reload, `Ctrl+b T` interactive preset cycling, `bmux theme list [--json]` CLI, and `vt.Terminal.set_color_scheme` + DEC 2031 (`CSI ? 997 ; 1/2 n`) propagation to child panes.
 - [x] **M4.5 Docs & verification:** Updated `README.md`, `PLAN.md`, `.github/workflows/release.yml` lint list; verified `blood check`, `blood test` (34/34), zero-warning `blood lint`, `blood build`, and live PTY E2E.
 
+### Milestone 5 — TUI Visual Polish (`demo.html` Aesthetic) [PLANNED]
+- [ ] **M5.1 Shared sidebar row model (`render.blood` + `mouse.blood`):**
+  - Extract a pure `build_sidebar_rows(frame, main_h)` layout helper shared by `render_sidebar` and `hit_sidebar` so mouse click targets stay strictly synchronized with header separators, workspace gaps, progress bars, and the optional pinned footer.
+- [ ] **M5.2 Upgraded sidebar hierarchy, cards & Unicode badges (`render.blood`):**
+  - Header with bold `bmux` + session name, right-aligned pane count (`default · 2p`), and subtle horizontal separator (`─`).
+  - 1-row breathing space between workspaces, muted workspace index, `▾`/`▸` active/inactive markers, and right-aligned attention indicator (`◆`) when a background workspace has a `blocked`/`error` pane.
+  - Pane cards with column-0 accent bar (`▎` in `accent` / amber / red), tinted row backgrounds for `blocked` & `error` states, 10-frame braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) + crisp Unicode status icons (`⠋ run`/`⠋ 68%`, `◆ perm`/`◆ ask`/`◆ auth`, `✕ err`, `✓ done`, `· idle`), inline progress bar (`━━━━━─── 68%`) when `status.progress` is present, and clean ellipsis (`…`) truncation on long titles/messages.
+  - Optional pinned sidebar footer (separated by `─` when vertical room allows) showing compact quick shortcuts (`Alt+n attn · ^b %/" split`, `^b [ copy · ^b T theme`).
+- [ ] **M5.3 Pane headers & status bar polish (`render.blood`):**
+  - Pane headers with active/inactive indicator dot (`●`/`○`), clean title + dimmed `— msg` with `…` truncation, right-aligned colored status badge / copy-mode pill, and clean box-drawing divider intersections where splits meet.
+  - Status bar with distinct mode pill (`NORMAL`, `^B`, `COPY`, `COPY SEL`, `RENAME`), `bmux:<session>` chip, icon-prefixed attention summary (`◆ N blocked`, `✕ N error`, `⠋ N working`, `✓ all clear`), and keycap-styled right hints that progressively drop lower-priority items on narrow terminals.
+- [ ] **M5.4 Align default `dark` / `light` themes with `demo.html` (`theme.blood`):**
+  - Tune `ThemePalette.dark()` and `ThemePalette.light()` to match `demo.html`'s navy-slate & crisp light palette (`#18202e` sidebar, `#223048` active pane header, `#7aa2f7` accent, `#4bc2c5` working, `#f0a830` blocked, `#56c288` done, `#e85d6b` error, `#0d121b` status bar) out of the box.
+- [ ] **M5.5 Tests & verification (`render_tests.blood`, `mouse_tests.blood`, `theme_tests.blood`):**
+  - Update unit tests for shared sidebar layout, click hit-testing, Unicode badges, progress bars, truncation, and updated default palette; verify `blood check`, `blood test`, `blood lint --dead`, `blood build`, and live PTY render check.
+
 ---
 
 ## Verification Log
