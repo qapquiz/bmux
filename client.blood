@@ -14,17 +14,11 @@ pub fn resolve_socket_path(socket_override: str, session_override: str) -> (str,
     if !socket_override.is_empty() {
         return (socket_override.clone(), sess)
     }
-    if session_override.is_empty() {
-        if std.sys.Env.var("BMUX_SOCKET") is .Some(env_sock) {
-            if !env_sock.is_empty() {
-                return (env_sock, sess)
-            }
-        }
+    if session_override.is_empty() && std.sys.Env.var("BMUX_SOCKET") is .Some(env_sock) && !env_sock.is_empty() {
+        return (env_sock, sess)
     }
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
-        if !xdg.is_empty() {
-            return ("$xdg/bmux/$sess.sock", sess)
-        }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) && !xdg.is_empty() {
+        return ("$xdg/bmux/$sess.sock", sess)
     }
     let uid = std.os.current_euid() ?? 0u32
     ("/tmp/bmux-$uid/$sess.sock", sess)
@@ -38,7 +32,7 @@ pub fn ipc_call(socket_path: str, req: IpcRequest) -> Result<IpcResponse, str> n
     let raw_fd = std.os.into_raw(move fd)
     defer std.os.close_quiet(std.os.from_raw(raw_fd))
 
-    let frame = encode_request_frame(req)
+    let frame = encode_frame(req)
     std.os.write_raw_all(raw_fd, frame.view_of()) catch {
         std.os.Errno { code } => return .Err("failed writing IPC request (errno $code)")
     }
@@ -47,7 +41,7 @@ pub fn ipc_call(socket_path: str, req: IpcRequest) -> Result<IpcResponse, str> n
     let scratch: [u8; 4096] = [0u8; 4096]
     while true {
         if take_line_frame(mut in_buf) is .Some(line) {
-            let resp = decode_response_line(line.view_of()) catch {
+            let resp = std.json.decode_bytes<IpcResponse>(line.view_of()) catch {
                 std.json.Bad { .. } => return .Err("malformed JSON response from daemon")
             }
             return .Ok(move resp)
@@ -69,11 +63,8 @@ pub fn ipc_call(socket_path: str, req: IpcRequest) -> Result<IpcResponse, str> n
     .Err("unreachable")
 }
 
-pub fn daemon_is_alive(socket_path: str) -> bool needs { std.os.Libc } {
-    match ipc_call(socket_path, .Ping) {
-        .Ok(resp) => resp is .Pong { .. }
-        .Err(_) => false
-    }
+priv fn daemon_is_alive(socket_path: str) -> bool needs { std.os.Libc } {
+    ipc_call(socket_path, .Ping) is .Ok(.Pong { .. })
 }
 
 /// Ensures a daemon is listening on `socket_path`, spawning `bmux __daemon` detached if needed.
@@ -99,13 +90,9 @@ pub fn ensure_daemon_running(
         std.os.Errno { code } => return .Err("failed to spawn daemon (errno $code)")
     }
 
-    let tries: u64 = 0u64
-    while tries < 100u64 {
-        if daemon_is_alive(socket_path) {
-            return .Ok(())
-        }
+    for _ in 0u64..100u64 {
+        if daemon_is_alive(socket_path) { return .Ok(()) }
         std.sys.Clock.sleep(std.time.millis(20i64))
-        tries += 1u64
     }
     .Err("timed out waiting for bmux daemon on $socket_path")
 }

@@ -61,12 +61,8 @@ pub fn compute_workspace_area_with(
     let main_h: u16 = if total_rows >= 2u16 { total_rows - 1u16 } else { total_rows }
     let req_w: u16 = if desired_sb_width == 0u16 {
         DEFAULT_SIDEBAR_WIDTH
-    } else if desired_sb_width < 16u16 {
-        16u16
-    } else if desired_sb_width > 48u16 {
-        48u16
     } else {
-        desired_sb_width
+        std.num.clamp(desired_sb_width, 16u16, 48u16)
     }
     if sidebar_visible && total_cols >= 48u16 {
         let sb_w: u16 = if total_cols >= req_w + 30u16 { req_w } else { 20u16 }
@@ -84,19 +80,11 @@ pub fn negotiate_stage_dims(stages: [Rect]) -> (u16, u16) {
     if stages.len() == 0u64 { return (80u16, 23u16) }
     let min_w = stages[0].w
     let min_h = stages[0].h
-    let i: u64 = 1u64
-    let n = stages.len()
-    while i < n {
+    for i in 1u64..stages.len() {
         if stages[i].w > 0u16 && stages[i].w < min_w { min_w = stages[i].w }
         if stages[i].h > 0u16 && stages[i].h < min_h { min_h = stages[i].h }
-        i += 1u64
     }
     (if min_w == 0u16 { 1u16 } else { min_w }, if min_h == 0u16 { 1u16 } else { min_h })
-}
-
-/// Computes `(effective_sidebar_width, pane_stage_rect)` using `DEFAULT_SIDEBAR_WIDTH`.
-pub fn compute_workspace_area(total_cols: u16, total_rows: u16, sidebar_visible: bool) -> (u16, Rect) {
-    compute_workspace_area_with(total_cols, total_rows, sidebar_visible, DEFAULT_SIDEBAR_WIDTH)
 }
 
 /// Returns the inner terminal viewport rect inside a pane box (reserving 1 row for the pane header when `h >= 3`).
@@ -130,24 +118,14 @@ pub struct LayoutTree {
     pub nodes: Vec<LayoutNode>,
 }
 
-pub fn LayoutTree.empty() -> LayoutTree {
-    LayoutTree { root: .None, nodes: [] }
-}
-
 pub fn LayoutTree.single(pane_id: u64) -> LayoutTree {
-    let nodes: Vec<LayoutNode> = [.Leaf { pane_id }]
-    LayoutTree { root: .Some(0u64), nodes }
+    LayoutTree { root: .Some(0u64), nodes: [.Leaf { pane_id }] }
 }
 
 priv fn LayoutTree.alloc_node(mut t: LayoutTree, node: LayoutNode) -> u64 {
-    let i: u64 = 0u64
-    let n: u64 = t.nodes.len()
-    while i < n {
-        if t.nodes[i] is .Empty {
-            t.nodes[i] = node
-            return i
-        }
-        i += 1u64
+    if (t.nodes.find_index { n => n is .Empty }) is .Some(i) {
+        t.nodes[i] = node
+        return i
     }
     let idx = t.nodes.len()
     t.nodes.push(node)
@@ -155,41 +133,27 @@ priv fn LayoutTree.alloc_node(mut t: LayoutTree, node: LayoutNode) -> u64 {
 }
 
 priv fn LayoutTree.find_leaf(t: LayoutTree, pane_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = t.nodes.len()
-    while i < n {
-        if t.nodes[i] is .Leaf { pane_id: id } {
-            if id == pane_id { return .Some(i) }
-        }
-        i += 1u64
-    }
-    .None
+    t.nodes.find_index { n => n == .Leaf { pane_id } }
 }
 
 priv fn LayoutTree.find_parent(t: LayoutTree, child_idx: u64) -> Option<(u64, bool)> {
-    let i: u64 = 0u64
-    let n: u64 = t.nodes.len()
-    while i < n {
+    for i in 0u64..t.nodes.len() {
         if t.nodes[i] is .Split { first, second, .. } {
             if first == child_idx { return .Some((i, true)) }
             if second == child_idx { return .Some((i, false)) }
         }
-        i += 1u64
     }
     .None
 }
 
 priv fn LayoutTree.first_leaf_under(t: LayoutTree, start_idx: u64) -> Option<u64> {
     let cur = start_idx
-    let guard: u64 = 0u64
-    let limit: u64 = t.nodes.len() + 1u64
-    while guard < limit {
+    for _ in 0u64..=t.nodes.len() {
         match t.nodes[cur] {
             .Leaf { pane_id } => return .Some(pane_id)
             .Split { first, .. } => cur = first
             .Empty => return .None
         }
-        guard += 1u64
     }
     .None
 }
@@ -239,39 +203,22 @@ pub fn LayoutTree.close(mut t: LayoutTree, target_pane: u64) -> Option<u64> {
     }
 }
 
-priv fn clamp_ratio(ratio: i32) -> u16 {
-    if ratio < MIN_RATIO_PERMILLE.to_i32() {
-        MIN_RATIO_PERMILLE
-    } else if ratio > MAX_RATIO_PERMILLE.to_i32() {
-        MAX_RATIO_PERMILLE
-    } else {
-        ratio.to_u16()
-    }
-}
-
 /// Adjusts the nearest enclosing split along `axis` so positive `delta_permille` grows `target_pane`.
 pub fn LayoutTree.resize(mut t: LayoutTree, target_pane: u64, axis: SplitAxis, delta_permille: i32) -> bool {
-    let .Some(cur_start) = t.find_leaf(target_pane) else { return false }
-    let cur = cur_start
-    let guard: u64 = 0u64
-    let limit: u64 = t.nodes.len() + 1u64
-    while guard < limit {
+    let .Some(cur) = t.find_leaf(target_pane) else { return false }
+    for _ in 0u64..=t.nodes.len() {
         let .Some((parent_idx, is_first)) = t.find_parent(cur) else { return false }
-        if t.nodes[parent_idx] is .Split { axis: sp_axis, ratio_permille, first, second } {
-            if sp_axis == axis {
-                let signed_delta = if is_first { delta_permille } else { 0i32 - delta_permille }
-                let next_ratio = clamp_ratio(ratio_permille.to_i32() + signed_delta)
-                t.nodes[parent_idx] = .Split {
-                    axis: sp_axis,
-                    ratio_permille: next_ratio,
-                    first,
-                    second,
-                }
-                return true
-            }
+        if t.nodes[parent_idx] is .Split { axis: sp_axis, ratio_permille, first, second } && sp_axis == axis {
+            let signed_delta = if is_first { delta_permille } else { 0i32 - delta_permille }
+            let next_ratio = std.num.clamp(
+                ratio_permille.to_i32() + signed_delta,
+                MIN_RATIO_PERMILLE.to_i32(),
+                MAX_RATIO_PERMILLE.to_i32(),
+            ).to_u16()
+            t.nodes[parent_idx] = .Split { axis: sp_axis, ratio_permille: next_ratio, first, second }
+            return true
         }
         cur = parent_idx
-        guard += 1u64
     }
     false
 }
@@ -280,8 +227,7 @@ pub fn LayoutTree.pane_ids(t: LayoutTree) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(r) = t.root else { return out }
     let stack: Vec<u64> = [r]
-    while stack.len() > 0u64 {
-        let idx = stack.pop() catch { NotFound => break }
+    while stack.try_pop() is .Some(idx) {
         match t.nodes[idx] {
             .Leaf { pane_id } => out.push(pane_id)
             .Split { first, second, .. } => {
@@ -295,23 +241,12 @@ pub fn LayoutTree.pane_ids(t: LayoutTree) -> Vec<u64> {
 }
 
 priv fn split_span(total: u16, ratio_permille: u16) -> (u16, u16, bool) {
-    if total <= 1u16 {
-        return (total, 0u16, false)
-    }
-    if total == 2u16 {
-        return (1u16, 1u16, false)
-    }
+    if total <= 1u16 { return (total, 0u16, false) }
+    if total == 2u16 { return (1u16, 1u16, false) }
     let avail: u64 = (total - 1u16).to_u64()
     let raw_first: u64 = (avail * ratio_permille.to_u64()) / 1000u64
-    let first: u64 = if raw_first < 1u64 {
-        1u64
-    } else if raw_first >= avail {
-        avail - 1u64
-    } else {
-        raw_first
-    }
-    let second: u64 = avail - first
-    (first.to_u16(), second.to_u16(), true)
+    let first: u64 = std.num.clamp(raw_first, 1u64, avail - 1u64)
+    (first.to_u16(), (avail - first).to_u16(), true)
 }
 
 pub fn LayoutTree.compute(t: LayoutTree, area: Rect) -> LayoutResult {
@@ -321,54 +256,29 @@ pub fn LayoutTree.compute(t: LayoutTree, area: Rect) -> LayoutResult {
     if area.w == 0u16 || area.h == 0u16 {
         return LayoutResult { panes, dividers }
     }
-    let stack_idx: Vec<u64> = [r]
-    let stack_rect: Vec<Rect> = [area]
-    while stack_idx.len() > 0u64 {
-        let idx = stack_idx.pop() catch { NotFound => break }
-        let rect = stack_rect.pop() catch { NotFound => break }
+    let stack: Vec<(u64, Rect)> = [(r, area)]
+    while stack.try_pop() is .Some((idx, rect)) {
         match t.nodes[idx] {
-            .Leaf { pane_id } => {
-                panes.push(PanePlacement { pane_id, rect })
-            }
+            .Leaf { pane_id } => panes.push(PanePlacement { pane_id, rect })
             .Split { axis, ratio_permille, first, second } => {
-                match axis {
-                    .Horizontal => {
-                        let (w1, w2, has_div) = split_span(rect.w, ratio_permille)
-                        let r1 = Rect { x: rect.x, y: rect.y, w: w1, h: rect.h }
-                        let div_w: u16 = if has_div { 1u16 } else { 0u16 }
-                        if has_div {
-                            dividers.push(Divider {
-                                axis: .Horizontal,
-                                x: rect.x + w1,
-                                y: rect.y,
-                                len: rect.h,
-                            })
-                        }
-                        let r2 = Rect { x: rect.x + w1 + div_w, y: rect.y, w: w2, h: rect.h }
-                        stack_idx.push(second)
-                        stack_rect.push(r2)
-                        stack_idx.push(first)
-                        stack_rect.push(r1)
-                    }
-                    .Vertical => {
-                        let (h1, h2, has_div) = split_span(rect.h, ratio_permille)
-                        let r1 = Rect { x: rect.x, y: rect.y, w: rect.w, h: h1 }
-                        let div_h: u16 = if has_div { 1u16 } else { 0u16 }
-                        if has_div {
-                            dividers.push(Divider {
-                                axis: .Vertical,
-                                x: rect.x,
-                                y: rect.y + h1,
-                                len: rect.w,
-                            })
-                        }
-                        let r2 = Rect { x: rect.x, y: rect.y + h1 + div_h, w: rect.w, h: h2 }
-                        stack_idx.push(second)
-                        stack_rect.push(r2)
-                        stack_idx.push(first)
-                        stack_rect.push(r1)
-                    }
+                let horiz = axis == .Horizontal
+                let (s1, s2, has_div) = split_span(if horiz { rect.w } else { rect.h }, ratio_permille)
+                let gap: u16 = if has_div { 1u16 } else { 0u16 }
+                if has_div {
+                    dividers.push(if horiz {
+                        Divider { axis, x: rect.x + s1, y: rect.y, len: rect.h }
+                    } else {
+                        Divider { axis, x: rect.x, y: rect.y + s1, len: rect.w }
+                    })
                 }
+                let r1 = if horiz { Rect { w: s1, ..rect } } else { Rect { h: s1, ..rect } }
+                let r2 = if horiz {
+                    Rect { x: rect.x + s1 + gap, w: s2, ..rect }
+                } else {
+                    Rect { y: rect.y + s1 + gap, h: s2, ..rect }
+                }
+                stack.push((second, r2))
+                stack.push((first, r1))
             }
             .Empty => ()
         }
@@ -377,22 +287,19 @@ pub fn LayoutTree.compute(t: LayoutTree, area: Rect) -> LayoutResult {
 }
 
 priv fn span_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> u64 {
-    let lo = if a0 > b0 { a0 } else { b0 }
-    let hi = if a1 < b1 { a1 } else { b1 }
+    let lo = std.num.max(a0, b0)
+    let hi = std.num.min(a1, b1)
     if hi > lo { (hi - lo).to_u64() } else { 0u64 }
 }
 
 /// Finds the best adjacent pane in `dir` by minimizing gap distance and maximizing orthogonal overlap.
 pub fn focus_in_direction(panes: [PanePlacement], current_pane: u64, dir: FocusDir) -> Option<u64> {
     let cur_opt: Option<Rect> = .None
-    let i: u64 = 0u64
-    let n: u64 = panes.len()
-    while i < n {
-        if panes[i].pane_id == current_pane {
-            cur_opt = .Some(panes[i].rect)
+    for p in panes {
+        if p.pane_id == current_pane {
+            cur_opt = .Some(p.rect)
             break
         }
-        i += 1u64
     }
     let .Some(cur) = cur_opt else { return .None }
     let cur_x2 = cur.x + cur.w
@@ -402,65 +309,26 @@ pub fn focus_in_direction(panes: [PanePlacement], current_pane: u64, dir: FocusD
     let best_dist: u64 = std.u64.MAX
     let best_overlap: u64 = 0u64
 
-    let j: u64 = 0u64
-    while j < n {
-        let p = panes[j]
-        if p.pane_id != current_pane && p.rect.w > 0u16 && p.rect.h > 0u16 {
-            let cand = p.rect
-            let cand_x2 = cand.x + cand.w
-            let cand_y2 = cand.y + cand.h
-            let ok = false
-            let dist: u64 = 0u64
-            let overlap: u64 = 0u64
-
-            match dir {
-                .Right => {
-                    if cand.x >= cur_x2 {
-                        overlap = span_overlap(cur.y, cur_y2, cand.y, cand_y2)
-                        if overlap > 0u64 {
-                            ok = true
-                            dist = (cand.x - cur_x2).to_u64()
-                        }
-                    }
-                }
-                .Left => {
-                    if cur.x >= cand_x2 {
-                        overlap = span_overlap(cur.y, cur_y2, cand.y, cand_y2)
-                        if overlap > 0u64 {
-                            ok = true
-                            dist = (cur.x - cand_x2).to_u64()
-                        }
-                    }
-                }
-                .Down => {
-                    if cand.y >= cur_y2 {
-                        overlap = span_overlap(cur.x, cur_x2, cand.x, cand_x2)
-                        if overlap > 0u64 {
-                            ok = true
-                            dist = (cand.y - cur_y2).to_u64()
-                        }
-                    }
-                }
-                .Up => {
-                    if cur.y >= cand_y2 {
-                        overlap = span_overlap(cur.x, cur_x2, cand.x, cand_x2)
-                        if overlap > 0u64 {
-                            ok = true
-                            dist = (cur.y - cand_y2).to_u64()
-                        }
-                    }
-                }
-            }
-
-            if ok {
-                if dist < best_dist || (dist == best_dist && overlap > best_overlap) {
-                    best_id = .Some(p.pane_id)
-                    best_dist = dist
-                    best_overlap = overlap
-                }
+    for p in panes {
+        if p.pane_id == current_pane || p.rect.w == 0u16 || p.rect.h == 0u16 { continue }
+        let cand = p.rect
+        let cand_x2 = cand.x + cand.w
+        let cand_y2 = cand.y + cand.h
+        let (lo, hi, a0, a1, b0, b1) = match dir {
+            .Right => (cand.x, cur_x2, cur.y, cur_y2, cand.y, cand_y2)
+            .Left => (cur.x, cand_x2, cur.y, cur_y2, cand.y, cand_y2)
+            .Down => (cand.y, cur_y2, cur.x, cur_x2, cand.x, cand_x2)
+            .Up => (cur.y, cand_y2, cur.x, cur_x2, cand.x, cand_x2)
+        }
+        if lo >= hi {
+            let overlap = span_overlap(a0, a1, b0, b1)
+            let dist = (lo - hi).to_u64()
+            if overlap > 0u64 && (dist < best_dist || (dist == best_dist && overlap > best_overlap)) {
+                best_id = .Some(p.pane_id)
+                best_dist = dist
+                best_overlap = overlap
             }
         }
-        j += 1u64
     }
     best_id
 }

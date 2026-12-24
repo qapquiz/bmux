@@ -53,8 +53,6 @@ pub struct ThemePalette {
 priv fn hex_nibble(b: u8) -> Option<u8> {
     if b >= 48u8 && b <= 57u8 {
         .Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 55u8)
     } else if b >= 97u8 && b <= 102u8 {
         .Some(b - 87u8)
     } else {
@@ -63,87 +61,64 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 priv fn parse_hex_pair(hi: u8, lo: u8) -> Option<u8> {
-    let .Some(a) = hex_nibble(hi) else { return .None }
-    let .Some(b) = hex_nibble(lo) else { return .None }
+    let a = hex_nibble(hi)?
+    let b = hex_nibble(lo)?
     .Some((a << 4u8) | b)
-}
-
-priv fn ascii_lower_str(raw: str) -> str {
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        let b = raw.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i += 1u64
-    }
-    out.to_str() ?? raw
 }
 
 /// Parses a theme color value: `"#RRGGBB"`, `"#RGB"`, `"default"`, `"ansi:0..15"`,
 /// `"palette:0..255"`, or standard ANSI names (`"red"`, `"bright-cyan"`, etc.).
 pub fn parse_theme_color(raw: str) -> Option<terminal.Color> {
-    let s = ascii_lower_str(raw.trim())
+    let s = std.text.ascii_lower_str(raw.trim())
     if s.is_empty() { return .None }
-    if s == "default" || s == "none" {
-        return .Some(.Default)
-    }
+    if s == "default" || s == "none" { return .Some(.Default) }
     if s.starts_with("#") {
-        if s.len() == 7u64 {
-            let .Some(r) = parse_hex_pair(s.byte(1u64), s.byte(2u64)) else { return .None }
-            let .Some(g) = parse_hex_pair(s.byte(3u64), s.byte(4u64)) else { return .None }
-            let .Some(b) = parse_hex_pair(s.byte(5u64), s.byte(6u64)) else { return .None }
-            return .Some(terminal.rgb(r, g, b))
+        let (r, g, b) = if s.len() == 7u64 {
+            (
+                parse_hex_pair(s.byte(1u64), s.byte(2u64))?,
+                parse_hex_pair(s.byte(3u64), s.byte(4u64))?,
+                parse_hex_pair(s.byte(5u64), s.byte(6u64))?,
+            )
+        } else if s.len() == 4u64 {
+            (
+                parse_hex_pair(s.byte(1u64), s.byte(1u64))?,
+                parse_hex_pair(s.byte(2u64), s.byte(2u64))?,
+                parse_hex_pair(s.byte(3u64), s.byte(3u64))?,
+            )
+        } else {
+            return .None
         }
-        if s.len() == 4u64 {
-            let .Some(r) = hex_nibble(s.byte(1u64)) else { return .None }
-            let .Some(g) = hex_nibble(s.byte(2u64)) else { return .None }
-            let .Some(b) = hex_nibble(s.byte(3u64)) else { return .None }
-            return .Some(terminal.rgb((r << 4u8) | r, (g << 4u8) | g, (b << 4u8) | b))
-        }
-        return .None
+        return .Some(terminal.rgb(r, g, b))
     }
-    if s.starts_with("ansi:") && s.len() > 5u64 {
-        let idx = std.num.parse_u64(s[5u64..s.len()]) catch {
-            Malformed => return .None
-            std.Overflow => return .None
-        }
-        if idx <= 15u64 {
-            return .Some(terminal.ansi(idx.to_u8()))
-        }
-        return .None
+    if s.starts_with("ansi:") {
+        let idx_opt: Option<u8> = try std.num.parse_u8(s[5u64..])
+        let idx = idx_opt?
+        return if idx <= 15u8 { .Some(terminal.ansi(idx)) } else { .None }
     }
-    if s.starts_with("palette:") && s.len() > 8u64 {
-        let idx = std.num.parse_u64(s[8u64..s.len()]) catch {
-            Malformed => return .None
-            std.Overflow => return .None
-        }
-        if idx <= 255u64 {
-            return .Some(if idx < 16u64 { terminal.ansi(idx.to_u8()) } else { terminal.palette(idx.to_u8()) })
-        }
-        return .None
+    if s.starts_with("palette:") {
+        let idx_opt: Option<u8> = try std.num.parse_u8(s[8u64..])
+        let idx = idx_opt?
+        return .Some(if idx < 16u8 { terminal.ansi(idx) } else { terminal.palette(idx) })
     }
-    if s == "black" { return .Some(terminal.ansi(0u8)) }
-    if s == "red" { return .Some(terminal.ansi(1u8)) }
-    if s == "green" { return .Some(terminal.ansi(2u8)) }
-    if s == "yellow" { return .Some(terminal.ansi(3u8)) }
-    if s == "blue" { return .Some(terminal.ansi(4u8)) }
-    if s == "magenta" { return .Some(terminal.ansi(5u8)) }
-    if s == "cyan" { return .Some(terminal.ansi(6u8)) }
-    if s == "white" { return .Some(terminal.ansi(7u8)) }
-    if s == "bright-black" || s == "gray" || s == "grey" { return .Some(terminal.ansi(8u8)) }
-    if s == "bright-red" { return .Some(terminal.ansi(9u8)) }
-    if s == "bright-green" { return .Some(terminal.ansi(10u8)) }
-    if s == "bright-yellow" { return .Some(terminal.ansi(11u8)) }
-    if s == "bright-blue" { return .Some(terminal.ansi(12u8)) }
-    if s == "bright-magenta" { return .Some(terminal.ansi(13u8)) }
-    if s == "bright-cyan" { return .Some(terminal.ansi(14u8)) }
-    if s == "bright-white" { return .Some(terminal.ansi(15u8)) }
-    .None
+    match s {
+        "black" => .Some(terminal.ansi(0u8))
+        "red" => .Some(terminal.ansi(1u8))
+        "green" => .Some(terminal.ansi(2u8))
+        "yellow" => .Some(terminal.ansi(3u8))
+        "blue" => .Some(terminal.ansi(4u8))
+        "magenta" => .Some(terminal.ansi(5u8))
+        "cyan" => .Some(terminal.ansi(6u8))
+        "white" => .Some(terminal.ansi(7u8))
+        "bright-black" | "gray" | "grey" => .Some(terminal.ansi(8u8))
+        "bright-red" => .Some(terminal.ansi(9u8))
+        "bright-green" => .Some(terminal.ansi(10u8))
+        "bright-yellow" => .Some(terminal.ansi(11u8))
+        "bright-blue" => .Some(terminal.ansi(12u8))
+        "bright-magenta" => .Some(terminal.ansi(13u8))
+        "bright-cyan" => .Some(terminal.ansi(14u8))
+        "bright-white" => .Some(terminal.ansi(15u8))
+        _ => .None
+    }
 }
 
 /// Default slate-navy dark theme.
@@ -553,48 +528,35 @@ pub fn builtin_theme_names() -> Vec<str> {
 
 /// Looks up a built-in theme preset by name (case-insensitive, supports `_` or `-`).
 pub fn ThemePalette.by_name(raw_name: str) -> Option<ThemePalette> {
-    let name = ascii_lower_str(raw_name.trim())
-    if name == "dark" || name == "default" { return .Some(ThemePalette.dark()) }
-    if name == "light" { return .Some(ThemePalette.light()) }
-    if name == "ansi" || name == "terminal" { return .Some(ThemePalette.ansi_native()) }
-    if name == "tokyo-night" || name == "tokyo_night" || name == "tokyonight" {
-        return .Some(ThemePalette.tokyo_night())
+    match std.text.ascii_lower_str(raw_name.trim()) {
+        "dark" | "default" => .Some(ThemePalette.dark())
+        "light" => .Some(ThemePalette.light())
+        "ansi" | "terminal" => .Some(ThemePalette.ansi_native())
+        "tokyo-night" | "tokyo_night" | "tokyonight" => .Some(ThemePalette.tokyo_night())
+        "catppuccin-mocha" | "catppuccin_mocha" | "catppuccin" => .Some(ThemePalette.catppuccin_mocha())
+        "catppuccin-latte" | "catppuccin_latte" => .Some(ThemePalette.catppuccin_latte())
+        "gruvbox-dark" | "gruvbox_dark" | "gruvbox" => .Some(ThemePalette.gruvbox_dark())
+        "nord" => .Some(ThemePalette.nord())
+        "dracula" => .Some(ThemePalette.dracula())
+        _ => .None
     }
-    if name == "catppuccin-mocha" || name == "catppuccin_mocha" || name == "catppuccin" {
-        return .Some(ThemePalette.catppuccin_mocha())
-    }
-    if name == "catppuccin-latte" || name == "catppuccin_latte" {
-        return .Some(ThemePalette.catppuccin_latte())
-    }
-    if name == "gruvbox-dark" || name == "gruvbox_dark" || name == "gruvbox" {
-        return .Some(ThemePalette.gruvbox_dark())
-    }
-    if name == "nord" { return .Some(ThemePalette.nord()) }
-    if name == "dracula" { return .Some(ThemePalette.dracula()) }
-    .None
 }
 
 /// Returns the next built-in preset name after `current` for interactive cycling (`Ctrl+b T`).
 pub fn next_builtin_theme(current: str) -> str {
     let names = builtin_theme_names()
-    let cur = ascii_lower_str(current.trim())
-    let i: u64 = 0u64
-    let n = names.len()
-    while i < n {
+    let cur = std.text.ascii_lower_str(current.trim())
+    for i in 0u64..names.len() {
         if names[i] == cur {
-            let next_i = (i + 1u64) % n
-            return names[next_i].clone()
+            return names[(i + 1u64) % names.len()].clone()
         }
-        i += 1u64
     }
     names[0u64].clone()
 }
 
 priv fn override_color(tbl: toml.Value, key: str, current: terminal.Color) -> terminal.Color {
-    if tbl.get_str(key) is .Some(raw) {
-        if parse_theme_color(raw) is .Some(c) {
-            return c
-        }
+    if tbl.get_str(key) is .Some(raw) && parse_theme_color(raw) is .Some(c) {
+        return c
     }
     current
 }
@@ -602,17 +564,11 @@ priv fn override_color(tbl: toml.Value, key: str, current: terminal.Color) -> te
 /// Applies optional per-token color overrides (and optional `base` preset + `light` flag)
 /// from a TOML table (`[theme]` in `config.toml` or `~/.config/bmux/themes/<name>.toml`).
 pub fn ThemePalette.apply_toml_table(mut p: ThemePalette, tbl: toml.Value) {
-    if tbl.get_str("base") is .Some(base_name) {
-        if ThemePalette.by_name(base_name) is .Some(base_p) {
-            p = base_p
-        }
+    if tbl.get_str("base") is .Some(base_name) && ThemePalette.by_name(base_name) is .Some(base_p) {
+        p = base_p
     }
-    if tbl.get_bool("light") is .Some(v) {
-        p.is_light = v
-    }
-    if tbl.get_bool("is_light") is .Some(v) {
-        p.is_light = v
-    }
+    if tbl.get_bool("light") is .Some(v) { p.is_light = v }
+    if tbl.get_bool("is_light") is .Some(v) { p.is_light = v }
     p.sidebar_bg = override_color(tbl, "sidebar_bg", p.sidebar_bg)
     p.sidebar_header_bg = override_color(tbl, "sidebar_header_bg", p.sidebar_header_bg)
     p.sidebar_active_ws_bg = override_color(tbl, "sidebar_active_ws_bg", p.sidebar_active_ws_bg)

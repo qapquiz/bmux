@@ -66,30 +66,6 @@ pub enum KeyCommand {
     CycleTheme,
 }
 
-priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
-    if cp <= 0x7Fu32 {
-        out.push_byte(cp.to_u8())
-    } else if cp <= 0x7FFu32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0xFFFFu32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0x10FFFFu32 {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
-priv fn scalar_to_str(cp: u32) -> str {
-    let b = std.bytes.Bytes.with_capacity(4u64)
-    push_utf8_scalar(mut b, cp)
-    b.to_str() ?? ""
-}
-
 /// Converts a decoded `terminal.Event.Key` tuple into a `vt.KeyEvent` for per-pane
 /// Kitty / `modifyOtherKeys` / DECCKM / legacy encoding inside the daemon.
 pub fn to_vt_key_event(
@@ -164,8 +140,8 @@ pub fn to_vt_key_event(
     } else {
         .None
     }
-    let text = if !(action is .Release) && !km.ctrl && !km.alt && !km.super_key && valid_code && code >= 32u32 {
-        scalar_to_str(code)
+    let text = if !(action is .Release) && !km.ctrl && !km.alt && !km.super_key && valid_code && code >= 32u32 && (code < 0xD800u32 || code > 0xDFFFu32) {
+        std.text.from_scalar(code)
     } else {
         ""
     }
@@ -190,18 +166,27 @@ priv fn is_prefix_key(prefix_key: u8, code: u32, mods: u8) -> bool {
     code == ctrl_code && mods == 0u8
 }
 
-priv fn prefix_literal_str(prefix_key: u8) -> str {
-    let b = std.bytes.Bytes.with_capacity(1u64)
-    b.push_byte(prefix_key - 96u8)
-    b.to_str() ?? "\x02"
+priv fn edit_prompt_key(mut buf: str, code: u32, mods: u8) -> i8 {
+    if code == terminal.KEY_ESCAPE { return -1i8 }
+    if code == terminal.KEY_ENTER { return 1i8 }
+    if code == terminal.KEY_BACKSPACE {
+        if !buf.is_empty() {
+            let cut: view str = buf[0u64..buf.floor_char_boundary(buf.len() - 1u64)]
+            buf = cut.to_owned()
+        }
+        return 0i8
+    }
+    if (mods & terminal.MOD_CTRL) == 0u8 && code >= 32u32 && code <= 0x10FFFFu32 && (code < 0xD800u32 || code > 0xDFFFu32) && (code < 0xE000u32 || code > 0xF8FFu32) {
+        buf.push(std.text.from_scalar(code))
+    }
+    0i8
 }
 
-priv fn pop_last_utf8_char(s: str) -> str {
-    let n = s.len()
-    if n == 0u64 { return "" }
-    let prev = s.floor_char_boundary(n - 1u64)
-    let cut: view str = s[0u64..prev]
-    cut.to_owned()
+priv fn KeyRouter.reset_copy(mut r: KeyRouter, active: bool) {
+    r.copy_mode = active
+    r.copy_selecting = false
+    r.search_active = false
+    r.search_buf = ""
 }
 
 /// Routes a `terminal.Event` through copy mode, `Ctrl+b` prefix mode, and direct `Alt` chords.
@@ -210,11 +195,8 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
         .Paste { span } => {
             if r.copy_mode { return .Noop }
             r.prefix_active = false
-            let off = span.off.to_u64()
-            let slen = span.len.to_u64()
-            let start = if off <= rx_bytes.len() { off } else { rx_bytes.len() }
-            let avail = rx_bytes.len() - start
-            let take = if slen <= avail { slen } else { avail }
+            let start = std.num.min(span.off.to_u64(), rx_bytes.len())
+            let take = std.num.min(span.len.to_u64(), rx_bytes.len() - start)
             if take == 0u64 { return .Noop }
             let s = std.text.from_utf8_slice(rx_bytes[start..start + take]) catch { Malformed => return .Noop }
             .ForwardPaste(move s)
@@ -229,27 +211,12 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
 
             // Inline workspace rename prompt (`Ctrl+b ,`)
             if r.rename_active {
-                let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
-                if code == terminal.KEY_ESCAPE {
+                let res = edit_prompt_key(mut r.rename_buf, code, mods)
+                if res != 0i8 {
+                    let name = if res > 0i8 { r.rename_buf.trim() } else { "" }
                     r.rename_active = false
                     r.rename_buf = ""
-                    return .Noop
-                }
-                if code == terminal.KEY_ENTER {
-                    let name = r.rename_buf.trim()
-                    r.rename_active = false
-                    r.rename_buf = ""
-                    return if name.is_empty() { .Noop } else { .RenameActiveWorkspace(move name) }
-                }
-                if code == terminal.KEY_BACKSPACE {
-                    r.rename_buf = pop_last_utf8_char(r.rename_buf)
-                    return .Noop
-                }
-                if !has_ctrl && code >= 32u32 && code <= 0x10FFFFu32 && (code < 0xE000u32 || code > 0xF8FFu32) {
-                    let b = std.bytes.Bytes.with_capacity(4u64)
-                    push_utf8_scalar(mut b, code)
-                    let ch = b.to_str() ?? ""
-                    r.rename_buf.push(ch)
+                    if !name.is_empty() { return .RenameActiveWorkspace(move name) }
                 }
                 return .Noop
             }
@@ -258,34 +225,20 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
             if r.copy_mode {
                 let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
                 if r.search_active {
-                    if code == terminal.KEY_ESCAPE {
+                    let res = edit_prompt_key(mut r.search_buf, code, mods)
+                    if res < 0i8 {
                         r.search_active = false
                         r.search_buf = ""
-                        return .Noop
-                    }
-                    if code == terminal.KEY_ENTER {
+                    } else if res > 0i8 {
                         let q = r.search_buf.clone()
                         r.search_active = false
-                        return if q.is_empty() { .Noop } else { .SearchScrollback(move q) }
-                    }
-                    if code == terminal.KEY_BACKSPACE {
-                        r.search_buf = pop_last_utf8_char(r.search_buf)
-                        return .Noop
-                    }
-                    if !has_ctrl && code >= 32u32 && code <= 0x10FFFFu32 && (code < 0xE000u32 || code > 0xF8FFu32) {
-                        let b = std.bytes.Bytes.with_capacity(4u64)
-                        push_utf8_scalar(mut b, code)
-                        let ch = b.to_str() ?? ""
-                        r.search_buf.push(ch)
+                        if !q.is_empty() { return .SearchScrollback(move q) }
                     }
                     return .Noop
                 }
 
                 if code == 113u32 { // q always exits copy mode
-                    r.copy_mode = false
-                    r.copy_selecting = false
-                    r.search_active = false
-                    r.search_buf = ""
+                    r.reset_copy(false)
                     return .ExitCopyMode
                 }
                 if code == terminal.KEY_ESCAPE { // Esc clears visual selection first, then exits
@@ -293,9 +246,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                         r.copy_selecting = false
                         return .CopyClearSelect
                     }
-                    r.copy_mode = false
-                    r.search_active = false
-                    r.search_buf = ""
+                    r.reset_copy(false)
                     return .ExitCopyMode
                 }
                 if code == 118u32 || code == 32u32 { // v or Space toggles char visual selection
@@ -306,72 +257,40 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                     r.copy_selecting = !r.copy_selecting
                     return .CopyToggleSelect { line_mode: true }
                 }
-                if code == 121u32 { // y copies selection (or whole viewport if none) and exits
+                if code == 121u32 || (code == terminal.KEY_ENTER && r.copy_selecting) {
                     let was_sel = r.copy_selecting
-                    r.copy_mode = false
-                    r.copy_selecting = false
-                    r.search_active = false
-                    r.search_buf = ""
+                    r.reset_copy(false)
                     return if was_sel { .CopyYankSelection } else { .YankViewport }
-                }
-                if code == terminal.KEY_ENTER && r.copy_selecting { // Enter copies active selection
-                    r.copy_mode = false
-                    r.copy_selecting = false
-                    r.search_active = false
-                    r.search_buf = ""
-                    return .CopyYankSelection
                 }
                 if code == 47u32 { // /
                     r.search_active = true
                     r.search_buf = ""
                     return .Noop
                 }
-                if code == 104u32 || code == terminal.KEY_LEFT { // h / Left
-                    return .CopyMove { dcol: -1i32, drow: 0i32 }
-                }
-                if code == 108u32 || code == terminal.KEY_RIGHT { // l / Right
-                    return .CopyMove { dcol: 1i32, drow: 0i32 }
-                }
-                if code == 107u32 || code == terminal.KEY_UP { // k / Up
-                    return .CopyMove { dcol: 0i32, drow: -1i32 }
-                }
-                if code == 106u32 || code == terminal.KEY_DOWN { // j / Down
-                    return .CopyMove { dcol: 0i32, drow: 1i32 }
-                }
-                if code == 48u32 || code == 94u32 { // 0 / ^
-                    return .CopyJump("line_start")
-                }
-                if code == 36u32 { // $
-                    return .CopyJump("line_end")
-                }
-                if code == 72u32 { // H
-                    return .CopyJump("vp_top")
-                }
-                if code == 77u32 { // M
-                    return .CopyJump("vp_mid")
-                }
-                if code == 76u32 { // L
-                    return .CopyJump("vp_bot")
-                }
+                if code == 104u32 || code == terminal.KEY_LEFT { return .CopyMove { dcol: -1i32, drow: 0i32 } }
+                if code == 108u32 || code == terminal.KEY_RIGHT { return .CopyMove { dcol: 1i32, drow: 0i32 } }
+                if code == 107u32 || code == terminal.KEY_UP { return .CopyMove { dcol: 0i32, drow: -1i32 } }
+                if code == 106u32 || code == terminal.KEY_DOWN { return .CopyMove { dcol: 0i32, drow: 1i32 } }
+                if code == 48u32 || code == 94u32 { return .CopyJump("line_start") }
+                if code == 36u32 { return .CopyJump("line_end") }
+                if code == 72u32 { return .CopyJump("vp_top") }
+                if code == 77u32 { return .CopyJump("vp_mid") }
+                if code == 76u32 { return .CopyJump("vp_bot") }
                 if code == terminal.KEY_PAGE_UP || (has_ctrl && (code == 117u32 || code == 85u32 || code == 21u32)) {
                     return .ScrollPane { mode: "page_up", delta: 0i64 }
                 }
                 if code == terminal.KEY_PAGE_DOWN || (has_ctrl && (code == 100u32 || code == 68u32 || code == 4u32)) {
                     return .ScrollPane { mode: "page_down", delta: 0i64 }
                 }
-                if code == 103u32 || code == terminal.KEY_HOME { // g / Home
-                    return .ScrollPane { mode: "top", delta: 0i64 }
-                }
-                if code == 71u32 || code == terminal.KEY_END { // G / End
-                    return .ScrollPane { mode: "bottom", delta: 0i64 }
-                }
+                if code == 103u32 || code == terminal.KEY_HOME { return .ScrollPane { mode: "top", delta: 0i64 } }
+                if code == 71u32 || code == terminal.KEY_END { return .ScrollPane { mode: "bottom", delta: 0i64 } }
                 return .Noop
             }
 
             if is_prefix_key(r.prefix_key, code, mods) {
                 if r.prefix_active {
                     r.prefix_active = false
-                    return .Forward(prefix_literal_str(r.prefix_key))
+                    return .Forward(std.text.from_scalar((r.prefix_key - 96u8).to_u32()))
                 }
                 r.prefix_active = true
                 return .Noop
@@ -380,10 +299,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
             if r.prefix_active {
                 r.prefix_active = false
                 if code == 91u32 { // [ enters copy/scrollback mode
-                    r.copy_mode = true
-                    r.copy_selecting = false
-                    r.search_active = false
-                    r.search_buf = ""
+                    r.reset_copy(true)
                     return .EnterCopyMode
                 }
                 if code == 44u32 { // , opens inline workspace rename prompt

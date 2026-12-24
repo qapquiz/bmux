@@ -7,10 +7,6 @@ priv fn write_out_line(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(bytes.view_of())
 }
 
-priv fn write_err_line(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(s)
-}
-
 priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("bmux — agent-aware terminal multiplexer (OSC 7501)")
     write_out_line("")
@@ -32,31 +28,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 priv fn parse_u64_opt(s: str) -> Option<u64> {
-    let v = std.num.parse_u64(s) catch {
-        Malformed => return .None
-        std.Overflow => return .None
-    }
-    .Some(v)
-}
-
-priv fn parse_u16_opt(s: str) -> Option<u16> {
-    let .Some(v) = parse_u64_opt(s) else { return .None }
-    if v > 65535u64 { return .None }
-    .Some(v.to_u16())
-}
-
-priv fn parse_i32_opt(s: str) -> Option<i32> {
-    let v = std.num.parse_i64(s) catch {
-        Malformed => return .None
-        std.Overflow => return .None
-    }
-    if v < -2147483648i64 || v > 2147483647i64 { return .None }
-    .Some(v.to_i32())
-}
-
-priv fn env_pane_id() -> Option<u64> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var("BMUX_PANE") else { return .None }
-    parse_u64_opt(raw)
+    let v: Option<u64> = try std.num.parse_u64(s)
+    v
 }
 
 priv fn format_state_badge(sum: PaneStatusSummary) -> str {
@@ -86,7 +59,7 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             0u8
         }
         .Error { message } => {
-            write_err_line("bmux: error: $message")
+            std.sys.Stdio.eprintln("bmux: error: $message")
             1u8
         }
         .Pong { pid, session } => {
@@ -120,34 +93,23 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
         }
         .Session(snap) => {
             write_out_line("session: ${snap.session_name} (pid ${snap.pid})")
-            let wi: u64 = 0u64
-            while wi < snap.workspaces.len() {
-                let ws = snap.workspaces[wi].clone()
+            for ws in snap.workspaces {
                 let star = if snap.active_ws == .Some(ws.id) { "*" } else { " " }
                 write_out_line("  $star ws ${ws.id}: ${ws.name}")
-                let pi: u64 = 0u64
-                while pi < snap.panes.len() {
-                    let p = snap.panes[pi].clone()
-                    if p.workspace_id == ws.id {
-                        let pstar = if snap.active_pane == .Some(p.id) { ">" } else { " " }
-                        let badge = format_state_badge(p.status)
-                        let alive_txt = if p.alive { "" } else { " (exited)" }
-                        let msg_txt = if p.status.msg.is_empty() { "" } else { " — ${p.status.msg}" }
-                        let app_txt = if p.status.app.is_empty() { p.title } else { p.status.app }
-                        write_out_line("      $pstar pane ${p.id} $badge $app_txt${alive_txt}${msg_txt}")
-                    }
-                    pi += 1u64
+                for p in snap.panes {
+                    if p.workspace_id != ws.id { continue }
+                    let pstar = if snap.active_pane == .Some(p.id) { ">" } else { " " }
+                    let badge = format_state_badge(p.status)
+                    let alive_txt = if p.alive { "" } else { " (exited)" }
+                    let msg_txt = if p.status.msg.is_empty() { "" } else { " — ${p.status.msg}" }
+                    let app_txt = if p.status.app.is_empty() { p.title } else { p.status.app }
+                    write_out_line("      $pstar pane ${p.id} $badge $app_txt${alive_txt}${msg_txt}")
                 }
-                wi += 1u64
             }
             0u8
         }
         .PaneText { lines, .. } => {
-            let i: u64 = 0u64
-            while i < lines.len() {
-                write_out_line(lines[i])
-                i += 1u64
-            }
+            for line in lines { write_out_line(line) }
             0u8
         }
         .Yanked { text, .. } => {
@@ -155,21 +117,18 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             0u8
         }
         .StatusList { panes, .. } => {
-            let i: u64 = 0u64
-            while i < panes.len() {
-                let item = panes[i].clone()
+            for item in panes {
                 let badge = format_state_badge(item.summary)
                 let msg_txt = if item.summary.msg.is_empty() { "" } else { " — ${item.summary.msg}" }
                 let app_txt = if item.summary.app.is_empty() { "" } else { " (${item.summary.app})" }
                 write_out_line("pane ${item.pane_id} (ws ${item.workspace_id}) $badge${app_txt}${msg_txt}")
-                i += 1u64
             }
             0u8
         }
         .WaitResult { pane_id, matched, timed_out, summary } => {
             let badge = format_state_badge(summary)
             if timed_out {
-                write_err_line("bmux: wait timed out on pane $pane_id $badge")
+                std.sys.Stdio.eprintln("bmux: wait timed out on pane $pane_id $badge")
                 124u8
             } else if matched {
                 write_out_line("pane $pane_id reached $badge")
@@ -185,9 +144,16 @@ priv fn fail_msg(msg: str, as_json: bool) -> u8 needs { std.sys.Stdio } {
     if as_json {
         write_out_line(std.json.encode(IpcResponse.Error { message: msg.clone() }))
     } else {
-        write_err_line("bmux: $msg")
+        std.sys.Stdio.eprintln("bmux: $msg")
     }
     1u8
+}
+
+priv fn run_ipc(sock_path: str, req: IpcRequest, as_json: bool) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    match ipc_call(sock_path, req) {
+        .Ok(resp) => print_response(resp, as_json)
+        .Err(msg) => fail_msg(msg, as_json)
+    }
 }
 
 /// Main CLI dispatcher called by `main()`.
@@ -230,11 +196,9 @@ pub fn run_cli(
 
     if cmd == "attach" || cmd == "a" {
         let sb_override: Option<bool> = .None
-        let ai: u64 = 1u64
-        while ai < pos.len() {
+        for ai in 1u64..pos.len() {
             if pos[ai] == "--no-sidebar" { sb_override = .Some(false) }
             if pos[ai] == "--sidebar" { sb_override = .Some(true) }
-            ai += 1u64
         }
         return run_attach(sock_path, sess_name, sb_override)
     }
@@ -243,71 +207,29 @@ pub fn run_cli(
         match run_daemon(sock_path, sess_name) {
             .Ok(()) => return 0u8
             .Err(msg) => {
-                write_err_line("bmux daemon: $msg")
+                std.sys.Stdio.eprintln("bmux daemon: $msg")
                 return 1u8
             }
         }
     }
 
-    if cmd == "ping" {
-        match ipc_call(sock_path, .Ping) {
-            .Ok(resp) => return print_response(resp, as_json)
-            .Err(msg) => return fail_msg(msg, as_json)
-        }
-    }
-
-    if cmd == "kill-server" {
-        match ipc_call(sock_path, .KillServer) {
-            .Ok(resp) => return print_response(resp, as_json)
-            .Err(msg) => return fail_msg(msg, as_json)
-        }
-    }
-
-    if cmd == "new" {
-        match ensure_daemon_running(sock_path, sess_name) {
-            .Ok(()) => ()
-            .Err(msg) => return fail_msg(msg, as_json)
-        }
-        return run_ws_new(sock_path, pos.view_of(), 1u64, as_json)
-    }
-
-    if cmd == "ls" {
-        match ipc_call(sock_path, .ListSession) {
-            .Ok(resp) => return print_response(resp, as_json)
-            .Err(msg) => return fail_msg(msg, as_json)
-        }
-    }
-
-    if cmd == "attention" {
-        match ipc_call(sock_path, .FocusNextAttention) {
-            .Ok(resp) => return print_response(resp, as_json)
-            .Err(msg) => return fail_msg(msg, as_json)
-        }
-    }
+    if cmd == "ping" { return run_ipc(sock_path, .Ping, as_json) }
+    if cmd == "kill-server" { return run_ipc(sock_path, .KillServer, as_json) }
+    if cmd == "new" { return run_ws_new(sock_path, sess_name, pos.view_of(), 1u64, as_json) }
+    if cmd == "ls" { return run_ipc(sock_path, .ListSession, as_json) }
+    if cmd == "attention" { return run_ipc(sock_path, .FocusNextAttention, as_json) }
 
     if cmd == "theme" {
         let sub = if pos.len() >= 2u64 { pos[1].clone() } else { "list" }
         if sub == "list" || sub == "ls" {
             let names = builtin_theme_names()
             if as_json {
-                let items: Vec<str> = []
-                let i: u64 = 0u64
-                while i < names.len() {
-                    items.push("\"${names[i]}\"")
-                    i += 1u64
-                }
-                let joined = std.text.join(items, ",")
-                write_out_line("{\"themes\":[$joined],\"auto\":true}")
+                write_out_line("{\"themes\":${std.json.encode(names)},\"auto\":true}")
             } else {
                 write_out_line("Built-in themes (set `theme = \"<name>\"` or `\"auto\"` in ~/.config/bmux/config.toml):")
-                let i: u64 = 0u64
-                while i < names.len() {
-                    let tag = match ThemePalette.by_name(names[i]) {
-                        .Some(p) => if p.is_light { "light" } else { "dark" }
-                        .None => "dark"
-                    }
-                    write_out_line("  ${names[i]} ($tag)")
-                    i += 1u64
+                for name in names {
+                    let tag = if ThemePalette.by_name(name) is .Some(p) && p.is_light { "light" } else { "dark" }
+                    write_out_line("  $name ($tag)")
                 }
                 write_out_line("  auto (tracks terminal light/dark via theme_dark / theme_light)")
             }
@@ -322,37 +244,21 @@ pub fn run_cli(
         }
         let sub = pos[1].clone()
         if sub == "new" {
-            match ensure_daemon_running(sock_path, sess_name) {
-                .Ok(()) => ()
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
-            return run_ws_new(sock_path, pos.view_of(), 2u64, as_json)
+            return run_ws_new(sock_path, sess_name, pos.view_of(), 2u64, as_json)
         } else if sub == "ls" {
-            match ipc_call(sock_path, .ListSession) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .ListSession, as_json)
         } else if sub == "focus" {
             if pos.len() < 3u64 { return fail_msg("ws focus requires <ws_id>", as_json) }
             let .Some(ws_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid ws_id", as_json) }
-            match ipc_call(sock_path, .FocusWorkspace { ws_id }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .FocusWorkspace { ws_id }, as_json)
         } else if sub == "rename" {
             if pos.len() < 4u64 { return fail_msg("ws rename requires <ws_id> <name>", as_json) }
             let .Some(ws_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid ws_id", as_json) }
-            match ipc_call(sock_path, .RenameWorkspace { ws_id, name: pos[3].clone() }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .RenameWorkspace { ws_id, name: pos[3].clone() }, as_json)
         } else if sub == "close" {
             if pos.len() < 3u64 { return fail_msg("ws close requires <ws_id>", as_json) }
             let .Some(ws_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid ws_id", as_json) }
-            match ipc_call(sock_path, .CloseWorkspace { ws_id }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .CloseWorkspace { ws_id }, as_json)
         }
         return fail_msg("unknown ws subcommand '$sub'", as_json)
     }
@@ -365,64 +271,48 @@ pub fn run_cli(
         if sub == "split" || sub == "new" {
             return run_pane_split(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "ls" {
-            match ipc_call(sock_path, .ListSession) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .ListSession, as_json)
         } else if sub == "focus" {
             if pos.len() < 3u64 { return fail_msg("pane focus requires <pane_id>", as_json) }
             let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
-            match ipc_call(sock_path, .FocusPane { pane_id }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .FocusPane { pane_id }, as_json)
         } else if sub == "close" {
             if pos.len() < 3u64 { return fail_msg("pane close requires <pane_id>", as_json) }
             let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
-            match ipc_call(sock_path, .ClosePane { pane_id }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            return run_ipc(sock_path, .ClosePane { pane_id }, as_json)
         } else if sub == "resize" {
             if pos.len() < 5u64 { return fail_msg("pane resize requires <pane_id> <h|v> <delta_permille>", as_json) }
             let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
-            let .Some(delta) = parse_i32_opt(pos[4]) else { return fail_msg("invalid delta", as_json) }
-            match ipc_call(sock_path, .ResizePane { pane_id, axis: pos[3].clone(), delta_permille: delta }) {
-                .Ok(resp) => return print_response(resp, as_json)
-                .Err(msg) => return fail_msg(msg, as_json)
-            }
+            let delta_opt: Option<i32> = try std.num.parse_i32(pos[4])
+            let .Some(delta) = delta_opt else { return fail_msg("invalid delta", as_json) }
+            return run_ipc(sock_path, .ResizePane { pane_id, axis: pos[3].clone(), delta_permille: delta }, as_json)
         }
         return fail_msg("unknown pane subcommand '$sub'", as_json)
     }
 
-    if cmd == "send" {
-        return run_send(sock_path, pos.view_of(), 1u64, as_json)
-    }
-
-    if cmd == "read" {
-        return run_read(sock_path, pos.view_of(), 1u64, as_json)
-    }
-
+    if cmd == "send" { return run_send(sock_path, pos.view_of(), 1u64, as_json) }
+    if cmd == "read" { return run_read(sock_path, pos.view_of(), 1u64, as_json) }
     if cmd == "status" {
         if pos.len() >= 2u64 && pos[1] == "set" {
             return run_status_set(sock_path, pos.view_of(), 2u64, as_json)
         }
         return run_status_get(sock_path, pos.view_of(), 1u64, as_json)
     }
-
-    if cmd == "wait" {
-        return run_wait(sock_path, pos.view_of(), 1u64, as_json)
-    }
+    if cmd == "wait" { return run_wait(sock_path, pos.view_of(), 1u64, as_json) }
 
     fail_msg("unknown command '$cmd' (run `bmux --help`)", as_json)
 }
 
 priv fn run_ws_new(
     sock_path: str,
+    sess_name: str,
     args: [str],
     start: u64,
     as_json: bool,
-) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if ensure_daemon_running(sock_path, sess_name) is .Err(msg) {
+        return fail_msg(msg, as_json)
+    }
     let name = ""
     let command = ""
     let cwd = ""
@@ -431,32 +321,28 @@ priv fn run_ws_new(
     let i = start
     while i < args.len() {
         let a = args[i]
-        if a == "--name" && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if a == "--name" && has_next {
             name = args[i + 1u64].clone()
-            i += 2u64
-        } else if (a == "--cmd" || a == "-c") && i + 1u64 < args.len() {
+            i += 1u64
+        } else if (a == "--cmd" || a == "-c") && has_next {
             command = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--cwd" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--cwd" && has_next {
             cwd = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--cols" && i + 1u64 < args.len() {
-            cols = parse_u16_opt(args[i + 1u64]) ?? 80u16
-            i += 2u64
-        } else if a == "--rows" && i + 1u64 < args.len() {
-            rows = parse_u16_opt(args[i + 1u64]) ?? 24u16
-            i += 2u64
+            i += 1u64
+        } else if a == "--cols" && has_next {
+            cols = std.num.parse_u16(args[i + 1u64]) ?? 80u16
+            i += 1u64
+        } else if a == "--rows" && has_next {
+            rows = std.num.parse_u16(args[i + 1u64]) ?? 24u16
+            i += 1u64
         } else if name.is_empty() && !a.starts_with("-") {
             name = a.clone()
-            i += 1u64
-        } else {
-            i += 1u64
         }
+        i += 1u64
     }
-    match ipc_call(sock_path, .CreateWorkspace { name, command, cwd, cols, rows }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .CreateWorkspace { name, command, cwd, cols, rows }, as_json)
 }
 
 priv fn run_pane_split(
@@ -474,41 +360,35 @@ priv fn run_pane_split(
     let i = start
     while i < args.len() {
         let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
             target_pane = parse_u64_opt(args[i + 1u64])
-            i += 2u64
-        } else if (a == "--axis" || a == "-a") && i + 1u64 < args.len() {
+            i += 1u64
+        } else if (a == "--axis" || a == "-a") && has_next {
             axis = args[i + 1u64].clone()
-            i += 2u64
+            i += 1u64
         } else if a == "-h" || a == "--horizontal" {
             axis = "h"
-            i += 1u64
         } else if a == "-v" || a == "--vertical" {
             axis = "v"
-            i += 1u64
-        } else if (a == "--cmd" || a == "-c") && i + 1u64 < args.len() {
+        } else if (a == "--cmd" || a == "-c") && has_next {
             command = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--cwd" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--cwd" && has_next {
             cwd = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--cols" && i + 1u64 < args.len() {
-            cols = parse_u16_opt(args[i + 1u64]) ?? 80u16
-            i += 2u64
-        } else if a == "--rows" && i + 1u64 < args.len() {
-            rows = parse_u16_opt(args[i + 1u64]) ?? 24u16
-            i += 2u64
+            i += 1u64
+        } else if a == "--cols" && has_next {
+            cols = std.num.parse_u16(args[i + 1u64]) ?? 80u16
+            i += 1u64
+        } else if a == "--rows" && has_next {
+            rows = std.num.parse_u16(args[i + 1u64]) ?? 24u16
+            i += 1u64
         } else if target_pane is .None && parse_u64_opt(a) is .Some(pid) {
             target_pane = .Some(pid)
-            i += 1u64
-        } else {
-            i += 1u64
         }
+        i += 1u64
     }
-    match ipc_call(sock_path, .SplitPane { target_pane, axis, command, cwd, cols, rows }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .SplitPane { target_pane, axis, command, cwd, cols, rows }, as_json)
 }
 
 priv fn run_send(
@@ -525,20 +405,15 @@ priv fn run_send(
         let a = args[i]
         if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
             pane_id = parse_u64_opt(args[i + 1u64])
-            i += 2u64
+            i += 1u64
         } else if a == "--enter" || a == "-e" {
             enter = true
-            i += 1u64
         } else {
             parts.push(a.clone())
-            i += 1u64
         }
+        i += 1u64
     }
-    let data = std.text.join(parts, " ")
-    match ipc_call(sock_path, .SendInput { pane_id, data, enter }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .SendInput { pane_id, data: std.text.join(parts, " "), enter }, as_json)
 }
 
 priv fn run_read(
@@ -553,26 +428,21 @@ priv fn run_read(
     let i = start
     while i < args.len() {
         let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
             pane_id = parse_u64_opt(args[i + 1u64])
-            i += 2u64
-        } else if (a == "--lines" || a == "-n") && i + 1u64 < args.len() {
-            lines = parse_u64_opt(args[i + 1u64]) ?? 0u64
-            i += 2u64
+            i += 1u64
+        } else if (a == "--lines" || a == "-n") && has_next {
+            lines = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 1u64
         } else if a == "--scrollback" {
             scrollback = true
-            i += 1u64
         } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
             pane_id = .Some(pid)
-            i += 1u64
-        } else {
-            i += 1u64
         }
+        i += 1u64
     }
-    match ipc_call(sock_path, .ReadPane { pane_id, lines, scrollback }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .ReadPane { pane_id, lines, scrollback }, as_json)
 }
 
 priv fn run_status_get(
@@ -587,18 +457,13 @@ priv fn run_status_get(
         let a = args[i]
         if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
             pane_id = parse_u64_opt(args[i + 1u64])
-            i += 2u64
+            i += 1u64
         } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
             pane_id = .Some(pid)
-            i += 1u64
-        } else {
-            i += 1u64
         }
+        i += 1u64
     }
-    match ipc_call(sock_path, .GetStatus { pane_id }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .GetStatus { pane_id }, as_json)
 }
 
 priv fn run_status_set(
@@ -607,7 +472,7 @@ priv fn run_status_set(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env } {
-    let pane_id: Option<u64> = env_pane_id()
+    let pane_id: Option<u64> = if std.sys.Env.var("BMUX_PANE") is .Some(raw) { parse_u64_opt(raw) } else { .None }
     let id = ""
     let state = ""
     let kind = ""
@@ -619,43 +484,40 @@ priv fn run_status_set(
     let i = start
     while i < args.len() {
         let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
             pane_id = parse_u64_opt(args[i + 1u64])
-            i += 2u64
-        } else if a == "--id" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--id" && has_next {
             id = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--state" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--state" && has_next {
             state = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--kind" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--kind" && has_next {
             kind = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--progress" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--progress" && has_next {
             if parse_u64_opt(args[i + 1u64]) is .Some(v) {
-                progress = if v <= 100u64 { .Some(v.to_u8()) } else { .Some(100u8) }
+                progress = .Some(std.num.min(v, 100u64).to_u8())
             }
-            i += 2u64
-        } else if a == "--app" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--app" && has_next {
             app = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--title" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--title" && has_next {
             title = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--msg" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--msg" && has_next {
             msg = args[i + 1u64].clone()
-            i += 2u64
-        } else {
             i += 1u64
         }
+        i += 1u64
     }
     if state.is_empty() {
         return fail_msg("status set requires --state <idle|working|blocked|done|error|clear>", as_json)
     }
-    match ipc_call(sock_path, .SetStatus { pane_id, id, state, kind, progress, app, title, msg }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(m) => fail_msg(m, as_json)
-    }
+    run_ipc(sock_path, .SetStatus { pane_id, id, state, kind, progress, app, title, msg }, as_json)
 }
 
 priv fn run_wait(
@@ -671,35 +533,28 @@ priv fn run_wait(
     let i = start
     while i < args.len() {
         let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
             pane_id = parse_u64_opt(args[i + 1u64])
-            i += 2u64
-        } else if a == "--state" && i + 1u64 < args.len() {
-            let parts = args[i + 1u64].split(",")
-            let j: u64 = 0u64
-            while j < parts.len() {
-                let s = parts[j].trim()
+            i += 1u64
+        } else if a == "--state" && has_next {
+            for part in args[i + 1u64].split(",") {
+                let s = part.trim()
                 if !s.is_empty() { states.push(s) }
-                j += 1u64
             }
-            i += 2u64
-        } else if a == "--timeout" && i + 1u64 < args.len() {
+            i += 1u64
+        } else if a == "--timeout" && has_next {
             if parse_u64_opt(args[i + 1u64]) is .Some(secs) {
                 timeout_ms = secs * 1000u64
             }
-            i += 2u64
-        } else if a == "--timeout-ms" && i + 1u64 < args.len() {
-            timeout_ms = parse_u64_opt(args[i + 1u64]) ?? 0u64
-            i += 2u64
+            i += 1u64
+        } else if a == "--timeout-ms" && has_next {
+            timeout_ms = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 1u64
         } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
             pane_id = .Some(pid)
-            i += 1u64
-        } else {
-            i += 1u64
         }
+        i += 1u64
     }
-    match ipc_call(sock_path, .WaitStatus { pane_id, states, timeout_ms }) {
-        .Ok(resp) => print_response(resp, as_json)
-        .Err(msg) => fail_msg(msg, as_json)
-    }
+    run_ipc(sock_path, .WaitStatus { pane_id, states, timeout_ms }, as_json)
 }

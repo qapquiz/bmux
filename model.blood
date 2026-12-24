@@ -42,23 +42,11 @@ pub fn SessionModel.new(session_name: str) -> SessionModel {
 }
 
 pub fn SessionModel.find_ws_index(m: SessionModel, ws_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = m.workspaces.len()
-    while i < n {
-        if m.workspaces[i].id == ws_id { return .Some(i) }
-        i += 1u64
-    }
-    .None
+    m.workspaces.find_index { w => w.id == ws_id }
 }
 
 pub fn SessionModel.find_pane_index(m: SessionModel, pane_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = m.panes.len()
-    while i < n {
-        if m.panes[i].id == pane_id { return .Some(i) }
-        i += 1u64
-    }
-    .None
+    m.panes.find_index { p => p.id == pane_id }
 }
 
 /// Creates a workspace containing one initial pane, returning `(workspace_id, pane_id)`.
@@ -115,12 +103,11 @@ pub fn SessionModel.focus_workspace_index(mut m: SessionModel, index: u64) -> Op
 }
 
 pub fn SessionModel.active_pane_id(m: SessionModel) -> Option<u64> {
-    let .Some(ws_id) = m.active_ws else { return .None }
-    let .Some(idx) = m.find_ws_index(ws_id) else { return .None }
-    match m.workspaces[idx].active_pane {
-        .Some(pid) => if m.workspaces[idx].layout.contains(pid) { .Some(pid) } else { m.workspaces[idx].layout.first_pane() }
-        .None => m.workspaces[idx].layout.first_pane()
+    let idx = m.find_ws_index(m.active_ws?)?
+    if m.workspaces[idx].active_pane is .Some(pid) && m.workspaces[idx].layout.contains(pid) {
+        return .Some(pid)
     }
+    m.workspaces[idx].layout.first_pane()
 }
 
 /// Splits `target_pane` along `axis`, returning the newly allocated pane ID.
@@ -164,11 +151,10 @@ pub fn SessionModel.focus_pane(mut m: SessionModel, pane_id: u64) -> bool {
 }
 
 pub fn SessionModel.focus_direction(mut m: SessionModel, area: Rect, dir: FocusDir) -> Option<u64> {
-    let .Some(ws_id) = m.active_ws else { return .None }
-    let .Some(ws_idx) = m.find_ws_index(ws_id) else { return .None }
-    let .Some(cur_pane) = m.workspaces[ws_idx].active_pane else { return .None }
+    let ws_idx = m.find_ws_index(m.active_ws?)?
+    let cur_pane = m.workspaces[ws_idx].active_pane?
     let res = m.workspaces[ws_idx].layout.compute(area)
-    let .Some(next_id) = focus_in_direction(res.panes.view_of(), cur_pane, dir) else { return .None }
+    let next_id = focus_in_direction(res.panes.view_of(), cur_pane, dir)?
     m.workspaces[ws_idx].active_pane = .Some(next_id)
     .Some(next_id)
 }
@@ -180,60 +166,42 @@ pub fn SessionModel.resize_pane(mut m: SessionModel, pane_id: u64, axis: SplitAx
     m.workspaces[ws_idx].layout.resize(pane_id, axis, delta_permille)
 }
 
+priv fn SessionModel.remove_workspace_at(mut m: SessionModel, ws_idx: u64, ws_id: u64) {
+    let _ = m.workspaces.try_remove(ws_idx)
+    if m.active_ws == .Some(ws_id) {
+        m.active_ws = if m.workspaces.is_empty() {
+            .None
+        } else {
+            .Some(m.workspaces[std.num.min(ws_idx, m.workspaces.len() - 1u64)].id)
+        }
+    }
+}
+
 /// Closes a pane; removes its workspace too if that was the last pane in the workspace.
 pub fn SessionModel.close_pane(mut m: SessionModel, pane_id: u64) -> bool {
     let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
     let ws_id = m.panes[p_idx].workspace_id
-    let _ = m.panes.remove(p_idx) catch { NotFound => return false }
+    if m.panes.try_remove(p_idx) is .None { return false }
 
     let .Some(ws_idx) = m.find_ws_index(ws_id) else { return true }
-    let next_pane = m.workspaces[ws_idx].layout.close(pane_id)
-    match next_pane {
+    match m.workspaces[ws_idx].layout.close(pane_id) {
         .Some(fallback) => {
             if m.workspaces[ws_idx].active_pane == .Some(pane_id) {
                 m.workspaces[ws_idx].active_pane = .Some(fallback)
             }
         }
-        .None => {
-            let _ = m.workspaces.remove(ws_idx) catch { NotFound => return true }
-            if m.active_ws == .Some(ws_id) {
-                if m.workspaces.len() == 0u64 {
-                    m.active_ws = .None
-                } else {
-                    let pick = if ws_idx < m.workspaces.len() { ws_idx } else { m.workspaces.len() - 1u64 }
-                    m.active_ws = .Some(m.workspaces[pick].id)
-                }
-            }
-        }
+        .None => m.remove_workspace_at(ws_idx, ws_id)
     }
     true
 }
 
 /// Closes a workspace and returns all pane IDs that belonged to it.
 pub fn SessionModel.close_workspace(mut m: SessionModel, ws_id: u64) -> Vec<u64> {
-    let removed: Vec<u64> = []
-    let .Some(ws_idx) = m.find_ws_index(ws_id) else { return removed }
+    let .Some(ws_idx) = m.find_ws_index(ws_id) else { return [] }
     let ids = m.workspaces[ws_idx].layout.pane_ids()
-    let i: u64 = 0u64
-    let n: u64 = ids.len()
-    while i < n {
-        let pid = ids[i]
-        removed.push(pid)
-        if m.find_pane_index(pid) is .Some(p_idx) {
-            let _ = m.panes.remove(p_idx) catch { NotFound => return removed }
-        }
-        i += 1u64
-    }
-    let _ = m.workspaces.remove(ws_idx) catch { NotFound => return removed }
-    if m.active_ws == .Some(ws_id) {
-        if m.workspaces.len() == 0u64 {
-            m.active_ws = .None
-        } else {
-            let pick = if ws_idx < m.workspaces.len() { ws_idx } else { m.workspaces.len() - 1u64 }
-            m.active_ws = .Some(m.workspaces[pick].id)
-        }
-    }
-    removed
+    m.panes.retain { p => p.workspace_id != ws_id }
+    m.remove_workspace_at(ws_idx, ws_id)
+    ids
 }
 
 pub fn SessionModel.set_pane_title(mut m: SessionModel, pane_id: u64, title: str) -> bool {

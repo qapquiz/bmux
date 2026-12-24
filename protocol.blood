@@ -298,56 +298,19 @@ pub enum IpcResponse {
     },
 }
 
-pub fn encode_request_frame(req: IpcRequest) -> std.bytes.Bytes {
-    let text = std.json.encode(req)
+pub fn encode_frame<T: std.Json>(msg: T) -> std.bytes.Bytes {
+    let text = std.json.encode(msg)
     let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     out.push_str(text)
     out.push_byte('\n')
     out
-}
-
-pub fn encode_response_frame(resp: IpcResponse) -> std.bytes.Bytes {
-    let text = std.json.encode(resp)
-    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
-    out.push_str(text)
-    out.push_byte('\n')
-    out
-}
-
-pub fn decode_request_line(line: [u8]) -> IpcRequest fails { std.json.Bad } {
-    std.json.decode_bytes<IpcRequest>(line)?
-}
-
-pub fn decode_response_line(line: [u8]) -> IpcResponse fails { std.json.Bad } {
-    std.json.decode_bytes<IpcResponse>(line)?
 }
 
 /// Extracts one `\n`-terminated frame from `buf`, shifting remaining bytes to the front.
 pub fn take_line_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
-    let raw = buf.view_of()
-    let n = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        if raw[i] == '\n' {
-            let line: Vec<u8> = Vec.with_capacity<u8>(i)
-            let j: u64 = 0u64
-            while j < i {
-                line.push(raw[j])
-                j += 1u64
-            }
-            let rem_start = i + 1u64
-            let rem_len = n - rem_start
-            if rem_len == 0u64 {
-                buf.clear()
-            } else {
-                let tail = std.bytes.Bytes.with_capacity(rem_len)
-                tail.push_bytes(raw[rem_start..n])
-                buf.clear()
-                buf.push_bytes(tail.view_of())
-            }
-            return .Some(move line)
-        }
-        i += 1u64
-    }
-    .None
+    let i = std.bytes.find_byte_opt(buf.view_of(), '\n')?
+    let line = std.bytes.Bytes.with_capacity(i)
+    line.push_bytes(buf.view_of()[0u64..i])
+    buf.consume(i + 1u64)
+    .Some(std.bytes.Bytes.into_vec(move line))
 }

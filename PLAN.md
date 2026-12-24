@@ -141,3 +141,6 @@
 - **2026-12-24 (Blood `v0.0.22` toolchain & lockfile upgrade):**
   - Updated local Blood toolchain and bundled skill from `0.0.19` to `0.0.22`, ran `blood pkg update`, bumped `BLOOD_VERSION` to `0.0.22` in `.github/workflows/release.yml`, and updated `is .Some(...)` copy-cursor mutations in `attach.blood` for `v0.0.22`'s `cannot_mutate_immutable_borrow` check.
   - `blood check`, `blood test` (`36 passed, 0 failed`), `blood lint` (`0 warnings/errors` across `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
+- **2026-12-24 (Whole-project simplification pass):**
+  - Removed **1,530 net lines** across 20 `.blood` files (`+1,348 / -2,878`): eliminated dead/single-use helpers (`LayoutTree.empty`, `compute_workspace_area`, `BmuxConfig.parse_toml`, `ascii_lower_str`, `push_utf8_scalar`, `find_pane_rect`, `hit_pane_at`, etc.), deduplicated IPC/pane/focus/config/theme/prompt/selection paths, replaced manual loops/clamps/UTF-8/framing code with Blood stdlib primitives, and merged the redundant `MemFs` test in `config_tests.blood`.
+  - `blood check`, `blood test` (`35 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead`, `0 test-only exports`), `blood build -o ./bmux`, and live CLI/daemon E2E smoke test: **all passed**.

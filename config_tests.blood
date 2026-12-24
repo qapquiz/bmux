@@ -2,7 +2,8 @@
 namespace bmux
 
 test "BmuxConfig parses flat and sectioned TOML with clamping" {
-    let src = """
+    provide { std.sys.MemFs } {
+        let src = """
 prefix = "ctrl-a"
 mouse = false
 shell = "/bin/zsh"
@@ -12,41 +13,25 @@ sidebar_visible = false
 sidebar_width = 32
 theme = "light"
 """
-    let cfg = match BmuxConfig.parse_toml(src) {
-        .Ok(c) => c
-        .Err(_) => {
-            assert false
-            return
-        }
-    }
-    assert cfg.prefix_key == 97u8 // 'a'
-    assert prefix_label(cfg.prefix_key) == "^A"
-    assert !cfg.mouse
-    assert cfg.shell == "/bin/zsh"
-    assert !cfg.sidebar_visible
-    assert cfg.sidebar_width == 32u16
-    assert cfg.theme == "light"
-}
+        let .Ok(cfg) = BmuxConfig.parse_toml_with_themes_dir(src, "") else { assert false; return }
+        assert cfg.prefix_key == 97u8 // 'a'
+        assert prefix_label(cfg.prefix_key) == "^A"
+        assert !cfg.mouse
+        assert cfg.shell == "/bin/zsh"
+        assert !cfg.sidebar_visible
+        assert cfg.sidebar_width == 32u16
+        assert cfg.theme == "light"
 
-test "BmuxConfig loads from MemFs and clamps sidebar width" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/cfg")?
-        std.sys.write_text("/cfg/bmux.toml", "prefix = \"C-x\"\nsidebar_width = 99\n")?
-        let cfg = match BmuxConfig.parse_toml(std.sys.Fs.read_text("/cfg/bmux.toml")?) {
-            .Ok(c) => c
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
-        assert cfg.prefix_key == 120u8 // 'x'
-        assert prefix_label(cfg.prefix_key) == "^X"
-        assert cfg.sidebar_width == 48u16 // clamped max
+        let .Ok(clamped) = BmuxConfig.parse_toml_with_themes_dir("prefix = \"C-x\"\nsidebar_width = 99\n", "") else { assert false; return }
+        assert clamped.prefix_key == 120u8 // 'x'
+        assert prefix_label(clamped.prefix_key) == "^X"
+        assert clamped.sidebar_width == 48u16
     }
 }
 
 test "BmuxConfig resolves auto theme, inline color overrides, and custom theme files" {
-    let auto_src = """
+    provide { std.sys.MemFs } {
+        let auto_src = """
 theme = "auto"
 theme_dark = "tokyo-night"
 theme_light = "catppuccin-latte"
@@ -54,33 +39,20 @@ theme_light = "catppuccin-latte"
 [colors]
 accent = "#123456"
 """
-    let cfg = match BmuxConfig.parse_toml(auto_src) {
-        .Ok(c) => c
-        .Err(_) => {
-            assert false
-            return
-        }
-    }
-    assert cfg.theme == "auto"
-    let dp = cfg.resolve_palette(false)
-    let lp = cfg.resolve_palette(true)
-    assert dp.sidebar_bg == ThemePalette.tokyo_night().sidebar_bg
-    assert lp.sidebar_bg == ThemePalette.catppuccin_latte().sidebar_bg
-    assert dp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
-    assert lp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
+        let .Ok(cfg) = BmuxConfig.parse_toml_with_themes_dir(auto_src, "") else { assert false; return }
+        assert cfg.theme == "auto"
+        let dp = cfg.resolve_palette(false)
+        let lp = cfg.resolve_palette(true)
+        assert dp.sidebar_bg == ThemePalette.tokyo_night().sidebar_bg
+        assert lp.sidebar_bg == ThemePalette.catppuccin_latte().sidebar_bg
+        assert dp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
+        assert lp.accent == terminal.rgb(0x12u8, 0x34u8, 0x56u8)
 
-    // Custom theme file under themes/<name>.toml + inline override on top.
-    provide { std.sys.MemFs } {
+        // Custom theme file under themes/<name>.toml + inline override on top.
         std.sys.Fs.make_dir_all("/cfg/themes")?
         std.sys.write_text("/cfg/themes/sunset.toml", "base = \"dracula\"\nsidebar_bg = \"#221122\"\naccent = \"#ff8800\"\n")?
         let csrc = "theme = \"sunset\"\n[colors]\ncopy_cursor_bg = \"#00ffcc\"\n"
-        let cfg2 = match BmuxConfig.parse_toml_with_themes_dir(csrc, "/cfg/themes") {
-            .Ok(c) => c
-            .Err(_) => {
-                assert false
-                return
-            }
-        }
+        let .Ok(cfg2) = BmuxConfig.parse_toml_with_themes_dir(csrc, "/cfg/themes") else { assert false; return }
         let p2 = cfg2.resolve_palette(false)
         assert p2.sidebar_bg == terminal.rgb(0x22u8, 0x11u8, 0x22u8)
         assert p2.accent == terminal.rgb(0xFFu8, 0x88u8, 0x00u8)

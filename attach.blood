@@ -3,7 +3,7 @@
 namespace bmux
 
 priv fn send_req_nonblock(fd: i32, req: IpcRequest) -> bool needs { std.os.Libc } {
-    let frame = encode_request_frame(req)
+    let frame = encode_frame(req)
     let raw = frame.view_of()
     let written: u64 = 0u64
     let total = raw.len()
@@ -43,23 +43,30 @@ priv fn split_axis_str(a: SplitAxis) -> str {
 priv fn active_pane_wants_key_releases(frame_opt: Option<RenderFrame>) -> bool {
     let .Some(f) = frame_opt else { return false }
     let .Some(ap) = f.session.active_pane else { return false }
-    let i: u64 = 0u64
-    while i < f.panes.len() {
-        if f.panes[i].pane_id == ap {
-            return f.panes[i].kitty_event_types
-        }
-        i += 1u64
+    for i in 0u64..f.panes.len() {
+        if f.panes[i].pane_id == ap { return f.panes[i].kitty_event_types }
     }
     false
 }
 
 priv fn frame_has_working_pane(f: RenderFrame) -> bool {
-    let i: u64 = 0u64
-    while i < f.session.panes.len() {
+    for i in 0u64..f.session.panes.len() {
         if f.session.panes[i].status.state == .Working { return true }
-        i += 1u64
     }
     false
+}
+
+priv fn sync_color_scheme(
+    sock_fd: i32,
+    palette: ThemePalette,
+    mut last_sent_light: bool,
+    mut grid: terminal.Grid,
+) needs { std.os.Libc } {
+    if palette.is_light != last_sent_light {
+        last_sent_light = palette.is_light
+        let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
+    }
+    terminal.invalidate(mut grid)
 }
 
 /// Attaches the current interactive terminal to the bmux daemon at `socket_path`.
@@ -109,17 +116,13 @@ pub fn run_attach(
     let sz0 = host.size()
     let cur_cols: u16 = if sz0.ws_col == 0u16 { 80u16 } else { sz0.ws_col }
     let cur_rows: u16 = if sz0.ws_row == 0u16 { 24u16 } else { sz0.ws_row }
-    let sidebar_visible = match sidebar_override {
-        .Some(v) => v
-        .None => cfg.sidebar_visible
-    }
+    let sidebar_visible = sidebar_override ?? cfg.sidebar_visible
     let sidebar_width = cfg.sidebar_width
     let host_is_light = false
     let active_theme_name = cfg.theme.clone()
     let active_palette = cfg.resolve_palette(host_is_light)
     let last_sent_light = active_palette.is_light
     let term_theme: ui.tokens.Theme = if active_palette.is_light { .Light } else { .Dark }
-    let pref_label = prefix_label(cfg.prefix_key)
 
     let host_caps = terminal.caps_from_env()
     let screen = terminal.Screen.from_caps(host_caps, term_theme, cur_cols, cur_rows)
@@ -196,7 +199,7 @@ pub fn run_attach(
             while true {
                 let .Some(line) = take_line_frame(mut sock_in) else { break }
                 if line.len() == 0u64 { continue }
-                let resp = decode_response_line(line.view_of()) catch {
+                let resp = std.json.decode_bytes<IpcResponse>(line.view_of()) catch {
                     std.json.Bad { .. } => continue
                 }
                 match move resp {
@@ -250,8 +253,8 @@ pub fn run_attach(
                 let got_len: u64 = if n > 0i64 { n.to_u64() } else { 0u64 }
                 screen.keys_from_host(host)
                 let now = host.now()
-                let ev_guard: u64 = 0u64
-                while ev_guard < 128u64 && running {
+                for _ in 0u64..128u64 {
+                    if !running { break }
                     let ev = screen.read_event_at(tty_scratch[0u64..got_len], now)
                     got_len = 0u64
                     if ev is .None { break }
@@ -265,32 +268,16 @@ pub fn run_attach(
                             let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                             needs_redraw = true
                         }
-                        ev_guard += 1u64
-                        continue
-                    }
-
-                    if ev is .Focus { gained } {
+                    } else if ev is .Focus { gained } {
                         let _ = send_req_nonblock(sock_fd, .PaneInput(.Focus { pane_id: .None, gained }))
-                        ev_guard += 1u64
-                        continue
-                    }
-
-                    if ev is .Background { light, .. } {
+                    } else if ev is .Background { light, .. } {
                         host_is_light = light
                         if active_theme_name == "auto" {
                             active_palette = cfg.resolve_palette(host_is_light)
-                            if active_palette.is_light != last_sent_light {
-                                last_sent_light = active_palette.is_light
-                                let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
-                            }
-                            terminal.invalidate(mut screen.grid)
+                            sync_color_scheme(sock_fd, active_palette, mut last_sent_light, mut screen.grid)
                             needs_redraw = true
                         }
-                        ev_guard += 1u64
-                        continue
-                    }
-
-                    if ev is .Mouse { kind, button, col, row, mods, .. } {
+                    } else if ev is .Mouse { kind, button, col, row, mods, .. } {
                         if latest_frame is .Some(f) {
                             let prev_sel = mouse_router.active_selection()
                             match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now) {
@@ -318,9 +305,7 @@ pub fn run_attach(
                                 .ResizePane { pane_id, axis, delta_permille } => {
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id, axis: split_axis_str(axis), delta_permille })
                                 }
-                                .SelectionChanged => {
-                                    needs_redraw = true
-                                }
+                                .SelectionChanged => needs_redraw = true
                                 .CopySelection(sel) => {
                                     let _ = send_req_nonblock(sock_fd, .YankSelection {
                                         pane_id: sel.pane_id,
@@ -337,111 +322,88 @@ pub fn run_attach(
                                 needs_redraw = true
                             }
                         }
-                        ev_guard += 1u64
-                        continue
-                    }
-
-                    let prev_prefix = router.prefix_active
-                    let prev_copy = router.copy_mode
-                    let prev_search = router.search_active
-                    let prev_sbuf = router.search_buf.clone()
-                    let prev_ren = router.rename_active
-                    let prev_rbuf = router.rename_buf.clone()
-                    let cmd = router.handle_event(ev, screen.rx.view_of())
-                    if router.prefix_active != prev_prefix
-                        || router.copy_mode != prev_copy
-                        || router.search_active != prev_search
-                        || router.search_buf != prev_sbuf
-                        || router.rename_active != prev_ren
-                        || router.rename_buf != prev_rbuf
-                    {
-                        needs_redraw = true
-                    }
-                    match cmd {
-                        .Noop => ()
-                        .Detach => {
-                            let _ = send_req_nonblock(sock_fd, .Detach)
-                            running = false
-                        }
-                        .ToggleSidebar => {
-                            sidebar_visible = !sidebar_visible
-                            let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
+                    } else {
+                        let prev_router = router.clone()
+                        let cmd = router.handle_event(ev, screen.rx.view_of())
+                        if router != prev_router {
                             needs_redraw = true
                         }
-                        .Forward(data) => {
-                            let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
-                        }
-                        .ForwardKey { code, mods, kind, key, us_key } => {
-                            if kind != terminal.KEY_RELEASE || active_pane_wants_key_releases(latest_frame) {
-                                let uk: u32 = match us_key {
-                                    .Some(v) => v
-                                    .None => 0u32
-                                }
-                                let _ = send_req_nonblock(sock_fd, .PaneInput(.Key {
-                                    pane_id: .None,
-                                    code,
-                                    mods,
-                                    kind,
-                                    key,
-                                    us_key: uk,
-                                }))
+                        match cmd {
+                            .Noop => ()
+                            .Detach => {
+                                let _ = send_req_nonblock(sock_fd, .Detach)
+                                running = false
                             }
-                        }
-                        .ForwardPaste(text) => {
-                            let _ = send_req_nonblock(sock_fd, .PaneInput(.Paste { pane_id: .None, text }))
-                        }
-                        .SplitHorizontal => {
-                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
-                        }
-                        .SplitVertical => {
-                            let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "v", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
-                        }
-                        .ClosePane => {
-                            if latest_frame is .Some(f) {
-                                if f.session.active_pane is .Some(pid) {
+                            .ToggleSidebar => {
+                                sidebar_visible = !sidebar_visible
+                                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
+                                needs_redraw = true
+                            }
+                            .Forward(data) => {
+                                let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
+                            }
+                            .ForwardKey { code, mods, kind, key, us_key } => {
+                                if kind != terminal.KEY_RELEASE || active_pane_wants_key_releases(latest_frame) {
+                                    let _ = send_req_nonblock(sock_fd, .PaneInput(.Key {
+                                        pane_id: .None,
+                                        code,
+                                        mods,
+                                        kind,
+                                        key,
+                                        us_key: us_key ?? 0u32,
+                                    }))
+                                }
+                            }
+                            .ForwardPaste(text) => {
+                                let _ = send_req_nonblock(sock_fd, .PaneInput(.Paste { pane_id: .None, text }))
+                            }
+                            .SplitHorizontal => {
+                                let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "h", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
+                            }
+                            .SplitVertical => {
+                                let _ = send_req_nonblock(sock_fd, .SplitPane { target_pane: .None, axis: "v", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
+                            }
+                            .ClosePane => {
+                                if latest_frame is .Some(f) && f.session.active_pane is .Some(pid) {
                                     let _ = send_req_nonblock(sock_fd, .ClosePane { pane_id: pid })
                                 }
                             }
-                        }
-                        .NewWorkspace => {
-                            let _ = send_req_nonblock(sock_fd, .CreateWorkspace { name: "", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
-                        }
-                        .NextWorkspace => {
-                            let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: 1i32 })
-                        }
-                        .PrevWorkspace => {
-                            let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: -1i32 })
-                        }
-                        .FocusWorkspaceIndex(idx) => {
-                            let _ = send_req_nonblock(sock_fd, .FocusWorkspaceIndex { index: idx })
-                        }
-                        .FocusDir(dir) => {
-                            let _ = send_req_nonblock(sock_fd, .FocusDirection { dir: focus_dir_str(dir) })
-                        }
-                        .ResizePane { axis, delta_permille } => {
-                            if latest_frame is .Some(f) {
-                                if f.session.active_pane is .Some(pid) {
+                            .NewWorkspace => {
+                                let _ = send_req_nonblock(sock_fd, .CreateWorkspace { name: "", command: cfg.shell.clone(), cwd: "", cols: cur_cols, rows: cur_rows })
+                            }
+                            .NextWorkspace => {
+                                let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: 1i32 })
+                            }
+                            .PrevWorkspace => {
+                                let _ = send_req_nonblock(sock_fd, .CycleWorkspace { delta: -1i32 })
+                            }
+                            .FocusWorkspaceIndex(idx) => {
+                                let _ = send_req_nonblock(sock_fd, .FocusWorkspaceIndex { index: idx })
+                            }
+                            .FocusDir(dir) => {
+                                let _ = send_req_nonblock(sock_fd, .FocusDirection { dir: focus_dir_str(dir) })
+                            }
+                            .ResizePane { axis, delta_permille } => {
+                                if latest_frame is .Some(f) && f.session.active_pane is .Some(pid) {
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id: pid, axis: split_axis_str(axis), delta_permille })
                                 }
                             }
-                        }
-                        .NextAttention => {
-                            let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
-                        }
-                        .EnterCopyMode => {
-                            if latest_frame is .Some(f) {
-                                copy_cursor = CopyCursor.enter_for_frame(f)
+                            .NextAttention => {
+                                let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
                             }
-                            needs_redraw = true
-                        }
-                        .ExitCopyMode => {
-                            copy_cursor = .None
-                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
-                            needs_redraw = true
-                        }
-                        .CopyMove { dcol, drow } => {
-                            if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc_ro) {
+                            .EnterCopyMode => {
+                                if latest_frame is .Some(f) {
+                                    copy_cursor = CopyCursor.enter_for_frame(f)
+                                }
+                                needs_redraw = true
+                            }
+                            .ExitCopyMode => {
+                                copy_cursor = .None
+                                let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                                needs_redraw = true
+                            }
+                            .CopyMove { dcol, drow } => {
+                                if latest_frame is .Some(f) && copy_cursor is .Some(cc_ro) {
                                     let cc = cc_ro
                                     let scroll_delta = cc.move_by(f, dcol, drow)
                                     copy_cursor = .Some(cc)
@@ -451,20 +413,16 @@ pub fn run_attach(
                                     needs_redraw = true
                                 }
                             }
-                        }
-                        .CopyJump(target) => {
-                            if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc_ro) {
+                            .CopyJump(target) => {
+                                if latest_frame is .Some(f) && copy_cursor is .Some(cc_ro) {
                                     let cc = cc_ro
                                     cc.jump(f, target)
                                     copy_cursor = .Some(cc)
                                     needs_redraw = true
                                 }
                             }
-                        }
-                        .CopyToggleSelect { line_mode } => {
-                            if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc_ro) {
+                            .CopyToggleSelect { line_mode } => {
+                                if latest_frame is .Some(f) && copy_cursor is .Some(cc_ro) {
                                     let cc = cc_ro
                                     cc.toggle_select(f, line_mode)
                                     copy_cursor = .Some(cc)
@@ -472,109 +430,86 @@ pub fn run_attach(
                                     needs_redraw = true
                                 }
                             }
-                        }
-                        .CopyClearSelect => {
-                            if copy_cursor is .Some(cc_ro) {
-                                let cc = cc_ro
-                                cc.selecting = false
-                                copy_cursor = .Some(cc)
-                                needs_redraw = true
-                            }
-                        }
-                        .CopyYankSelection => {
-                            if copy_cursor is .Some(cc) {
-                                let _ = send_req_nonblock(sock_fd, .YankSelection {
-                                    pane_id: cc.pane_id,
-                                    anchor_col: cc.anchor_col,
-                                    anchor_row: cc.anchor_row,
-                                    focus_col: cc.col,
-                                    focus_row: cc.row,
-                                    kind: cc.kind,
-                                    anchor_scroll_offset: .Some(cc.anchor_scroll_offset),
-                                })
-                            }
-                            copy_cursor = .None
-                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
-                            needs_redraw = true
-                        }
-                        .ScrollPane { mode, delta } => {
-                            if latest_frame is .Some(f) {
-                                if copy_cursor is .Some(cc_ro) {
-                                    if mode == "top" {
-                                        let cc = cc_ro
-                                        cc.jump(f, "vp_top")
-                                        copy_cursor = .Some(cc)
-                                        needs_redraw = true
-                                    } else if mode == "bottom" {
-                                        let cc = cc_ro
-                                        cc.jump(f, "vp_bot")
-                                        copy_cursor = .Some(cc)
-                                        needs_redraw = true
-                                    }
+                            .CopyClearSelect => {
+                                if copy_cursor is .Some(cc) {
+                                    copy_cursor = .Some(CopyCursor { selecting: false, ..cc })
+                                    needs_redraw = true
                                 }
                             }
-                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode, delta })
-                        }
-                        .SearchScrollback(query) => {
-                            let _ = send_req_nonblock(sock_fd, .SearchPane { pane_id: .None, query })
-                        }
-                        .YankViewport => {
-                            copy_cursor = .None
-                            let _ = send_req_nonblock(sock_fd, .YankPane { pane_id: .None })
-                            let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
-                            needs_redraw = true
-                        }
-                        .RenameActiveWorkspace(new_name) => {
-                            if latest_frame is .Some(f) {
-                                if f.session.active_ws is .Some(ws_id) {
+                            .CopyYankSelection => {
+                                if copy_cursor is .Some(cc) {
+                                    let _ = send_req_nonblock(sock_fd, .YankSelection {
+                                        pane_id: cc.pane_id,
+                                        anchor_col: cc.anchor_col,
+                                        anchor_row: cc.anchor_row,
+                                        focus_col: cc.col,
+                                        focus_row: cc.row,
+                                        kind: cc.kind,
+                                        anchor_scroll_offset: .Some(cc.anchor_scroll_offset),
+                                    })
+                                }
+                                copy_cursor = .None
+                                let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                                needs_redraw = true
+                            }
+                            .ScrollPane { mode, delta } => {
+                                if latest_frame is .Some(f) && (mode == "top" || mode == "bottom") && copy_cursor is .Some(cc_ro) {
+                                    let cc = cc_ro
+                                    cc.jump(f, if mode == "top" { "vp_top" } else { "vp_bot" })
+                                    copy_cursor = .Some(cc)
+                                    needs_redraw = true
+                                }
+                                let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode, delta })
+                            }
+                            .SearchScrollback(query) => {
+                                let _ = send_req_nonblock(sock_fd, .SearchPane { pane_id: .None, query })
+                            }
+                            .YankViewport => {
+                                copy_cursor = .None
+                                let _ = send_req_nonblock(sock_fd, .YankPane { pane_id: .None })
+                                let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .None, mode: "bottom", delta: 0i64 })
+                                needs_redraw = true
+                            }
+                            .RenameActiveWorkspace(new_name) => {
+                                if latest_frame is .Some(f) && f.session.active_ws is .Some(ws_id) {
                                     let _ = send_req_nonblock(sock_fd, .RenameWorkspace { ws_id, name: new_name.clone() })
                                     flash_msg = "renamed workspace to '$new_name'"
                                     flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
                                 }
+                                needs_redraw = true
                             }
-                            needs_redraw = true
-                        }
-                        .ReloadConfig => {
-                            cfg = BmuxConfig.load()
-                            router.prefix_key = cfg.prefix_key
-                            pref_label = prefix_label(cfg.prefix_key)
-                            active_theme_name = cfg.theme.clone()
-                            active_palette = cfg.resolve_palette(host_is_light)
-                            if sidebar_width != cfg.sidebar_width {
-                                sidebar_width = cfg.sidebar_width
-                                let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
-                            }
-                            if active_palette.is_light != last_sent_light {
-                                last_sent_light = active_palette.is_light
-                                let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
-                            }
-                            terminal.invalidate(mut screen.grid)
-                            flash_msg = "reloaded config (theme: $active_theme_name)"
-                            flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
-                            needs_redraw = true
-                        }
-                        .CycleTheme => {
-                            let cur_name = if active_theme_name == "auto" {
-                                if host_is_light { cfg.theme_light.clone() } else { cfg.theme_dark.clone() }
-                            } else {
-                                active_theme_name.clone()
-                            }
-                            let next_name = next_builtin_theme(cur_name)
-                            if ThemePalette.by_name(next_name) is .Some(p) {
-                                active_theme_name = next_name.clone()
-                                active_palette = p
-                                if active_palette.is_light != last_sent_light {
-                                    last_sent_light = active_palette.is_light
-                                    let _ = send_req_nonblock(sock_fd, .SetColorScheme { light: last_sent_light })
+                            .ReloadConfig => {
+                                cfg = BmuxConfig.load()
+                                router.prefix_key = cfg.prefix_key
+                                active_theme_name = cfg.theme.clone()
+                                active_palette = cfg.resolve_palette(host_is_light)
+                                if sidebar_width != cfg.sidebar_width {
+                                    sidebar_width = cfg.sidebar_width
+                                    let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                                 }
-                                terminal.invalidate(mut screen.grid)
-                                flash_msg = "theme: $next_name"
+                                sync_color_scheme(sock_fd, active_palette, mut last_sent_light, mut screen.grid)
+                                flash_msg = "reloaded config (theme: $active_theme_name)"
                                 flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
                                 needs_redraw = true
                             }
+                            .CycleTheme => {
+                                let cur_name = if active_theme_name == "auto" {
+                                    if host_is_light { cfg.theme_light.clone() } else { cfg.theme_dark.clone() }
+                                } else {
+                                    active_theme_name.clone()
+                                }
+                                let next_name = next_builtin_theme(cur_name)
+                                if ThemePalette.by_name(next_name) is .Some(p) {
+                                    active_theme_name = next_name.clone()
+                                    active_palette = p
+                                    sync_color_scheme(sock_fd, active_palette, mut last_sent_light, mut screen.grid)
+                                    flash_msg = "theme: $next_name"
+                                    flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                                    needs_redraw = true
+                                }
+                            }
                         }
                     }
-                    ev_guard += 1u64
                 }
             }
         }
@@ -588,38 +523,28 @@ pub fn run_attach(
         }
         if now_ns >= last_spin_ns + 160_000_000u64 {
             last_spin_ns = now_ns
-            if latest_frame is .Some(f) {
-                if frame_has_working_pane(f) {
-                    spin_tick += 1u64
-                    needs_redraw = true
-                }
+            if latest_frame is .Some(f) && frame_has_working_pane(f) {
+                spin_tick += 1u64
+                needs_redraw = true
             }
         }
 
         // 5. Render latest frame through terminal.Screen diff encoder
-        if running && needs_redraw {
-            if latest_frame is .Some(f) {
-                render_frame_into_grid(
-                    f,
-                    router.prefix_active,
-                    pref_label,
-                    router.copy_mode,
-                    router.search_active,
-                    router.search_buf,
-                    router.rename_active,
-                    router.rename_buf,
-                    flash_msg,
-                    spin_tick,
-                    mouse_router.active_selection(),
-                    copy_cursor,
-                    active_palette,
-                    mut screen.grid,
-                )
-                rev += 1u64
-                let nbytes = screen.present(rev)
-                let _ = host.show(mut screen, nbytes)
-                needs_redraw = false
-            }
+        if running && needs_redraw && latest_frame is .Some(f) {
+            render_frame_into_grid(
+                f,
+                router,
+                flash_msg,
+                spin_tick,
+                mouse_router.active_selection(),
+                copy_cursor,
+                active_palette,
+                mut screen.grid,
+            )
+            rev += 1u64
+            let nbytes = screen.present(rev)
+            let _ = host.show(mut screen, nbytes)
+            needs_redraw = false
         }
     }
 

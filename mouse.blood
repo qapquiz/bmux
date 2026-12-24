@@ -28,13 +28,8 @@ pub struct CopyCursor {
 }
 
 priv fn find_pane_frame_index(frame: RenderFrame, pane_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n = frame.panes.len()
-    while i < n {
-        if frame.panes[i].pane_id == pane_id {
-            return .Some(i)
-        }
-        i += 1u64
+    for i in 0u64..frame.panes.len() {
+        if frame.panes[i].pane_id == pane_id { return .Some(i) }
     }
     .None
 }
@@ -79,14 +74,7 @@ pub fn CopyCursor.move_by(mut c: CopyCursor, frame: RenderFrame, dcol: i32, drow
     let max_c = inner.w.to_i64() - 1i64
     let max_r = inner.h.to_i64() - 1i64
 
-    let nc = c.col.to_i64() + dcol.to_i64()
-    if nc < 0i64 {
-        c.col = 0u32
-    } else if nc > max_c {
-        c.col = max_c.to_u32()
-    } else {
-        c.col = nc.to_u32()
-    }
+    c.col = std.num.clamp(c.col.to_i64() + dcol.to_i64(), 0i64, max_c).to_u32()
 
     let nr = c.row.to_i64() + drow.to_i64()
     if nr < 0i64 {
@@ -147,13 +135,7 @@ pub fn CopyCursor.to_pane_selection(c: CopyCursor, cur_scroll_offset: u64, pane_
     let shift = cur_scroll_offset.to_i64() - c.anchor_scroll_offset.to_i64()
     let raw_ar = c.anchor_row.to_i64() + shift
     let max_r = pane_h.to_i64() - 1i64
-    let vis_ar: u32 = if raw_ar < 0i64 {
-        0u32
-    } else if raw_ar > max_r {
-        max_r.to_u32()
-    } else {
-        raw_ar.to_u32()
-    }
+    let vis_ar = std.num.clamp(raw_ar, 0i64, max_r).to_u32()
     let vis_ac: u32 = if raw_ar < 0i64 {
         0u32
     } else if raw_ar > max_r {
@@ -239,54 +221,28 @@ priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
     }
 
     let cur_row: u32 = 1u32
-    let wi: u64 = 0u64
-    let wn = frame.session.workspaces.len()
     let main_h = (frame.rows - 1u16).to_u32()
-    while wi < wn && cur_row < main_h {
+    for wi in 0u64..frame.session.workspaces.len() {
+        if cur_row >= main_h { break }
         let ws_id = frame.session.workspaces[wi].id
-        if cur_row == row {
-            return .FocusWorkspace(ws_id)
-        }
+        if cur_row == row { return .FocusWorkspace(ws_id) }
         cur_row += 1u32
 
-        let pi: u64 = 0u64
-        while pi < frame.session.panes.len() && cur_row < main_h {
-            if frame.session.panes[pi].workspace_id == ws_id {
-                let pid = frame.session.panes[pi].id
-                if cur_row == row {
-                    return .FocusPane(pid)
-                }
-                cur_row += 1u32
-                if !frame.session.panes[pi].status.msg.is_empty() && cur_row < main_h {
-                    if cur_row == row {
-                        return .FocusPane(pid)
-                    }
-                    cur_row += 1u32
-                }
+        for pi in 0u64..frame.session.panes.len() {
+            if cur_row >= main_h { break }
+            if frame.session.panes[pi].workspace_id != ws_id { continue }
+            let span: u32 = if frame.session.panes[pi].status.msg.is_empty() { 1u32 } else { 2u32 }
+            if row >= cur_row && row < cur_row + span {
+                return .FocusPane(frame.session.panes[pi].id)
             }
-            pi += 1u64
+            cur_row += span
         }
-        wi += 1u64
     }
     .Noop
 }
 
-priv fn find_pane_rect(frame: RenderFrame, pane_id: u64) -> Option<Rect> {
-    let i: u64 = 0u64
-    let n = frame.panes.len()
-    while i < n {
-        if frame.panes[i].pane_id == pane_id {
-            return .Some(frame.panes[i].rect)
-        }
-        i += 1u64
-    }
-    .None
-}
-
 priv fn hit_pane_frame(frame: RenderFrame, col: u32, row: u32) -> Option<(u64, Rect, u8, bool)> {
-    let i: u64 = 0u64
-    let n = frame.panes.len()
-    while i < n {
+    for i in 0u64..frame.panes.len() {
         let p = frame.panes[i]
         let r = p.rect
         let x0 = r.x.to_u32()
@@ -294,16 +250,8 @@ priv fn hit_pane_frame(frame: RenderFrame, col: u32, row: u32) -> Option<(u64, R
         if col >= x0 && col < x0 + r.w.to_u32() && row >= y0 && row < y0 + r.h.to_u32() {
             return .Some((p.pane_id, r, p.mouse_tracking, p.alt_screen))
         }
-        i += 1u64
     }
     .None
-}
-
-priv fn hit_pane_at(frame: RenderFrame, col: u32, row: u32) -> Option<u64> {
-    match hit_pane_frame(frame, col, row) {
-        .Some((pid, _, _, _)) => .Some(pid)
-        .None => .None
-    }
 }
 
 priv fn local_pane_coords(rect: Rect, col: u32, row: u32) -> (u32, u32, bool) {
@@ -316,52 +264,31 @@ priv fn local_pane_coords(rect: Rect, col: u32, row: u32) -> (u32, u32, bool) {
     let iw = inner.w.to_u32()
     let ih = inner.h.to_u32()
     let in_inner = col >= ix && col < ix + iw && row >= iy && row < iy + ih
-    let lcol = if col <= ix {
-        0u32
-    } else if col >= ix + iw {
-        iw - 1u32
-    } else {
-        col - ix
-    }
-    let lrow = if row <= iy {
-        0u32
-    } else if row >= iy + ih {
-        ih - 1u32
-    } else {
-        row - iy
-    }
+    let lcol = std.num.clamp(col, ix, ix + iw - 1u32) - ix
+    let lrow = std.num.clamp(row, iy, iy + ih - 1u32) - iy
     (lcol, lrow, in_inner)
 }
 
 priv fn hit_divider(frame: RenderFrame, col: u32, row: u32) -> Option<(SplitAxis, u64)> {
-    let i: u64 = 0u64
-    let n = frame.dividers.len()
-    while i < n {
-        let d = frame.dividers[i]
+    for d in frame.dividers {
         let dx = d.x.to_u32()
         let dy = d.y.to_u32()
         let dlen = d.len.to_u32()
-        match d.axis {
-            .Horizontal => {
-                if col == dx && row >= dy && row < dy + dlen {
-                    // Find pane immediately to the left of this vertical divider.
-                    let left_col = if col > 0u32 { col - 1u32 } else { 0u32 }
-                    if hit_pane_at(frame, left_col, row) is .Some(pid) {
-                        return .Some((.Horizontal, pid))
-                    }
-                }
+        let probe: Option<(u32, u32)> = match d.axis {
+            .Horizontal => if col == dx && row >= dy && row < dy + dlen {
+                .Some((if col > 0u32 { col - 1u32 } else { 0u32 }, row))
+            } else {
+                .None
             }
-            .Vertical => {
-                if row == dy && col >= dx && col < dx + dlen {
-                    // Find pane immediately above this horizontal divider.
-                    let up_row = if row > 0u32 { row - 1u32 } else { 0u32 }
-                    if hit_pane_at(frame, col, up_row) is .Some(pid) {
-                        return .Some((.Vertical, pid))
-                    }
-                }
+            .Vertical => if row == dy && col >= dx && col < dx + dlen {
+                .Some((col, if row > 0u32 { row - 1u32 } else { 0u32 }))
+            } else {
+                .None
             }
         }
-        i += 1u64
+        if probe is .Some((px, py)) && hit_pane_frame(frame, px, py) is .Some((pid, _, _, _)) {
+            return .Some((d.axis, pid))
+        }
     }
     .None
 }
@@ -394,67 +321,41 @@ pub fn MouseRouter.handle(
             return .Noop
         }
         if kind == terminal.MOUSE_DRAG {
-            let (sb_w, stage) = compute_workspace_area(frame.cols, frame.rows, frame.sidebar_visible)
-            let _ = sb_w
-            match m.drag_axis {
-                .Horizontal => {
-                    let dcol = col.to_i64() - m.last_col.to_i64()
-                    if dcol == 0i64 || stage.w == 0u16 { return .Noop }
-                    m.last_col = col
-                    m.last_row = row
-                    let permille = ((dcol * 1000i64) / stage.w.to_i64()).to_i32()
-                    if permille == 0i32 { return .Noop }
-                    return .ResizePane { pane_id: m.drag_pane, axis: .Horizontal, delta_permille: permille }
-                }
-                .Vertical => {
-                    let drow = row.to_i64() - m.last_row.to_i64()
-                    if drow == 0i64 || stage.h == 0u16 { return .Noop }
-                    m.last_col = col
-                    m.last_row = row
-                    let permille = ((drow * 1000i64) / stage.h.to_i64()).to_i32()
-                    if permille == 0i32 { return .Noop }
-                    return .ResizePane { pane_id: m.drag_pane, axis: .Vertical, delta_permille: permille }
-                }
+            let (_, stage) = compute_workspace_area_with(frame.cols, frame.rows, frame.sidebar_visible, DEFAULT_SIDEBAR_WIDTH)
+            let (delta, span) = match m.drag_axis {
+                .Horizontal => (col.to_i64() - m.last_col.to_i64(), stage.w)
+                .Vertical => (row.to_i64() - m.last_row.to_i64(), stage.h)
             }
+            if delta == 0i64 || span == 0u16 { return .Noop }
+            m.last_col = col
+            m.last_row = row
+            let permille = ((delta * 1000i64) / span.to_i64()).to_i32()
+            if permille == 0i32 { return .Noop }
+            return .ResizePane { pane_id: m.drag_pane, axis: m.drag_axis, delta_permille: permille }
         }
         return .Noop
     }
 
     if m.selecting {
         if kind == terminal.MOUSE_DRAG {
-            if m.sel is .Some(s) {
-                if find_pane_rect(frame, s.pane_id) is .Some(rect) {
-                    let (lcol, lrow, _) = local_pane_coords(rect, col, row)
-                    if lcol != s.focus_col || lrow != s.focus_row {
-                        m.sel = .Some(PaneSelection {
-                            pane_id: s.pane_id,
-                            anchor_col: s.anchor_col,
-                            anchor_row: s.anchor_row,
-                            focus_col: lcol,
-                            focus_row: lrow,
-                            kind: s.kind,
-                        })
-                        if lcol != s.anchor_col || lrow != s.anchor_row {
-                            m.select_moved = true
-                        }
-                        return .SelectionChanged
+            if m.sel is .Some(s) && find_pane_frame_index(frame, s.pane_id) is .Some(idx) {
+                let (lcol, lrow, _) = local_pane_coords(frame.panes[idx].rect, col, row)
+                if lcol != s.focus_col || lrow != s.focus_row {
+                    m.sel = .Some(PaneSelection { focus_col: lcol, focus_row: lrow, ..s })
+                    if lcol != s.anchor_col || lrow != s.anchor_row {
+                        m.select_moved = true
                     }
+                    return .SelectionChanged
                 }
             }
             return .Noop
         }
         if kind == terminal.MOUSE_RELEASE {
+            let cur = m.active_selection()
             m.selecting = false
-            let moved = m.select_moved
-            let cur = m.sel
             m.select_moved = false
             m.sel = .None
-            if moved {
-                if cur is .Some(s) {
-                    return .CopySelection(s)
-                }
-            }
-            return .Noop
+            return if cur is .Some(s) { .CopySelection(s) } else { .Noop }
         }
         return .Noop
     }
@@ -536,13 +437,7 @@ pub fn MouseRouter.handle(
             m.last_click_pane = pid
             m.last_click_col = lcol
             m.last_click_row = lrow
-            let sel_kind: u8 = if m.click_streak == 2u8 {
-                1u8
-            } else if m.click_streak >= 3u8 {
-                2u8
-            } else {
-                0u8
-            }
+            let sel_kind = m.click_streak - 1u8
             m.selecting = true
             m.select_moved = sel_kind != 0u8
             m.sel = .Some(PaneSelection {
@@ -566,17 +461,10 @@ pub fn MouseRouter.handle(
         if tracking == 0u8 { return .Noop }
         let (lcol, lrow, in_inner) = local_pane_coords(rect, col, row)
         if !in_inner { return .Noop }
-        let allow = if kind == terminal.MOUSE_PRESS {
-            tracking >= 1u8
-        } else if kind == terminal.MOUSE_RELEASE {
-            tracking >= 2u8
-        } else if kind == terminal.MOUSE_DRAG {
-            tracking >= 3u8
-        } else if kind == terminal.MOUSE_MOVE {
-            tracking >= 4u8
-        } else {
-            false
-        }
+        let allow = kind == terminal.MOUSE_PRESS
+            || (kind == terminal.MOUSE_RELEASE && tracking >= 2u8)
+            || (kind == terminal.MOUSE_DRAG && tracking >= 3u8)
+            || (kind == terminal.MOUSE_MOVE && tracking >= 4u8)
         if allow {
             return .PaneMouse {
                 pane_id: pid,

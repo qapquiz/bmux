@@ -12,7 +12,7 @@ test "IPC request and response round-trip through newline framing" {
         title: "Approval",
         msg: "Run deploy?",
     }
-    let frame = encode_request_frame(req)
+    let frame = encode_frame(req)
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(frame.view_of())
     buf.push_str("partial")
@@ -21,12 +21,7 @@ test "IPC request and response round-trip through newline framing" {
         assert false
         return
     }
-    let decoded = decode_request_line(line.view_of()) catch {
-        std.json.Bad { .. } => {
-            assert false
-            return
-        }
-    }
+    let decoded = std.json.decode_bytes<IpcRequest>(line.view_of())?
     assert decoded == req
     assert (buf.to_str() ?? "") == "partial"
 
@@ -46,19 +41,14 @@ test "IPC request and response round-trip through newline framing" {
             record_count: 1u64,
         },
     }
-    let rframe = encode_response_frame(resp)
+    let rframe = encode_frame(resp)
     let rbuf = std.bytes.Bytes.new()
     rbuf.push_bytes(rframe.view_of())
     let .Some(rline) = take_line_frame(mut rbuf) else {
         assert false
         return
     }
-    let rdec = decode_response_line(rline.view_of()) catch {
-        std.json.Bad { .. } => {
-            assert false
-            return
-        }
-    }
+    let rdec = std.json.decode_bytes<IpcResponse>(rline.view_of())?
     assert rdec == resp
     assert rbuf.len() == 0u64
 }

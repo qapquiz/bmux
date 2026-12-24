@@ -17,50 +17,44 @@ priv fn make_client_tag(client_id: u64) -> u64 {
 }
 
 priv fn vt_mouse_button(button: u8) -> vt.MouseButton {
-    if button == 0u8 {
-        .Left
-    } else if button == 1u8 {
-        .Middle
-    } else if button == 2u8 {
-        .Right
-    } else if button == 3u8 {
-        .None
-    } else {
-        .Extra(button - 4u8)
+    match button {
+        0u8 => .Left
+        1u8 => .Middle
+        2u8 => .Right
+        3u8 => .None
+        _ => .Extra(button - 4u8)
     }
 }
 
 priv fn to_vt_mouse_event(kind: u8, button: u8, col: u32, row: u32, mods: u8) -> Option<vt.MouseEvent> {
-    let km = vt.KeyMods.from_ui_bits(mods)
-    let c = col.to_u64()
-    let r = row.to_u64()
-    let px = col * 8u32 + 4u32
-    let py = row * 16u32 + 8u32
-    if kind == terminal.MOUSE_SCROLL_UP {
-        return .Some(vt.MouseEvent { button: .WheelUp, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
+    let (btn, act): (vt.MouseButton, vt.MouseAction) = if kind == terminal.MOUSE_SCROLL_UP {
+        (.WheelUp, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_DOWN {
+        (.WheelDown, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_LEFT {
+        (.WheelLeft, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_RIGHT {
+        (.WheelRight, .Press)
+    } else if kind == terminal.MOUSE_PRESS {
+        (vt_mouse_button(button), .Press)
+    } else if kind == terminal.MOUSE_RELEASE {
+        (vt_mouse_button(button), .Release)
+    } else if kind == terminal.MOUSE_DRAG {
+        (vt_mouse_button(button), .Move)
+    } else if kind == terminal.MOUSE_MOVE {
+        (.None, .Move)
+    } else {
+        return .None
     }
-    if kind == terminal.MOUSE_SCROLL_DOWN {
-        return .Some(vt.MouseEvent { button: .WheelDown, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_SCROLL_LEFT {
-        return .Some(vt.MouseEvent { button: .WheelLeft, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_SCROLL_RIGHT {
-        return .Some(vt.MouseEvent { button: .WheelRight, action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_PRESS {
-        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Press, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_RELEASE {
-        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Release, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_DRAG {
-        return .Some(vt.MouseEvent { button: vt_mouse_button(button), action: .Move, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    if kind == terminal.MOUSE_MOVE {
-        return .Some(vt.MouseEvent { button: .None, action: .Move, mods: km, col: c, row: r, px_x: px, px_y: py })
-    }
-    .None
+    .Some(vt.MouseEvent {
+        button: btn,
+        action: act,
+        mods: vt.KeyMods.from_ui_bits(mods),
+        col: col.to_u64(),
+        row: row.to_u64(),
+        px_x: col * 8u32 + 4u32,
+        px_y: row * 16u32 + 8u32,
+    })
 }
 
 priv struct LivePane {
@@ -111,21 +105,15 @@ priv struct Daemon {
 }
 
 priv fn Daemon.find_live_pane(d: Daemon, pane_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = d.live_panes.len()
-    while i < n {
+    for i in 0u64..d.live_panes.len() {
         if d.live_panes[i].id == pane_id { return .Some(i) }
-        i += 1u64
     }
     .None
 }
 
 priv fn Daemon.find_client(d: Daemon, client_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = d.clients.len()
-    while i < n {
+    for i in 0u64..d.clients.len() {
         if d.clients[i].id == client_id { return .Some(i) }
-        i += 1u64
     }
     .None
 }
@@ -147,16 +135,10 @@ priv fn Daemon.epoll_del(d: Daemon, fd: i32) needs { std.os.EpollSys } {
 
 priv fn Daemon.ordered_pane_ids(d: Daemon) -> Vec<u64> {
     let out: Vec<u64> = []
-    let wi: u64 = 0u64
-    let wn = d.model.workspaces.len()
-    while wi < wn {
-        let ids = d.model.workspaces[wi].layout.pane_ids()
-        let pi: u64 = 0u64
-        while pi < ids.len() {
-            out.push(ids[pi])
-            pi += 1u64
+    for wi in 0u64..d.model.workspaces.len() {
+        for pid in d.model.workspaces[wi].layout.pane_ids() {
+            out.push(pid)
         }
-        wi += 1u64
     }
     out
 }
@@ -195,50 +177,40 @@ priv fn Daemon.kill_live_pane(mut d: Daemon, pane_id: u64) needs { BmuxSys, std.
     let fd = d.live_panes[idx].pty.master_fd
     d.epoll_del(fd)
     d.live_panes[idx].pty.kill_and_close()
-    let _ = try d.live_panes.remove(idx)
+    let _ = d.live_panes.try_remove(idx)
     d.status.remove_pane(pane_id)
 }
 
 priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.sys.Process } {
     let ws_views: Vec<WorkspaceView> = []
-    let wi: u64 = 0u64
-    let wn = d.model.workspaces.len()
-    while wi < wn {
-        let ws = d.model.workspaces[wi].clone()
+    for ws in d.model.workspaces {
         ws_views.push(WorkspaceView {
             id: ws.id,
-            name: ws.name,
+            name: ws.name.clone(),
             active_pane: ws.active_pane,
             pane_ids: ws.layout.pane_ids(),
         })
-        wi += 1u64
     }
 
     let pane_views: Vec<PaneView> = []
-    let pi: u64 = 0u64
-    let pn = d.model.panes.len()
-    while pi < pn {
-        let pm = d.model.panes[pi].clone()
-        let rows: u64 = 24u64
-        let cols: u64 = 80u64
-        if d.find_live_pane(pm.id) is .Some(lidx) {
-            rows = d.live_panes[lidx].term.rows()
-            cols = d.live_panes[lidx].term.cols()
+    for pm in d.model.panes {
+        let (rows, cols) = if d.find_live_pane(pm.id) is .Some(lidx) {
+            (d.live_panes[lidx].term.rows(), d.live_panes[lidx].term.cols())
+        } else {
+            (24u64, 80u64)
         }
-        let summary = d.status.summarize_pane(pm.id)
         pane_views.push(PaneView {
             id: pm.id,
             workspace_id: pm.workspace_id,
-            title: pm.title,
-            cwd: pm.cwd,
-            command: pm.command,
+            title: pm.title.clone(),
+            cwd: pm.cwd.clone(),
+            command: pm.command.clone(),
             alive: pm.alive,
             exit_code: pm.exit_code,
             rows,
             cols,
-            status: summary,
+            status: d.status.summarize_pane(pm.id),
         })
-        pi += 1u64
     }
 
     let ordered = d.ordered_pane_ids()
@@ -259,7 +231,7 @@ priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.
 }
 
 priv fn Daemon.queue_response(mut d: Daemon, client_idx: u64, resp: IpcResponse) needs { std.os.EpollSys } {
-    let frame = encode_response_frame(resp)
+    let frame = encode_frame(resp)
     d.clients[client_idx].out_buf.push_bytes(frame.view_of())
     let fd = d.clients[client_idx].fd
     let cid = d.clients[client_idx].id
@@ -293,53 +265,31 @@ priv fn Daemon.flush_client(mut d: Daemon, client_idx: u64) needs { std.os.Libc,
             d.clients[client_idx].closed = true
         }
     } else {
-        let rem_len = len - w
-        let tail = std.bytes.Bytes.with_capacity(rem_len)
-        tail.push_bytes(d.clients[client_idx].out_buf.view_of()[w..len])
-        d.clients[client_idx].out_buf.clear()
-        d.clients[client_idx].out_buf.push_bytes(tail.view_of())
+        d.clients[client_idx].out_buf.consume(w)
     }
 }
 
 priv fn state_matches(target: AgentState, wanted: [AgentState]) -> bool {
-    let i: u64 = 0u64
-    let n = wanted.len()
-    while i < n {
-        if wanted[i] == target { return true }
-        i += 1u64
+    for st in wanted {
+        if st == target { return true }
     }
     false
 }
 
 priv fn Daemon.evaluate_waits(mut d: Daemon) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
     let now_ns = std.sys.Clock.now()
-    let ci: u64 = 0u64
-    while ci < d.clients.len() {
-        if d.clients[ci].closed {
-            ci += 1u64
-            continue
-        }
+    for ci in 0u64..d.clients.len() {
+        if d.clients[ci].closed { continue }
         let resolved: Option<IpcResponse> = .None
         if d.clients[ci].wait_req is .Some(w) {
             let pid = w.pane_id
             let sum = d.status.summarize_pane(pid)
-            let pane_exists = d.model.find_pane_index(pid) is .Some(_)
-            if !pane_exists {
+            if d.model.find_pane_index(pid) is .None {
                 resolved = .Some(.Error { message: "pane $pid no longer exists" })
             } else if state_matches(sum.state, w.states.view_of()) {
-                resolved = .Some(.WaitResult {
-                    pane_id: pid,
-                    matched: true,
-                    timed_out: false,
-                    summary: sum,
-                })
+                resolved = .Some(.WaitResult { pane_id: pid, matched: true, timed_out: false, summary: sum })
             } else if w.deadline_ns > 0u64 && now_ns >= w.deadline_ns {
-                resolved = .Some(.WaitResult {
-                    pane_id: pid,
-                    matched: false,
-                    timed_out: true,
-                    summary: sum,
-                })
+                resolved = .Some(.WaitResult { pane_id: pid, matched: false, timed_out: true, summary: sum })
             }
         }
         if resolved is .Some(resp) {
@@ -347,25 +297,104 @@ priv fn Daemon.evaluate_waits(mut d: Daemon) needs { std.sys.Clock, std.os.Epoll
             d.queue_response(ci, resp)
             d.flush_client(ci)
         }
-        ci += 1u64
     }
 }
 
-priv fn Daemon.resolve_pane_target(d: Daemon, pane_opt: Option<u64>) -> Result<u64, str> {
-    match pane_opt {
+priv fn Daemon.resolve_pane_or_reply(
+    mut d: Daemon,
+    client_idx: u64,
+    pane_opt: Option<u64>,
+    quiet_if_attached: bool,
+) -> Option<u64> needs { std.os.EpollSys } {
+    let err_msg: str = match pane_opt {
         .Some(pid) => {
-            if d.model.find_pane_index(pid) is .None {
-                return .Err("pane $pid not found")
-            }
-            .Ok(pid)
+            if d.model.find_pane_index(pid) is .Some(_) { return .Some(pid) }
+            "pane $pid not found"
         }
         .None => {
-            match d.model.active_pane_id() {
-                .Some(pid) => .Ok(pid)
-                .None => .Err("no active pane")
-            }
+            if d.model.active_pane_id() is .Some(pid) { return .Some(pid) }
+            "no active pane"
         }
     }
+    if !quiet_if_attached || !d.clients[client_idx].attached {
+        d.queue_response(client_idx, .Error { message: err_msg })
+    }
+    .None
+}
+
+priv fn Daemon.resolve_live_pane(
+    mut d: Daemon,
+    client_idx: u64,
+    pane_opt: Option<u64>,
+    quiet_if_attached: bool,
+) -> Option<(u64, u64)> needs { std.os.EpollSys } {
+    let pid = d.resolve_pane_or_reply(client_idx, pane_opt, quiet_if_attached)?
+    if d.find_live_pane(pid) is .Some(lidx) {
+        return .Some((pid, lidx))
+    }
+    if !quiet_if_attached || !d.clients[client_idx].attached {
+        d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
+    }
+    .None
+}
+
+priv fn Daemon.ack_if_detached(mut d: Daemon, client_idx: u64) needs { std.os.EpollSys } {
+    if !d.clients[client_idx].attached {
+        d.queue_response(client_idx, .Ok)
+    }
+}
+
+priv fn Daemon.apply_client_viewport(
+    mut d: Daemon,
+    client_idx: u64,
+    cols: u16,
+    rows: u16,
+    sidebar_visible: bool,
+    sidebar_width: u16,
+) -> (u16, u16, u16) {
+    let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
+    let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
+    let eff_sb_w: u16 = if sidebar_width == 0u16 { DEFAULT_SIDEBAR_WIDTH } else { sidebar_width }
+    d.clients[client_idx].view_cols = eff_c
+    d.clients[client_idx].view_rows = eff_r
+    d.clients[client_idx].sidebar_visible = sidebar_visible
+    d.clients[client_idx].sidebar_width = eff_sb_w
+    d.clients[client_idx].needs_frame = true
+    (eff_c, eff_r, eff_sb_w)
+}
+
+priv fn Daemon.finish_focus(mut d: Daemon, client_idx: u64) needs { BmuxSys, std.os.EpollSys } {
+    let ap = d.model.active_pane_id()
+    if ap is .Some(pid) {
+        let _ = d.status.acknowledge(pid)
+    }
+    d.sync_active_layout_sizes()
+    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: ap })
+}
+
+priv fn extract_screen_selection(
+    screen: vt.Screen,
+    anchor_col: u32,
+    anchor_row: u32,
+    focus_col: u32,
+    focus_row: u32,
+    sel_kind: vt.SelectionKind,
+    anchor_scroll_offset: Option<u64>,
+) -> str {
+    let ar = match anchor_scroll_offset {
+        .Some(ao) => {
+            let sb = screen.scrollback_len()
+            (if ao >= sb { 0u64 } else { sb - ao }) + anchor_row.to_u64()
+        }
+        .None => screen.viewport_abs_row(anchor_row.to_u64())
+    }
+    let fr = screen.viewport_abs_row(focus_row.to_u64())
+    let sel = vt.Selection {
+        anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),
+        focus: vt.AbsPoint.new(fr, focus_col.to_u64()),
+        kind: sel_kind,
+    }
+    vt.selection_extract_text(screen, sel)
 }
 
 priv fn parse_split_axis(s: str) -> Option<SplitAxis> {
@@ -411,9 +440,7 @@ priv fn convert_vt_attrs(s: vt.Style) -> u16 {
 
 priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
     let stages: Vec<Rect> = []
-    let i: u64 = 0u64
-    let n = d.clients.len()
-    while i < n {
+    for i in 0u64..d.clients.len() {
         if d.clients[i].attached && !d.clients[i].closed {
             let (_, st) = compute_workspace_area_with(
                 d.clients[i].view_cols,
@@ -423,7 +450,6 @@ priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
             )
             stages.push(st)
         }
-        i += 1u64
     }
     negotiate_stage_dims(stages.view_of())
 }
@@ -435,9 +461,7 @@ priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
     let (stage_w, stage_h) = d.negotiated_stage_dims()
     let layout_res = d.model.workspaces[ws_idx].layout.compute(Rect.new(0u16, 0u16, stage_w, stage_h))
-    let i: u64 = 0u64
-    while i < layout_res.panes.len() {
-        let pl = layout_res.panes[i]
+    for pl in layout_res.panes {
         let inner = pane_inner_rect(pl.rect)
         let want_w: u16 = if inner.w == 0u16 { 1u16 } else { inner.w }
         let want_h: u16 = if inner.h == 0u16 { 1u16 } else { inner.h }
@@ -447,55 +471,41 @@ priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
                 d.live_panes[lidx].pty.resize(want_w, want_h)
             }
         }
-        i += 1u64
     }
 }
 
 priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
-    let snap = vt.Snapshot.empty()
-    vt.build_snapshot_into(pane.term, mut snap)
+    let snap = pane.term.snapshot()
     pane.term.clear_dirty()
 
-    let cursor_visible = false
-    let cursor_row: u64 = 0u64
-    let cursor_col: u64 = 0u64
-    if snap.cursor is .Visible { row, col, .. } {
-        cursor_visible = true
-        cursor_row = row
-        cursor_col = col
+    let (cursor_visible, cursor_row, cursor_col) = if snap.cursor is .Visible { row, col, .. } {
+        (true, row, col)
+    } else {
+        (false, 0u64, 0u64)
     }
 
     let wire_rows: Vec<WireRow> = Vec.with_capacity<WireRow>(snap.rows.len())
-    let ri: u64 = 0u64
-    while ri < snap.rows.len() {
+    for ri in 0u64..snap.rows.len() {
         let bgs: Vec<WireBgSpan> = []
-        let bi: u64 = 0u64
-        while bi < snap.rows[ri].bg_spans.len() {
-            let sp = snap.rows[ri].bg_spans[bi]
+        for sp in snap.rows[ri].bg_spans {
             bgs.push(WireBgSpan {
                 start_col: sp.start_col,
                 end_col: sp.end_col,
                 color: convert_vt_color(sp.color),
             })
-            bi += 1u64
         }
         let runs: Vec<WireRun> = []
-        let rni: u64 = 0u64
-        while rni < snap.rows[ri].runs.len() {
-            let run_start = snap.rows[ri].runs[rni].start_col
-            let run_text = snap.rows[ri].runs[rni].text.clone()
+        for rni in 0u64..snap.rows[ri].runs.len() {
             let st = snap.rows[ri].runs[rni].style
             runs.push(WireRun {
-                start_col: run_start,
-                text: run_text,
+                start_col: snap.rows[ri].runs[rni].start_col,
+                text: snap.rows[ri].runs[rni].text.clone(),
                 fg: convert_vt_color(st.fg()),
                 bg: convert_vt_color(st.bg()),
                 attrs: convert_vt_attrs(st),
             })
-            rni += 1u64
         }
         wire_rows.push(WireRow { bg_spans: bgs, runs })
-        ri += 1u64
     }
 
     let mouse_tracking: u8 = match pane.term.modes.mouse_tracking {
@@ -542,17 +552,12 @@ priv fn Daemon.build_render_frame(
     let dividers: Vec<Divider> = []
     let pane_frames: Vec<WirePaneFrame> = []
 
-    if d.model.active_ws is .Some(ws_id) {
-        if d.model.find_ws_index(ws_id) is .Some(ws_idx) {
-            let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
-            dividers = layout_res.dividers
-            let i: u64 = 0u64
-            while i < layout_res.panes.len() {
-                let pl = layout_res.panes[i]
-                if d.find_live_pane(pl.pane_id) is .Some(lidx) {
-                    pane_frames.push(build_wire_pane_frame(mut d.live_panes[lidx], pl.rect))
-                }
-                i += 1u64
+    if d.model.active_ws is .Some(ws_id) && d.model.find_ws_index(ws_id) is .Some(ws_idx) {
+        let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
+        dividers = layout_res.dividers
+        for pl in layout_res.panes {
+            if d.find_live_pane(pl.pane_id) is .Some(lidx) {
+                pane_frames.push(build_wire_pane_frame(mut d.live_panes[lidx], pl.rect))
             }
         }
     }
@@ -570,38 +575,25 @@ priv fn Daemon.build_render_frame(
 }
 
 priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.os.EpollSys, std.os.Libc } {
-    let any_need = d.dirty_state
-    if !any_need {
-        let ci: u64 = 0u64
-        while ci < d.clients.len() {
-            if d.clients[ci].attached && !d.clients[ci].closed && d.clients[ci].needs_frame {
-                any_need = true
-                break
-            }
-            ci += 1u64
-        }
-    }
-    if !any_need { return }
+    let broadcast = d.dirty_state
     d.dirty_state = false
-
-    let ci: u64 = 0u64
-    while ci < d.clients.len() {
-        if d.clients[ci].attached && !d.clients[ci].closed {
-            // Backpressure guard: skip push if client write buffer is already backed up.
-            if d.clients[ci].out_buf.len() < 262_144u64 {
-                let c = d.clients[ci].view_cols
-                let r = d.clients[ci].view_rows
-                let sb = d.clients[ci].sidebar_visible
-                let sb_w = d.clients[ci].sidebar_width
-                let frame = d.build_render_frame(c, r, sb, sb_w)
-                d.clients[ci].needs_frame = false
-                d.queue_response(ci, .Frame(move frame))
-                d.flush_client(ci)
-            } else {
-                d.clients[ci].needs_frame = true
-            }
+    for ci in 0u64..d.clients.len() {
+        if !d.clients[ci].attached || d.clients[ci].closed { continue }
+        if !broadcast && !d.clients[ci].needs_frame { continue }
+        // Backpressure guard: skip push if client write buffer is already backed up.
+        if d.clients[ci].out_buf.len() < 262_144u64 {
+            let frame = d.build_render_frame(
+                d.clients[ci].view_cols,
+                d.clients[ci].view_rows,
+                d.clients[ci].sidebar_visible,
+                d.clients[ci].sidebar_width,
+            )
+            d.clients[ci].needs_frame = false
+            d.queue_response(ci, .Frame(move frame))
+            d.flush_client(ci)
+        } else {
+            d.clients[ci].needs_frame = true
         }
-        ci += 1u64
     }
 }
 
@@ -644,43 +636,26 @@ priv fn Daemon.handle_request(
             d.queue_response(client_idx, .Session(move snap))
         }
         .Attach { cols, rows, sidebar_visible, sidebar_width } => {
-            let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
-            let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
-            let eff_sb_w: u16 = if sidebar_width == 0u16 { DEFAULT_SIDEBAR_WIDTH } else { sidebar_width }
             d.clients[client_idx].attached = true
-            d.clients[client_idx].view_cols = eff_c
-            d.clients[client_idx].view_rows = eff_r
-            d.clients[client_idx].sidebar_visible = sidebar_visible
-            d.clients[client_idx].sidebar_width = eff_sb_w
-            d.clients[client_idx].needs_frame = true
+            let (eff_c, eff_r, eff_sb_w) = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
 
             // Auto-create an initial workspace with a shell if the session has none yet.
-            if d.model.workspaces.len() == 0u64 {
+            if d.model.workspaces.is_empty() {
                 let (_, stage_rect) = compute_workspace_area_with(eff_c, eff_r, sidebar_visible, eff_sb_w)
                 let inner = pane_inner_rect(stage_rect)
                 let init_cmd = d.default_shell.clone()
                 let (_, pane_id) = d.model.create_workspace("main", init_cmd, "")
-                match d.spawn_live_pane(pane_id, init_cmd, "", inner.w, inner.h) {
-                    .Ok(()) => ()
-                    .Err(msg) => {
-                        let _ = d.model.close_pane(pane_id)
-                        d.queue_response(client_idx, .Error { message: msg })
-                        return
-                    }
+                if d.spawn_live_pane(pane_id, init_cmd, "", inner.w, inner.h) is .Err(msg) {
+                    let _ = d.model.close_pane(pane_id)
+                    d.queue_response(client_idx, .Error { message: msg })
+                    return
                 }
             }
             d.sync_active_layout_sizes()
             d.dirty_state = true
         }
         .ResizeClient { cols, rows, sidebar_visible, sidebar_width } => {
-            let eff_c: u16 = if cols == 0u16 { 80u16 } else { cols }
-            let eff_r: u16 = if rows == 0u16 { 24u16 } else { rows }
-            let eff_sb_w: u16 = if sidebar_width == 0u16 { DEFAULT_SIDEBAR_WIDTH } else { sidebar_width }
-            d.clients[client_idx].view_cols = eff_c
-            d.clients[client_idx].view_rows = eff_r
-            d.clients[client_idx].sidebar_visible = sidebar_visible
-            d.clients[client_idx].sidebar_width = eff_sb_w
-            d.clients[client_idx].needs_frame = true
+            let _ = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
             d.sync_active_layout_sizes()
             d.dirty_state = true
         }
@@ -696,17 +671,13 @@ priv fn Daemon.handle_request(
             d.color_scheme = next_scheme
             let rep = std.bytes.Bytes.with_capacity(16u64)
             vt.encode_color_scheme_report_into(next_scheme, mut rep)
-            let i: u64 = 0u64
-            while i < d.live_panes.len() {
-                d.live_panes[i].term.set_color_scheme(next_scheme)
-                if d.live_panes[i].term.modes.color_scheme_reports {
-                    let _ = d.live_panes[i].pty.write_bytes(rep.view_of())
+            for pane in mut d.live_panes {
+                pane.term.set_color_scheme(next_scheme)
+                if pane.term.modes.color_scheme_reports {
+                    let _ = pane.pty.write_bytes(rep.view_of())
                 }
-                i += 1u64
             }
-            if !d.clients[client_idx].attached {
-                d.queue_response(client_idx, .Ok)
-            }
+            d.ack_if_detached(client_idx)
         }
         .CreateWorkspace { name, command, cwd, cols, rows } => {
             let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
@@ -730,38 +701,22 @@ priv fn Daemon.handle_request(
         }
         .FocusWorkspace { ws_id } => {
             if d.model.focus_workspace(ws_id) {
-                let ap = d.model.active_pane_id()
-                if ap is .Some(pid) {
-                    let _ = d.status.acknowledge(pid)
-                }
-                d.sync_active_layout_sizes()
-                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
+                d.finish_focus(client_idx)
             } else {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
             }
         }
         .FocusWorkspaceIndex { index } => {
-            match d.model.focus_workspace_index(index) {
-                .Some(ws_id) => {
-                    let ap = d.model.active_pane_id()
-                    if ap is .Some(pid) {
-                        let _ = d.status.acknowledge(pid)
-                    }
-                    d.sync_active_layout_sizes()
-                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: .Some(ws_id), pane_id: ap })
-                }
-                .None => {
-                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
-                }
+            if d.model.focus_workspace_index(index) is .Some(_) {
+                d.finish_focus(client_idx)
+            } else {
+                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
             }
         }
         .CycleWorkspace { delta } => {
             let n = d.model.workspaces.len()
             if n > 0u64 {
-                let cur_idx: u64 = match d.model.active_ws {
-                    .Some(wid) => d.model.find_ws_index(wid) ?? 0u64
-                    .None => 0u64
-                }
+                let cur_idx: u64 = if d.model.active_ws is .Some(wid) { d.model.find_ws_index(wid) ?? 0u64 } else { 0u64 }
                 let next_idx: u64 = if delta >= 0i32 {
                     (cur_idx + 1u64) % n
                 } else if cur_idx == 0u64 {
@@ -770,23 +725,17 @@ priv fn Daemon.handle_request(
                     cur_idx - 1u64
                 }
                 let _ = d.model.focus_workspace_index(next_idx)
-                if d.model.active_pane_id() is .Some(pid) {
-                    let _ = d.status.acknowledge(pid)
-                }
-                d.sync_active_layout_sizes()
+                d.finish_focus(client_idx)
+            } else {
+                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
             }
-            d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: d.model.active_pane_id() })
         }
         .CloseWorkspace { ws_id } => {
             let removed = d.model.close_workspace(ws_id)
-            if removed.len() == 0u64 {
+            if removed.is_empty() {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
             } else {
-                let i: u64 = 0u64
-                while i < removed.len() {
-                    d.kill_live_pane(removed[i])
-                    i += 1u64
-                }
+                for pid in removed { d.kill_live_pane(pid) }
                 d.sync_active_layout_sizes()
                 d.reply_or_mark_dirty(client_idx, .Ok)
             }
@@ -796,21 +745,12 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Error { message: "invalid split axis '$axis' (expected h or v)" })
                 return
             }
-            let target_id = match d.resolve_pane_target(target_pane) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
+            let .Some(target_id) = d.resolve_pane_or_reply(client_idx, target_pane, false) else { return }
             let .Some(new_id) = d.model.split_pane(target_id, sp_axis, command, cwd) else {
                 d.queue_response(client_idx, .Error { message: "failed to split pane $target_id" })
                 return
             }
-            let ws_id: u64 = match d.model.find_pane_index(new_id) {
-                .Some(idx) => d.model.panes[idx].workspace_id
-                .None => 0u64
-            }
+            let ws_id = d.model.active_ws ?? 0u64
             match d.spawn_live_pane(new_id, command, cwd, cols, rows) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
@@ -824,9 +764,7 @@ priv fn Daemon.handle_request(
         }
         .FocusPane { pane_id } => {
             if d.model.focus_pane(pane_id) {
-                let _ = d.status.acknowledge(pane_id)
-                d.sync_active_layout_sizes()
-                d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pane_id) })
+                d.finish_focus(client_idx)
             } else {
                 d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
             }
@@ -837,8 +775,7 @@ priv fn Daemon.handle_request(
                 return
             }
             let (stage_w, stage_h) = d.negotiated_stage_dims()
-            let stage_rect = Rect.new(0u16, 0u16, stage_w, stage_h)
-            let next_opt = d.model.focus_direction(stage_rect, fdir)
+            let next_opt = d.model.focus_direction(Rect.new(0u16, 0u16, stage_w, stage_h), fdir)
             if next_opt is .Some(pid) {
                 let _ = d.status.acknowledge(pid)
             }
@@ -846,13 +783,10 @@ priv fn Daemon.handle_request(
         }
         .FocusNextAttention => {
             let ordered = d.ordered_pane_ids()
-            let cur = d.model.active_pane_id()
-            match d.status.next_attention_pane(ordered.view_of(), cur) {
+            match d.status.next_attention_pane(ordered.view_of(), d.model.active_pane_id()) {
                 .Some(pid) => {
                     let _ = d.model.focus_pane(pid)
-                    let _ = d.status.acknowledge(pid)
-                    d.sync_active_layout_sizes()
-                    d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .Some(pid) })
+                    d.finish_focus(client_idx)
                 }
                 .None => {
                     d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: .None })
@@ -881,17 +815,7 @@ priv fn Daemon.handle_request(
             }
         }
         .SendInput { pane_id, data, enter } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pid) else {
-                d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
-                return
-            }
+            let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             if d.live_panes[lidx].term.viewport_offset() > 0u64 {
                 d.live_panes[lidx].term.scroll(.Bottom)
                 d.dirty_state = true
@@ -903,28 +827,12 @@ priv fn Daemon.handle_request(
             if enter {
                 let _ = d.live_panes[lidx].pty.write_bytes(b"\r")
             }
-            if !d.clients[client_idx].attached {
-                d.queue_response(client_idx, .Ok)
-            }
+            d.ack_if_detached(client_idx)
         }
         .PaneInput(inp) => {
             match inp {
                 .Key { pane_id, code, mods, kind, key, us_key } => {
-                    let pid = match d.resolve_pane_target(pane_id) {
-                        .Ok(id) => id
-                        .Err(msg) => {
-                            if !d.clients[client_idx].attached {
-                                d.queue_response(client_idx, .Error { message: msg })
-                            }
-                            return
-                        }
-                    }
-                    let .Some(lidx) = d.find_live_pane(pid) else {
-                        if !d.clients[client_idx].attached {
-                            d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
-                        }
-                        return
-                    }
+                    let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
                     if kind != terminal.KEY_RELEASE && d.live_panes[lidx].term.viewport_offset() > 0u64 {
                         d.live_panes[lidx].term.scroll(.Bottom)
                         d.dirty_state = true
@@ -936,26 +844,10 @@ priv fn Daemon.handle_request(
                             let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
                         }
                     }
-                    if !d.clients[client_idx].attached {
-                        d.queue_response(client_idx, .Ok)
-                    }
+                    d.ack_if_detached(client_idx)
                 }
                 .Paste { pane_id, text } => {
-                    let pid = match d.resolve_pane_target(pane_id) {
-                        .Ok(id) => id
-                        .Err(msg) => {
-                            if !d.clients[client_idx].attached {
-                                d.queue_response(client_idx, .Error { message: msg })
-                            }
-                            return
-                        }
-                    }
-                    let .Some(lidx) = d.find_live_pane(pid) else {
-                        if !d.clients[client_idx].attached {
-                            d.queue_response(client_idx, .Error { message: "pane $pid has no live PTY" })
-                        }
-                        return
-                    }
+                    let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
                     if d.live_panes[lidx].term.viewport_offset() > 0u64 {
                         d.live_panes[lidx].term.scroll(.Bottom)
                         d.dirty_state = true
@@ -966,32 +858,23 @@ priv fn Daemon.handle_request(
                             let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
                         }
                     }
-                    if !d.clients[client_idx].attached {
-                        d.queue_response(client_idx, .Ok)
-                    }
+                    d.ack_if_detached(client_idx)
                 }
                 .Focus { pane_id, gained } => {
-                    let pid = match d.resolve_pane_target(pane_id) {
-                        .Ok(id) => id
-                        .Err(_) => return
-                    }
+                    let .Some(pid) = (if pane_id is .Some(id) { Option.Some(id) } else { d.model.active_pane_id() }) else { return }
                     let .Some(lidx) = d.find_live_pane(pid) else { return }
                     let encoded = d.live_panes[lidx].term.encode_focus(gained)
                     if encoded.len() > 0u64 {
                         let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
                     }
-                    if !d.clients[client_idx].attached {
-                        d.queue_response(client_idx, .Ok)
-                    }
+                    d.ack_if_detached(client_idx)
                 }
                 .Mouse { pane_id, focus, kind, button, col, row, mods } => {
                     let focus_changed = false
                     if focus {
                         let prev_active = d.model.active_pane_id()
-                        if d.model.focus_pane(pane_id) {
-                            if prev_active != .Some(pane_id) {
-                                focus_changed = true
-                            }
+                        if d.model.focus_pane(pane_id) && prev_active != .Some(pane_id) {
+                            focus_changed = true
                         }
                     }
                     let .Some(lidx) = d.find_live_pane(pane_id) else {
@@ -1004,15 +887,9 @@ priv fn Daemon.handle_request(
                     }
 
                     let is_vwheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
-                    if is_vwheel && d.live_panes[lidx].term.viewport_offset() > 0u64 {
-                        let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
-                        d.live_panes[lidx].term.scroll(.Delta(delta))
-                        d.reply_or_mark_dirty(client_idx, .Ok)
-                        return
-                    }
-
+                    let scrolled_back = d.live_panes[lidx].term.viewport_offset() > 0u64
                     let forwarded = false
-                    if to_vt_mouse_event(kind, button, col, row, mods) is .Some(vt_ev) {
+                    if !(is_vwheel && scrolled_back) && to_vt_mouse_event(kind, button, col, row, mods) is .Some(vt_ev) {
                         let encoded = d.live_panes[lidx].term.encode_mouse(vt_ev)
                         if encoded.len() > 0u64 {
                             let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
@@ -1020,57 +897,35 @@ priv fn Daemon.handle_request(
                         }
                     }
 
-                    if !forwarded && is_vwheel && (d.live_panes[lidx].term.modes.screen is .Primary) {
-                        let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }
-                        d.live_panes[lidx].term.scroll(.Delta(delta))
+                    if is_vwheel && (scrolled_back || (!forwarded && d.live_panes[lidx].term.modes.screen is .Primary)) {
+                        d.live_panes[lidx].term.scroll(.Delta(if kind == terminal.MOUSE_SCROLL_UP { 3i64 } else { -3i64 }))
                         d.reply_or_mark_dirty(client_idx, .Ok)
                         return
                     }
 
                     if focus_changed {
                         d.reply_or_mark_dirty(client_idx, .Ok)
-                    } else if !d.clients[client_idx].attached {
-                        d.queue_response(client_idx, .Ok)
+                    } else {
+                        d.ack_if_detached(client_idx)
                     }
                 }
             }
         }
         .ReadPane { pane_id, lines, scrollback } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pid) else {
-                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
-                return
-            }
+            let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             let rows = d.live_panes[lidx].term.rows()
             let cols = d.live_panes[lidx].term.cols()
             let sb_len = d.live_panes[lidx].term.scrollback_len()
             let cur = d.live_panes[lidx].term.cursor()
+            let sb: u64 = if scrollback { sb_len } else { 0u64 }
+            let total = sb + rows
+            let start: u64 = if lines > 0u64 && lines < total { total - lines } else { 0u64 }
             let out_lines: Vec<str> = []
-
-            if scrollback {
-                let total = sb_len + rows
-                let start: u64 = if lines > 0u64 && lines < total { total - lines } else { 0u64 }
-                let idx = start
-                while idx < total {
-                    if idx < sb_len {
-                        out_lines.push(d.live_panes[lidx].term.scrollback_row_text(idx))
-                    } else {
-                        out_lines.push(d.live_panes[lidx].term.row_text(idx - sb_len))
-                    }
-                    idx += 1u64
-                }
-            } else {
-                let start: u64 = if lines > 0u64 && lines < rows { rows - lines } else { 0u64 }
-                let r = start
-                while r < rows {
-                    out_lines.push(d.live_panes[lidx].term.row_text(r))
-                    r += 1u64
+            for idx in start..total {
+                if idx < sb {
+                    out_lines.push(d.live_panes[lidx].term.scrollback_row_text(idx))
+                } else {
+                    out_lines.push(d.live_panes[lidx].term.row_text(idx - sb))
                 }
             }
             d.queue_response(client_idx, .PaneText {
@@ -1084,95 +939,52 @@ priv fn Daemon.handle_request(
             })
         }
         .ScrollPane { pane_id, mode, delta } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pid) else {
-                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
-                return
-            }
-            let target: vt.ScrollTarget = if mode == "top" {
-                .Top
-            } else if mode == "bottom" {
-                .Bottom
-            } else if mode == "page_up" {
-                .PageUp
-            } else if mode == "page_down" {
-                .PageDown
-            } else {
-                .Delta(delta)
+            let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
+            let target: vt.ScrollTarget = match mode {
+                "top" => .Top
+                "bottom" => .Bottom
+                "page_up" => .PageUp
+                "page_down" => .PageDown
+                _ => .Delta(delta)
             }
             d.live_panes[lidx].term.scroll(target)
             d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .SearchPane { pane_id, query } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pid) else {
-                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
-                return
-            }
+            let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             if !query.is_empty() {
                 let matches = vt.search_find_all_icase(d.live_panes[lidx].term.primary, query)
-                if matches.len() > 0u64 {
+                if !matches.is_empty() {
                     let sb = d.live_panes[lidx].term.scrollback_len()
                     let cur_off = d.live_panes[lidx].term.viewport_offset()
-                    let rows = d.live_panes[lidx].term.rows()
                     let cur_top = if sb >= cur_off { sb - cur_off } else { 0u64 }
                     // Pick nearest match above current viewport top, wrapping to latest match.
                     let chosen_abs = matches[matches.len() - 1u64].abs_row
                     let mi = matches.len()
                     while mi > 0u64 {
-                        let idx = mi - 1u64
-                        if matches[idx].abs_row < cur_top {
-                            chosen_abs = matches[idx].abs_row
+                        mi -= 1u64
+                        if matches[mi].abs_row < cur_top {
+                            chosen_abs = matches[mi].abs_row
                             break
                         }
-                        mi = idx
                     }
-                    let want_off: u64 = if sb > chosen_abs { sb - chosen_abs } else { 0u64 }
-                    let target_off = if want_off > sb { sb } else { want_off }
-                    let delta = target_off.to_i64() - cur_off.to_i64()
-                    let _ = rows
-                    d.live_panes[lidx].term.scroll(.Delta(delta))
+                    let target_off: u64 = if sb > chosen_abs { sb - chosen_abs } else { 0u64 }
+                    d.live_panes[lidx].term.scroll(.Delta(target_off.to_i64() - cur_off.to_i64()))
                 }
             }
             d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .YankPane { pane_id } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(id) => id
-                .Err(msg) => {
-                    d.queue_response(client_idx, .Error { message: msg })
-                    return
-                }
-            }
-            let .Some(lidx) = d.find_live_pane(pid) else {
-                d.queue_response(client_idx, .Error { message: "pane $pid has no live terminal" })
-                return
-            }
-            let rows = d.live_panes[lidx].term.rows()
+            let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             let lines: Vec<str> = []
-            let r: u64 = 0u64
-            while r < rows {
+            for r in 0u64..d.live_panes[lidx].term.rows() {
                 lines.push(d.live_panes[lidx].term.row_text(r))
-                r += 1u64
             }
             // Trim trailing empty lines for clean clipboard yank.
-            while lines.len() > 0u64 && lines[lines.len() - 1u64].trim().is_empty() {
-                let _ = try lines.pop()
+            while !lines.is_empty() && lines[lines.len() - 1u64].trim().is_empty() {
+                let _ = lines.try_pop()
             }
-            let text = std.text.join(lines, "\n")
-            d.queue_response(client_idx, .Yanked { pane_id: pid, text })
+            d.queue_response(client_idx, .Yanked { pane_id: pid, text: std.text.join(lines, "\n") })
         }
         .YankSelection { pane_id, anchor_col, anchor_row, focus_col, focus_row, kind, anchor_scroll_offset } => {
             let .Some(lidx) = d.find_live_pane(pane_id) else {
@@ -1181,135 +993,70 @@ priv fn Daemon.handle_request(
                 }
                 return
             }
-            let sel_kind: vt.SelectionKind = if kind == 1u8 {
-                .Word
-            } else if kind == 2u8 {
-                .Line
-            } else {
-                .Char
+            let sel_kind: vt.SelectionKind = match kind {
+                1u8 => .Word
+                2u8 => .Line
+                _ => .Char
             }
             let text = match d.live_panes[lidx].term.modes.screen {
-                .Primary => {
-                    let ar = match anchor_scroll_offset {
-                        .Some(ao) => {
-                            let sb = d.live_panes[lidx].term.primary.scrollback_len()
-                            let base = if ao >= sb { 0u64 } else { sb - ao }
-                            base + anchor_row.to_u64()
-                        }
-                        .None => d.live_panes[lidx].term.primary.viewport_abs_row(anchor_row.to_u64())
-                    }
-                    let fr = d.live_panes[lidx].term.primary.viewport_abs_row(focus_row.to_u64())
-                    let sel = vt.Selection {
-                        anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),
-                        focus: vt.AbsPoint.new(fr, focus_col.to_u64()),
-                        kind: sel_kind,
-                    }
-                    vt.selection_extract_text(d.live_panes[lidx].term.primary, sel)
-                }
-                .Alternate => {
-                    let ar = d.live_panes[lidx].term.alt.viewport_abs_row(anchor_row.to_u64())
-                    let fr = d.live_panes[lidx].term.alt.viewport_abs_row(focus_row.to_u64())
-                    let sel = vt.Selection {
-                        anchor: vt.AbsPoint.new(ar, anchor_col.to_u64()),
-                        focus: vt.AbsPoint.new(fr, focus_col.to_u64()),
-                        kind: sel_kind,
-                    }
-                    vt.selection_extract_text(d.live_panes[lidx].term.alt, sel)
-                }
+                .Primary => extract_screen_selection(d.live_panes[lidx].term.primary, anchor_col, anchor_row, focus_col, focus_row, sel_kind, anchor_scroll_offset)
+                .Alternate => extract_screen_selection(d.live_panes[lidx].term.alt, anchor_col, anchor_row, focus_col, focus_row, sel_kind, .None)
             }
-            if !text.is_empty() {
+            if !text.is_empty() || !d.clients[client_idx].attached {
                 d.queue_response(client_idx, .Yanked { pane_id, text })
-            } else if !d.clients[client_idx].attached {
-                d.queue_response(client_idx, .Yanked { pane_id, text: "" })
             }
         }
         .GetStatus { pane_id } => {
+            if pane_id is .Some(pid) && d.model.find_pane_index(pid) is .None {
+                d.queue_response(client_idx, .Error { message: "pane $pid not found" })
+                return
+            }
             let ordered = d.ordered_pane_ids()
             let outer = d.status.format_outer_osc7501(ordered.view_of())
             let details: Vec<PaneStatusDetail> = []
-            match pane_id {
-                .Some(pid) => {
-                    let .Some(pidx) = d.model.find_pane_index(pid) else {
-                        d.queue_response(client_idx, .Error { message: "pane $pid not found" })
-                        return
-                    }
-                    details.push(PaneStatusDetail {
-                        pane_id: pid,
-                        workspace_id: d.model.panes[pidx].workspace_id,
-                        summary: d.status.summarize_pane(pid),
-                        records: d.status.records_for(pid),
-                    })
-                }
-                .None => {
-                    let i: u64 = 0u64
-                    while i < d.model.panes.len() {
-                        let pid = d.model.panes[i].id
-                        let wsid = d.model.panes[i].workspace_id
-                        details.push(PaneStatusDetail {
-                            pane_id: pid,
-                            workspace_id: wsid,
-                            summary: d.status.summarize_pane(pid),
-                            records: d.status.records_for(pid),
-                        })
-                        i += 1u64
-                    }
-                }
+            for i in 0u64..d.model.panes.len() {
+                let pid = d.model.panes[i].id
+                if pane_id is .Some(want) && pid != want { continue }
+                details.push(PaneStatusDetail {
+                    pane_id: pid,
+                    workspace_id: d.model.panes[i].workspace_id,
+                    summary: d.status.summarize_pane(pid),
+                    records: d.status.records_for(pid),
+                })
             }
             d.queue_response(client_idx, .StatusList { panes: details, outer_osc7501: outer })
         }
         .SetStatus { pane_id, id, state, kind, progress, app, title, msg } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(v) => v
-                .Err(err_msg) => {
-                    d.queue_response(client_idx, .Error { message: err_msg })
-                    return
-                }
-            }
-            if state == "clear" {
-                let _ = d.status.set_manual(pid, id, .None, "", .None, "", "", "")
-                d.reply_or_mark_dirty(client_idx, .Ok)
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+            let st_opt: Option<AgentState> = if state == "clear" {
+                .None
             } else {
                 let .Some(st) = AgentState.parse(state) else {
                     d.queue_response(client_idx, .Error { message: "invalid state '$state'" })
                     return
                 }
-                let _ = d.status.set_manual(pid, id, .Some(st), kind, progress, app, title, msg)
-                d.reply_or_mark_dirty(client_idx, .Ok)
+                .Some(st)
             }
+            let _ = d.status.set_manual(pid, id, st_opt, kind, progress, app, title, msg)
+            d.reply_or_mark_dirty(client_idx, .Ok)
             d.evaluate_waits()
         }
         .WaitStatus { pane_id, states, timeout_ms } => {
-            let pid = match d.resolve_pane_target(pane_id) {
-                .Ok(v) => v
-                .Err(err_msg) => {
-                    d.queue_response(client_idx, .Error { message: err_msg })
-                    return
-                }
-            }
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
             let parsed_states: Vec<AgentState> = []
-            let i: u64 = 0u64
-            while i < states.len() {
-                let .Some(st) = AgentState.parse(states[i]) else {
-                    let bad = states[i].clone()
-                    d.queue_response(client_idx, .Error { message: "invalid wait state '$bad'" })
+            for s in states {
+                let .Some(st) = AgentState.parse(s) else {
+                    d.queue_response(client_idx, .Error { message: "invalid wait state '$s'" })
                     return
                 }
                 parsed_states.push(st)
-                i += 1u64
             }
-            if parsed_states.len() == 0u64 {
-                parsed_states.push(.Blocked)
-                parsed_states.push(.Done)
-                parsed_states.push(.Error)
+            if parsed_states.is_empty() {
+                parsed_states = [.Blocked, .Done, .Error]
             }
             let sum = d.status.summarize_pane(pid)
             if state_matches(sum.state, parsed_states.view_of()) {
-                d.queue_response(client_idx, .WaitResult {
-                    pane_id: pid,
-                    matched: true,
-                    timed_out: false,
-                    summary: sum,
-                })
+                d.queue_response(client_idx, .WaitResult { pane_id: pid, matched: true, timed_out: false, summary: sum })
                 return
             }
             let deadline_ns: u64 = if timeout_ms > 0u64 {
@@ -1317,24 +1064,17 @@ priv fn Daemon.handle_request(
             } else {
                 0u64
             }
-            d.clients[client_idx].wait_req = .Some(PendingWait {
-                pane_id: pid,
-                states: parsed_states,
-                deadline_ns,
-            })
+            d.clients[client_idx].wait_req = .Some(PendingWait { pane_id: pid, states: parsed_states, deadline_ns })
         }
     }
 }
 
 priv fn Daemon.broadcast_clipboard(mut d: Daemon, pane_id: u64, text: str) needs { std.os.EpollSys } {
     if text.is_empty() { return }
-    let ci: u64 = 0u64
-    let cn = d.clients.len()
-    while ci < cn {
+    for ci in 0u64..d.clients.len() {
         if d.clients[ci].attached && !d.clients[ci].closed {
             d.queue_response(ci, .Yanked { pane_id, text: text.clone() })
         }
-        ci += 1u64
     }
 }
 
@@ -1343,66 +1083,37 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let evs: Vec<vt.Event> = []
     let clips: Vec<str> = []
-    let rounds: u64 = 0u64
-    while rounds < 16u64 {
+    for _ in 0u64..16u64 {
         scratch.clear()
-        let n = d.live_panes[idx].pty.read_some(mut scratch)
-        if n == 0u64 { break }
+        if d.live_panes[idx].pty.read_some(mut scratch) == 0u64 { break }
         d.dirty_state = true
         d.live_panes[idx].osc52.feed(scratch.view_of(), mut clips)
         d.live_panes[idx].term.feed(scratch.view_of())
         evs.clear()
         d.live_panes[idx].term.drain_events(mut evs)
-        let ei: u64 = 0u64
-        while ei < evs.len() {
+        for ei in 0u64..evs.len() {
             match evs[ei] {
-                .Reply(rep) => {
-                    let _ = d.live_panes[idx].pty.write_bytes(rep.view_of())
+                .Reply(rep) => { let _ = d.live_panes[idx].pty.write_bytes(rep.view_of()) }
+                .Title(t) => { let _ = d.model.set_pane_title(pane_id, t) }
+                .Cwd(c) => { let _ = d.model.set_pane_cwd(pane_id, c) }
+                .PromptMark(.PromptStart) => { let _ = d.status.clear_active_on_boundary(pane_id) }
+                .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => {
+                    let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())
                 }
-                .Title(t) => {
-                    let _ = d.model.set_pane_title(pane_id, t)
-                }
-                .Cwd(c) => {
-                    let _ = d.model.set_pane_cwd(pane_id, c)
-                }
-                .PromptMark(pe) => {
-                    if pe is .PromptStart {
-                        let _ = d.status.clear_active_on_boundary(pane_id)
-                    }
-                }
-                .OscExt(ox) => {
-                    if ox is .ProgramStatus { status, .. } {
-                        if status is .Report { state, fields } {
-                            let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())
-                        }
-                    } else if ox is .KittyClipboard { clipboard, .. } {
-                        if clipboard.kind == "write" {
-                            if clipboard.payload is .Some(raw_b64) {
-                                let b64_s = std.text.from_utf8_lossy(raw_b64.view_of())
-                                let dec = std.enc.base64_decode_vec_with(b64_s.trim(), .Standard, .Lenient) catch {
-                                    Malformed => []
-                                }
-                                if dec.len() > 0u64 {
-                                    let txt = std.text.from_utf8_lossy(dec.view_of())
-                                    if !txt.is_empty() {
-                                        clips.push(move txt)
-                                    }
-                                }
-                            }
+                .OscExt(.KittyClipboard { clipboard, .. }) => {
+                    if clipboard.kind == "write" && clipboard.payload is .Some(raw_b64) {
+                        if decode_b64_clipboard(raw_b64.view_of()) is .Some(txt) {
+                            clips.push(move txt)
                         }
                     }
                 }
                 _ => ()
             }
-            ei += 1u64
         }
-        rounds += 1u64
     }
 
-    let cli_i: u64 = 0u64
-    while cli_i < clips.len() {
-        d.broadcast_clipboard(pane_id, clips[cli_i].clone())
-        cli_i += 1u64
+    for clip in clips {
+        d.broadcast_clipboard(pane_id, clip)
     }
 
     if d.live_panes[idx].pty.eof {
@@ -1417,8 +1128,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
 }
 
 priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
-    let i: u64 = 0u64
-    while i < d.live_panes.len() {
+    for i in 0u64..d.live_panes.len() {
         if !d.live_panes[i].pty.exited {
             let pid = d.live_panes[i].id
             if d.live_panes[i].pty.try_wait() is .Some(code) {
@@ -1427,14 +1137,12 @@ priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
                 d.dirty_state = true
             }
         }
-        i += 1u64
     }
 }
 
 priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSys } {
     let my_uid = std.os.current_euid()
-    let guard: u64 = 0u64
-    while guard < 32u64 {
+    for _ in 0u64..32u64 {
         let listener = std.os.from_raw(d.listener_fd)
         let accepted = std.os.unix_accept(listener) catch {
             std.os.Errno { .. } => {
@@ -1445,23 +1153,15 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
         let _ = std.os.into_raw(move listener)
 
         // Enforce same-UID peer credential check on Unix socket.
-        let allowed = true
         if my_uid is .Some(expected_uid) {
-            let peer = std.os.unix_peer(accepted) catch {
-                std.os.Errno { .. } => {
-                    std.os.close_quiet(move accepted)
-                    guard += 1u64
-                    continue
-                }
+            let ok = match (try std.os.unix_peer(accepted)) {
+                .Ok(peer) => peer.uid() == expected_uid
+                .Err(_) => false
             }
-            if peer.uid() != expected_uid {
-                allowed = false
+            if !ok {
+                std.os.close_quiet(move accepted)
+                continue
             }
-        }
-        if !allowed {
-            std.os.close_quiet(move accepted)
-            guard += 1u64
-            continue
         }
         let _ = try std.os.set_nonblocking(accepted)
         let cfd = std.os.into_raw(move accepted)
@@ -1483,7 +1183,6 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             needs_frame: false,
         })
-        guard += 1u64
     }
 }
 
@@ -1494,8 +1193,7 @@ priv fn Daemon.read_client(
     let .Some(cidx) = d.find_client(client_id) else { return }
     let fd = d.clients[cidx].fd
     let scratch: [u8; 4096] = [0u8; 4096]
-    let loops: u64 = 0u64
-    while loops < 16u64 {
+    for _ in 0u64..16u64 {
         let n = std.os.Libc.read(fd, mut scratch) catch {
             std.os.Errno { code } => {
                 if code == std.os.EAGAIN || code == std.os.EINTR { break }
@@ -1512,24 +1210,19 @@ priv fn Daemon.read_client(
             d.clients[cidx].closed = true
             return
         }
-        loops += 1u64
     }
 
-    while true {
-        let .Some(cidx2) = d.find_client(client_id) else { return }
-        let .Some(line) = take_line_frame(mut d.clients[cidx2].in_buf) else { break }
-        if line.len() == 0u64 { continue }
-        let req = decode_request_line(line.view_of()) catch {
+    while take_line_frame(mut d.clients[cidx].in_buf) is .Some(line) {
+        if line.is_empty() { continue }
+        let req = std.json.decode_bytes<IpcRequest>(line.view_of()) catch {
             std.json.Bad { .. } => {
-                d.queue_response(cidx2, .Error { message: "malformed JSON request" })
-                d.flush_client(cidx2)
+                d.queue_response(cidx, .Error { message: "malformed JSON request" })
+                d.flush_client(cidx)
                 continue
             }
         }
-        d.handle_request(cidx2, req)
-        if d.find_client(client_id) is .Some(cidx3) {
-            d.flush_client(cidx3)
-        }
+        d.handle_request(cidx, req)
+        d.flush_client(cidx)
     }
 }
 
@@ -1537,15 +1230,14 @@ priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { BmuxSys, std.os.Libc, 
     let reaped_attached = false
     let i: u64 = d.clients.len()
     while i > 0u64 {
-        let idx = i - 1u64
-        if d.clients[idx].closed {
-            if d.clients[idx].attached { reaped_attached = true }
-            let fd = d.clients[idx].fd
+        i -= 1u64
+        if d.clients[i].closed {
+            if d.clients[i].attached { reaped_attached = true }
+            let fd = d.clients[i].fd
             d.epoll_del(fd)
             std.os.close_quiet(std.os.from_raw(fd))
-            let _ = try d.clients.remove(idx)
+            let _ = d.clients.try_remove(i)
         }
-        i = idx
     }
     if reaped_attached {
         d.sync_active_layout_sizes()
@@ -1554,16 +1246,14 @@ priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { BmuxSys, std.os.Libc, 
 }
 
 priv fn Daemon.shutdown(mut d: Daemon) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.os.EpollSys } {
-    while d.live_panes.len() > 0u64 {
+    while !d.live_panes.is_empty() {
         let pid = d.live_panes[0].id
         d.kill_live_pane(pid)
     }
-    let i: u64 = 0u64
-    while i < d.clients.len() {
+    for i in 0u64..d.clients.len() {
         let fd = d.clients[i].fd
         d.epoll_del(fd)
         std.os.close_quiet(std.os.from_raw(fd))
-        i += 1u64
     }
     d.clients.clear()
     if d.listener_fd >= 0i32 {

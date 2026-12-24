@@ -140,7 +140,9 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
 
     let dark = ThemePalette.dark()
     let grid = terminal.new_grid(100u64, 20u64)
-    render_frame_into_grid(frame, true, "^B", false, false, "", false, "", "", 0u64, .None, .None, dark, mut grid)
+    let router = KeyRouter.with_prefix(98u8)
+    router.prefix_active = true
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux:dev")
@@ -176,7 +178,8 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
         focus_row: 0u32,
         kind: 0u8,
     }
-    render_frame_into_grid(frame, false, "^B", false, false, "", false, "", "", 0u64, .Some(sel), .None, dark, mut grid)
+    router.prefix_active = false
+    render_frame_into_grid(frame, router, "", 0u64, .Some(sel), .None, dark, mut grid)
     assert grid_row_text(grid, 1u64).contains("hello")
     assert terminal.cell_style(grid, 27u64, 1u64).bg != dark.selection_bg
     assert terminal.cell_style(grid, 28u64, 1u64).bg == dark.selection_bg
@@ -196,7 +199,8 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
         anchor_scroll_offset: 0u64,
         kind: 0u8,
     }
-    render_frame_into_grid(frame, false, "^B", true, false, "", false, "", "", 0u64, .None, .Some(cc), dark, mut grid)
+    router.copy_mode = true
+    render_frame_into_grid(frame, router, "", 0u64, .None, .Some(cc), dark, mut grid)
     assert grid_row_text(grid, 0u64).contains("[COPY SEL L1:C4")
     assert grid_row_text(grid, 19u64).contains("COPY SEL")
     assert grid_row_text(grid, 19u64).contains("p1 L1:C4")
@@ -206,7 +210,8 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
 
     // Light theme applies daylight sidebar/status/copy colors cleanly.
     let light = ThemePalette.light()
-    render_frame_into_grid(frame, false, "^B", false, false, "", false, "", "", 0u64, .None, .None, light, mut grid)
+    router.copy_mode = false
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, light, mut grid)
     assert terminal.cell_style(grid, 0u64, 0u64).bg == light.sidebar_header_bg
     assert terminal.cell_style(grid, 0u64, 19u64).bg == light.status_session_bg
     assert terminal.cell_style(grid, 99u64, 19u64).bg == light.status_bg

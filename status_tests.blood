@@ -19,12 +19,8 @@ test "vt.Terminal parses OSC 7501 query and report into status tracker" {
     term.drain_events(mut evs2)
     assert evs2.len() == 1u64
     let applied = false
-    if evs2[0] is .OscExt(ox) {
-        if ox is .ProgramStatus { status, .. } {
-            if status is .Report { state, fields } {
-                applied = tracker.apply_vt_report(1u64, state, fields.view_of())
-            }
-        }
+    if evs2[0] is .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) {
+        applied = tracker.apply_vt_report(1u64, state, fields.view_of())
     }
     assert applied
 
