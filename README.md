@@ -8,9 +8,10 @@ An **agent-aware, client-server terminal multiplexer** written in [Blood](https:
 
 - **Native OSC 7501 status tracking:** Built on Blood's `pkg/vt` parser (`idle`, `working` + `progress`, `blocked` + `kind=permission|question|auth`, `done`, `error`, `clear`, hierarchical `id` records, base64 `msg`/`title`).
 - **Automatic protocol lifecycle:** Replies to `OSC 7501 ; ?` capability queries automatically, clears transient `working`/`blocked` states on OSC 133 `PromptStart` or child process exit, and retains `done`/`error` until acknowledged.
-- **Attention queue & upward forwarding:** Prioritizes `blocked` > unacknowledged `error` > unacknowledged `done` (`Alt+n` jumps directly across workspaces), and forwards an aggregated OSC 7501 status upward to the outer host terminal (clearing with `state=clear` on detach).
+- **Attention queue & upward forwarding:** Prioritizes `blocked` > unacknowledged `error` > unacknowledged `done` (`Alt+n` jumps directly across workspaces), forwards aggregated `OSC 7501` status (`state=clear` on detach), and keeps your outer terminal's window/tab title synced via `OSC 2` (`◆ N · <pane> — bmux:<session>`, restored via `CSI 22/23;2t` on detach).
+- **Working-directory inheritance:** Tracks each pane's directory via `OSC 7` (`file://` percent-encoded URIs), `OSC 9;9`, and `OSC 1337 CurrentDir` so new splits (`Ctrl+b %`/`"`, `bmux pane split`) and workspaces (`Ctrl+b c`, `bmux ws new`) open in the active pane's directory automatically.
 - **Client-server Unix-socket daemon:** Single-process `epoll` daemon over a `0600` Unix domain socket with same-UID `unix_peer` enforcement and multi-client viewport negotiation; sessions and panes survive client detach.
-- **Modern TUI & terminal protocol fidelity:** Left workspace/agent sidebar with live status badges, binary split-pane VT compositor, per-pane Kitty keyboard protocol (`CSI u`, preserving `Ctrl+Enter` / `Shift+Enter` / `Alt+Enter`), xterm `modifyOtherKeys`, DECCKM, bracketed paste, focus reporting, and child mouse/alt-screen forwarding for full-screen TUIs (Claude Code, `vim`/`nvim`, `htop`, `less`).
+- **Modern TUI & terminal protocol fidelity:** Left workspace/agent sidebar with live Unicode badges, braille spinner, and inline progress bars, binary split-pane VT compositor, per-pane Kitty keyboard protocol (`CSI u`, preserving `Ctrl+Enter` / `Shift+Enter` / `Alt+Enter`), xterm `modifyOtherKeys`, DECCKM, bracketed paste, focus reporting, and child mouse/alt-screen forwarding for full-screen TUIs (Claude Code, `vim`/`nvim`, `htop`, `less`).
 - **Copy mode, pane-aware selection & clipboard:** Visible amber copy-mode cursor with keyboard visual selection across scrollback and search (`Ctrl+b [`), pane-clamped drag/double/triple-click selection, child `OSC 52` / Kitty `OSC 5522` clipboard passthrough, automatic `tmux`/`screen` DCS wrapping, and detached local clipboard sync (`wl-copy`, `xclip`, `xsel`, `pbcopy`, or custom `clipboard_cmd`).
 - **Themes & live light/dark sync:** 9 built-in presets + `auto` (`OSC 11` / `DEC 2031` live appearance tracking and child pane color-scheme propagation), custom theme files, live reload (`Ctrl+b r`), and live preset cycling (`Ctrl+b T`).
 - **Agent-ready CLI & JSON control plane:** Every spawned pane receives `BMUX_SOCKET`, `BMUX_SESSION`, and `BMUX_PANE`. Agents can inspect and orchestrate sibling panes via `--json` commands including blocking `bmux wait`.
@@ -78,10 +79,10 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 
 | Keys | Action |
 |---|---|
-| `Ctrl+b %` or `Ctrl+b \|` | Split active pane horizontally (side-by-side) |
-| `Ctrl+b "` or `Ctrl+b -` | Split active pane vertically (top/bottom) |
+| `Ctrl+b %` or `Ctrl+b \|` | Split active pane horizontally (inherits active pane CWD) |
+| `Ctrl+b "` or `Ctrl+b -` | Split active pane vertically (inherits active pane CWD) |
 | `Ctrl+b x` | Close active pane |
-| `Ctrl+b c` | Create new workspace |
+| `Ctrl+b c` | Create new workspace (inherits active pane CWD) |
 | `Ctrl+b ,` | Inline rename active workspace |
 | `Ctrl+b n` / `Ctrl+b p` | Next / previous workspace |
 | `Ctrl+b 1`..`9` | Switch to workspace 1–9 |
@@ -165,7 +166,7 @@ Every spawned pane automatically receives:
 - `BMUX_SESSION` — active session name
 - `BMUX_PANE` — numeric pane ID
 
-`bmux wait` blocks efficiently on the daemon's `epoll` loop (zero polling) and exits `0` when the target pane reaches a requested state, or `124` on timeout.
+`bmux pane split` and `bmux ws new` inherit the target/active pane's tracked working directory (`OSC 7` / `OSC 9;9` / `OSC 1337`) when `--cwd` is omitted. `bmux wait` blocks efficiently on the daemon's `epoll` loop (zero polling) and exits `0` when the target pane reaches a requested state, or `124` on timeout.
 
 ## Configuration & Themes
 
@@ -210,7 +211,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 36 unit & live PTY/VT tests
+blood test         # 40 unit & live PTY/VT tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```
