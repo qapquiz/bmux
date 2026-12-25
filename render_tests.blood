@@ -389,3 +389,37 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     assert st_ren.contains("Enter confirm")
     assert st_ren.contains("Esc cancel")
 }
+
+test "format_outer_title reflects active pane, session, and blocked/error attention counts" {
+    let snap = SessionSnapshot {
+        session_name: "dev",
+        pid: 1u32,
+        active_ws: .Some(1u64),
+        active_pane: .Some(1u64),
+        attention_pane: .None,
+        outer_osc7501: "",
+        workspaces: [WorkspaceView { id: 1u64, name: "main", active_pane: .Some(1u64), pane_ids: [1u64, 2u64] }],
+        panes: [
+            test_pane_view(1u64, 1u64, "nvim", .Idle, "", .None, "", false),
+            test_pane_view(2u64, 1u64, "claude", .Working, "", .None, "", false),
+        ],
+    }
+    assert format_outer_title(snap) == "nvim — bmux:dev"
+
+    // Blocked pane adds ◆ N prefix.
+    snap.panes[1].status.state = .Blocked
+    assert format_outer_title(snap) == "◆ 1 · nvim — bmux:dev"
+
+    // Blocked + error panes show both counts.
+    snap.panes[0].status.state = .Error
+    assert format_outer_title(snap) == "◆ 1 ✕ 1 · nvim — bmux:dev"
+
+    // Error only.
+    snap.panes[1].status.state = .Done
+    assert format_outer_title(snap) == "✕ 1 · nvim — bmux:dev"
+
+    // Active pane missing falls back to session-only title.
+    snap.active_pane = .None
+    snap.panes[0].status.state = .Idle
+    assert format_outer_title(snap) == "bmux:dev"
+}

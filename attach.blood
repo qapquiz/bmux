@@ -144,6 +144,7 @@ pub fn run_attach(
     let latest_frame: Option<RenderFrame> = .None
     let copy_cursor: Option<CopyCursor> = .None
     let last_outer_osc = ""
+    let last_outer_title = ""
     let flash_msg = ""
     let flash_until_ns: u64 = 0u64
     let rev: u64 = 0u64
@@ -209,6 +210,14 @@ pub fn run_attach(
                             last_outer_osc = outer.clone()
                             let ob = std.bytes.of_str(outer)
                             let _ = host.write(ob.view_of())
+                        }
+                        let title = format_outer_title(frame.session)
+                        if title != last_outer_title {
+                            let tb = std.bytes.Bytes.with_capacity(title.len() + 16u64)
+                            if last_outer_title.is_empty() { tb.push_bytes(b"\x1b[22;2t") }
+                            terminal.write_title(mut tb, title)
+                            let _ = host.write(tb.view_of())
+                            last_outer_title = move title
                         }
                         latest_frame = .Some(move frame)
                         needs_redraw = true
@@ -563,9 +572,12 @@ pub fn run_attach(
         }
     }
 
-    // Clear forwarded outer OSC 7501 status before restoring terminal.
+    // Clear forwarded outer OSC 7501 status and restore outer window title before closing.
     if !last_outer_osc.is_empty() {
         let _ = host.write(b"\x1b]7501;state=clear\x1b\\")
+    }
+    if !last_outer_title.is_empty() {
+        let _ = host.write(b"\x1b[23;2t")
     }
     terminal.WakeChannel.close(move wake)
     std.os.close_quiet(std.os.from_raw(sock_fd))

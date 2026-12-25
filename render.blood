@@ -58,6 +58,28 @@ priv fn pane_display_name(p: PaneView) -> str {
     if !p.status.app.is_empty() { p.status.app.clone() } else if !p.title.is_empty() { p.title.clone() } else { "shell" }
 }
 
+/// Formats a concise outer-terminal window/tab title (`OSC 2`) reflecting session attention and active pane.
+pub fn format_outer_title(snap: SessionSnapshot) -> str {
+    let blocked: u64 = 0u64
+    let errors: u64 = 0u64
+    for p in snap.panes {
+        if p.status.state == .Blocked {
+            blocked += 1u64
+        } else if p.status.state == .Error {
+            errors += 1u64
+        }
+    }
+    let out = ""
+    if blocked > 0u64 { out.push("◆ $blocked ") }
+    if errors > 0u64 { out.push("✕ $errors ") }
+    if !out.is_empty() { out.push("· ") }
+    if snap.active_pane is .Some(ap) && find_pane_view(snap.panes.view_of(), ap) is .Some(idx) {
+        out.push("${pane_display_name(snap.panes[idx])} — ")
+    }
+    out.push("bmux:${snap.session_name}")
+    out
+}
+
 priv fn find_pane_view(panes: [PaneView], pane_id: u64) -> Option<u64> {
     for i in 0u64..panes.len() {
         if panes[i].id == pane_id { return .Some(i) }
