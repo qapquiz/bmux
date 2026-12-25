@@ -216,6 +216,42 @@ pub fn SessionModel.set_pane_cwd(mut m: SessionModel, pane_id: u64, cwd: str) ->
     true
 }
 
+pub fn SessionModel.pane_cwd(m: SessionModel, pane_id: u64) -> str {
+    let .Some(p_idx) = m.find_pane_index(pane_id) else { return "" }
+    m.panes[p_idx].cwd.clone()
+}
+
+/// Parses an OSC 7 (`file://host/path`), OSC 9;9, or OSC 1337 `CurrentDir` payload
+/// into a clean absolute local path, returning `.None` if malformed.
+pub fn parse_osc_cwd(raw: str) -> Option<str> {
+    let path = if raw.starts_with("file://") || raw.starts_with("FILE://") {
+        let start = raw.find_from("/", 7u64) catch { NotFound => return .None }
+        let out = std.bytes.Bytes.with_capacity(raw.len() - start)
+        let j = start
+        while j < raw.len() {
+            let b = raw.byte(j)
+            if b == '%' {
+                if j + 2u64 >= raw.len() { return .None }
+                let .Some(dec) = parse_hex_pair(raw.byte(j + 1u64), raw.byte(j + 2u64)) else { return .None }
+                if dec < 0x20u8 || dec == 0x7Fu8 { return .None }
+                out.push_byte(dec)
+                j += 3u64
+            } else {
+                out.push_byte(b)
+                j += 1u64
+            }
+        }
+        std.text.from_utf8_slice(out.view_of()) catch { Malformed => return .None }
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return .None
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    .Some(path[0u64..end].clone())
+}
+
 pub fn SessionModel.mark_pane_exited(mut m: SessionModel, pane_id: u64, exit_code: Option<u32>) -> bool {
     let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
     m.panes[p_idx].alive = false

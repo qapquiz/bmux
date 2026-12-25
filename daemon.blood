@@ -680,8 +680,9 @@ priv fn Daemon.handle_request(
             d.ack_if_detached(client_idx)
         }
         .CreateWorkspace { name, command, cwd, cols, rows } => {
-            let (ws_id, pane_id) = d.model.create_workspace(name, command, cwd)
-            match d.spawn_live_pane(pane_id, command, cwd, cols, rows) {
+            let eff_cwd = if !cwd.is_empty() { cwd.clone() } else if d.model.active_pane_id() is .Some(ap) { d.model.pane_cwd(ap) } else { "" }
+            let (ws_id, pane_id) = d.model.create_workspace(name, command, eff_cwd)
+            match d.spawn_live_pane(pane_id, command, eff_cwd, cols, rows) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
                     d.reply_or_mark_dirty(client_idx, .WorkspaceCreated { ws_id, pane_id })
@@ -746,12 +747,13 @@ priv fn Daemon.handle_request(
                 return
             }
             let .Some(target_id) = d.resolve_pane_or_reply(client_idx, target_pane, false) else { return }
-            let .Some(new_id) = d.model.split_pane(target_id, sp_axis, command, cwd) else {
+            let eff_cwd = if cwd.is_empty() { d.model.pane_cwd(target_id) } else { cwd.clone() }
+            let .Some(new_id) = d.model.split_pane(target_id, sp_axis, command, eff_cwd) else {
                 d.queue_response(client_idx, .Error { message: "failed to split pane $target_id" })
                 return
             }
             let ws_id = d.model.active_ws ?? 0u64
-            match d.spawn_live_pane(new_id, command, cwd, cols, rows) {
+            match d.spawn_live_pane(new_id, command, eff_cwd, cols, rows) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
                     d.reply_or_mark_dirty(client_idx, .PaneCreated { pane_id: new_id, ws_id })
@@ -1095,7 +1097,9 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
             match evs[ei] {
                 .Reply(rep) => { let _ = d.live_panes[idx].pty.write_bytes(rep.view_of()) }
                 .Title(t) => { let _ = d.model.set_pane_title(pane_id, t) }
-                .Cwd(c) => { let _ = d.model.set_pane_cwd(pane_id, c) }
+                .Cwd(c) | .OscExt(.Iterm2(.CurrentDir(c))) => {
+                    if parse_osc_cwd(c) is .Some(dir) { let _ = d.model.set_pane_cwd(pane_id, dir) }
+                }
                 .PromptMark(.PromptStart) => { let _ = d.status.clear_active_on_boundary(pane_id) }
                 .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => {
                     let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())

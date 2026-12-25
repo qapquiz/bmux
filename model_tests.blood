@@ -52,3 +52,15 @@ test "closing workspace removes all owned panes and updates active workspace" {
     assert m.panes.len() == 1u64
     assert m.active_ws == .Some(ws2)
 }
+
+test "parse_osc_cwd decodes OSC 7 URIs and plain paths and rejects malformed inputs" {
+    assert parse_osc_cwd("file://myhost/home/yoki/bmux") == .Some("/home/yoki/bmux")
+    assert parse_osc_cwd("file:///tmp/my%20dir/caf%C3%A9/") == .Some("/tmp/my dir/café")
+    assert parse_osc_cwd("file://localhost/") == .Some("/")
+    assert parse_osc_cwd("/var/log/bmux/") == .Some("/var/log/bmux")
+
+    assert parse_osc_cwd("https://example.com/tmp") == .None
+    assert parse_osc_cwd("file://myhost") == .None
+    assert parse_osc_cwd("file:///tmp/%ZZ") == .None
+    assert parse_osc_cwd("file:///tmp/bad%00null") == .None
+}
