@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: "0.0.22"
+  BLOOD_VERSION: "0.0.23"
   BLOOD_CPU: "generic"
 
 jobs:
@@ -48,7 +48,7 @@ jobs:
         with:
           path: |
             ~/.blood
-            ~/.cache/blood/pkgs
+            ~/.cache/blood/v1/pkgs
           key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-${{ hashFiles('package.lock') }}
           restore-keys: |
             blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-

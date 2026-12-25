@@ -41,7 +41,7 @@ Each release tarball includes the `bmux` binary, `README.md`, and the bundled ag
 
 ### Build from Source
 
-- **Blood toolchain:** `v0.0.22+` (`blood --version`)
+- **Blood toolchain:** `v0.0.23+` (`blood --version`)
 - **Platform:** Linux `x86_64` or `arm64` (Clang 16+, glibc 2.27+)
 
 ```sh

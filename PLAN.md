@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.22+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.23+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -176,3 +176,6 @@
   - Added `parse_osc_cwd` and `SessionModel.pane_cwd` in `model.blood` (decoding `OSC 7` `file://host/path` percent-encoded URIs as well as `OSC 9;9` and `OSC 1337 CurrentDir` paths, rejecting malformed/control payloads) and wired `daemon.blood` so `SplitPane` and `CreateWorkspace` inherit the target/active pane's tracked CWD whenever `cwd` is omitted.
   - Added `format_outer_title` in `render.blood` and wired `attach.blood` to push the host title stack (`CSI 22;2t`), emit sanitized `OSC 2` window/tab titles via `terminal.write_title` (showing active pane, session, and `◆`/`✕` attention counts), and restore the host title on detach (`CSI 23;2t`).
   - `blood check`, `blood test` (`40 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and 6-check live PTY E2E (`OSC 7` `%20` decode, split + new-workspace CWD inheritance, `CSI 22;2t`, `OSC 2` initial & `◆ 1` blocked update, `CSI 23;2t` restore on detach): **all passed**.
+- **2026-12-25 (Blood `v0.0.23` toolchain & lockfile upgrade):**
+  - Updated local Blood toolchain (`0.0.22` → `0.0.23`), ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `f3fc22cb0bea`), bumped `BLOOD_VERSION` to `0.0.23` and CI package cache path to `~/.cache/blood/v1/pkgs` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
+  - `blood check`, `blood test` (`40 passed, 0 failed`), `blood lint` (`0 warnings/errors` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
