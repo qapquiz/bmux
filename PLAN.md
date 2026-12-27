@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.23+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.25+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -179,3 +179,6 @@
 - **2026-12-25 (Blood `v0.0.23` toolchain & lockfile upgrade):**
   - Updated local Blood toolchain (`0.0.22` → `0.0.23`), ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `f3fc22cb0bea`), bumped `BLOOD_VERSION` to `0.0.23` and CI package cache path to `~/.cache/blood/v1/pkgs` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
   - `blood check`, `blood test` (`40 passed, 0 failed`), `blood lint` (`0 warnings/errors` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
+- **2026-12-27 (Blood `v0.0.25` toolchain & lockfile upgrade):**
+  - Upgraded to Blood `0.0.25`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `427981f4d5a5`), verified `blood rewrite --to 0.0.25 --from 0.0.23` required no source migrations, bumped `BLOOD_VERSION` to `0.0.25` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
+  - `blood check`, `blood test` (`40 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
