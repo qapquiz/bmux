@@ -25,6 +25,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("")
     write_out_line("Commands:")
     write_out_line("  attach [--no-sidebar]        (default when run with no command)")
+    write_out_line("  bridge                       (raw stdio <-> daemon Unix socket IPC relay)")
     write_out_line("  new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]")
     write_out_line("  ls")
     write_out_line("  ws new|ls|focus|rename|close ...")
@@ -177,51 +178,72 @@ priv fn run_ipc(sock_path: str, req: IpcRequest, as_json: bool) -> u8 needs { st
     }
 }
 
-/// Main CLI dispatcher called by `main()`.
-pub fn run_cli(
-    raw_args: [str],
-) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-    let as_json = false
-    let show_version = false
-    let socket_override = ""
-    let session_override = ""
-    let pos: Vec<str> = []
+@derive(Eq, Show)
+pub struct ParsedCliArgs {
+    pub as_json: bool = false,
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+    pub socket_override: str = "",
+    pub session_override: str = "",
+    pub pos: Vec<str> = [],
+}
 
+/// Parses global flags (`--json`, `-s|--session`, `--socket`, `--help`, `--version`)
+/// and collects positional command arguments in order.
+pub fn parse_cli_args(raw_args: [str]) -> ParsedCliArgs {
+    let out = ParsedCliArgs {}
     let i: u64 = 0u64
     let n = raw_args.len()
     while i < n {
         let a = raw_args[i]
         if a == "--json" {
-            as_json = true
+            out.as_json = true
         } else if (a == "-s" || a == "--session") && i + 1u64 < n {
-            session_override = raw_args[i + 1u64].clone()
+            out.session_override = raw_args[i + 1u64].clone()
             i += 1u64
         } else if a == "--socket" && i + 1u64 < n {
-            socket_override = raw_args[i + 1u64].clone()
+            out.socket_override = raw_args[i + 1u64].clone()
             i += 1u64
-        } else if a == "--help" || (a == "-h" && pos.len() == 0u64) {
-            print_usage()
-            return 0u8
-        } else if (a == "--version" || a == "-V") && pos.len() == 0u64 {
-            show_version = true
+        } else if a == "--help" || (a == "-h" && out.pos.len() == 0u64) {
+            out.show_help = true
+        } else if (a == "--version" || a == "-V") && out.pos.len() == 0u64 {
+            out.show_version = true
         } else {
-            pos.push(a.clone())
+            out.pos.push(a.clone())
         }
         i += 1u64
     }
+    out
+}
 
-    if show_version || (pos.len() > 0u64 && pos[0] == "version") {
+/// Main CLI dispatcher called by `main()`.
+pub fn run_cli(
+    raw_args: [str],
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let parsed = parse_cli_args(raw_args)
+    if parsed.show_help {
+        print_usage()
+        return 0u8
+    }
+    let as_json = parsed.as_json
+    let pos = parsed.pos
+
+    if parsed.show_version || (pos.len() > 0u64 && pos[0] == "version") {
         print_version(as_json)
         return 0u8
     }
 
-    let (sock_path, sess_name) = resolve_socket_path(socket_override, session_override)
+    let (sock_path, sess_name) = resolve_socket_path(parsed.socket_override, parsed.session_override)
 
     if pos.len() == 0u64 {
         return run_attach(sock_path, sess_name, .None)
     }
 
     let cmd = pos[0].clone()
+
+    if cmd == "bridge" {
+        return run_bridge(sock_path, sess_name)
+    }
 
     if cmd == "attach" || cmd == "a" {
         let sb_override: Option<bool> = .None

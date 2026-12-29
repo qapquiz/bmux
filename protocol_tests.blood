@@ -68,3 +68,57 @@ test "IPC request and response round-trip through newline framing" {
     }
     assert std.json.decode_bytes<IpcResponse>(zrline.view_of())? == zresp
 }
+
+test "FrameCoalescer enforces strict backpressure, coalesces PTY bursts, and keeps interactive/urgent frames immediate" {
+    let p = FrameCoalescer {}
+    let t0: u64 = 1_000_000_000u64
+
+    // Clean state emits nothing and sleeps the full default epoll window.
+    assert !p.should_emit(t0, 0u64)
+    assert p.next_wait_ms(t0, 0u64, 25i32) == 25i32
+
+    // First PTY update emits immediately with 0 ms lag.
+    p.dirty = true
+    assert p.should_emit(t0, 0u64)
+    p.on_emitted(t0)
+    assert !p.dirty && !p.should_emit(t0 + 1_000_000u64, 0u64)
+
+    // Burst PTY output within FRAME_COALESCE_NS (16ms) is deferred and tightens epoll wait.
+    p.dirty = true
+    assert !p.should_emit(t0 + 5_000_000u64, 0u64)
+    assert p.next_wait_ms(t0 + 5_000_000u64, 0u64, 25i32) == 11i32
+    assert p.should_emit(t0 + FRAME_COALESCE_NS, 0u64)
+
+    // Backpressure: even when due (or urgent), non-empty out_buf blocks emission until drained.
+    assert !p.should_emit(t0 + FRAME_COALESCE_NS, 512u64)
+    assert p.next_wait_ms(t0 + FRAME_COALESCE_NS, 512u64, 25i32) == 25i32
+
+    // Urgent UI updates (split/zoom/focus/resize) bypass the 16ms burst window once out_buf is empty.
+    p.on_emitted(t0 + FRAME_COALESCE_NS)
+    p.mark_urgent()
+    assert !p.should_emit(t0 + FRAME_COALESCE_NS + 1_000_000u64, 128u64)
+    assert p.should_emit(t0 + FRAME_COALESCE_NS + 1_000_000u64, 0u64)
+    p.on_emitted(t0 + FRAME_COALESCE_NS + 1_000_000u64)
+
+    // Single interactive keystroke after an idle gap (>= 16ms) emits with zero lag.
+    p.dirty = true
+    assert p.should_emit(t0 + 100_000_000u64, 0u64)
+}
+
+test "parse_cli_args parses bridge subcommand with session and socket flags in any order" {
+    let a1: [str; 5] = ["bridge", "-s", "work", "--socket", "/tmp/bmux.sock"]
+    let p1 = parse_cli_args(a1)
+    assert p1.pos.len() == 1u64 && p1.pos[0] == "bridge"
+    assert p1.session_override == "work"
+    assert p1.socket_override == "/tmp/bmux.sock"
+    assert !p1.show_help && !p1.show_version
+
+    let a2: [str; 5] = ["--session", "remote", "--socket", "/tmp/r.sock", "bridge"]
+    let p2 = parse_cli_args(a2)
+    assert p2.pos.len() == 1u64 && p2.pos[0] == "bridge"
+    assert p2.session_override == "remote"
+    assert p2.socket_override == "/tmp/r.sock"
+
+    let a3: [str; 2] = ["bridge", "--help"]
+    assert parse_cli_args(a3).show_help
+}

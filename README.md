@@ -133,6 +133,9 @@ Every CLI command accepts `--json`, `-s|--session <name>`, and `--socket <path>`
 # Attach interactively (or just run `bmux`)
 bmux attach [--no-sidebar | --sidebar]
 
+# Raw stdio <-> daemon Unix socket IPC relay (for WSL/SSH/GUI external clients)
+bmux bridge [-s|--session NAME] [--socket PATH]
+
 # Session & workspace lifecycle
 bmux new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]
 bmux ls [--json]
@@ -209,7 +212,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 55 unit, live PTY/VT, and pkg/verify model-checking tests
+blood test         # 57 unit, live PTY/VT, and pkg/verify model-checking tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

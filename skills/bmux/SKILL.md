@@ -17,7 +17,7 @@ printf 'socket=%s session=%s pane=%s\n' "${BMUX_SOCKET:-}" "${BMUX_SESSION:-}" "
 
 - When `BMUX_SOCKET` is set, `bmux` automatically targets that daemon without needing `--socket`.
 - To target a specific session from outside `bmux`, pass `-s <session>` or `--socket <path>` on every command.
-- **Never run bare `bmux` or `bmux attach` from an agent** — both enter raw alt-screen interactive TUI mode and block for a human TTY. Use `bmux --help` or explicit subcommands instead.
+- **Never run bare `bmux` or `bmux attach` from an agent** — both enter raw alt-screen interactive TUI mode and block for a human TTY. Use `bmux --help`, explicit subcommands, or `bmux bridge` (raw newline-delimited JSON IPC relay over `stdin`/`stdout` for external/WSL/SSH/GUI clients) instead.
 - **Always pass `--json`** when parsing IDs or state so output is machine-readable.
 
 ## Discover live state

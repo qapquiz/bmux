@@ -96,3 +96,185 @@ pub fn ensure_daemon_running(
     }
     .Err("timed out waiting for bmux daemon on $socket_path")
 }
+
+priv const BRIDGE_TAG_STDIN: u64 = 1u64
+priv const BRIDGE_TAG_STDOUT: u64 = 2u64
+priv const BRIDGE_TAG_SOCK: u64 = 3u64
+priv const BRIDGE_HIGH_WATER: u64 = 262_144u64
+
+priv fn bridge_read_nonblock(fd: i32, mut buf: std.bytes.Bytes, limit: u64) -> bool needs { std.os.Libc } {
+    let scratch: [u8; 8192] = [0u8; 8192]
+    while buf.len() < limit {
+        let n = std.os.Libc.read(fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+                return true
+            }
+        }
+        if n <= 0i64 { return true }
+        buf.push_bytes(scratch[0u64..n.to_u64()])
+    }
+    false
+}
+
+priv fn bridge_write_nonblock(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    while buf.len() > 0u64 {
+        let n = std.os.Libc.write(fd, buf.view_of()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+                return true
+            }
+        }
+        if n <= 0i64 { return true }
+        buf.consume(n.to_u64())
+    }
+    false
+}
+
+priv fn bridge_update_ep(
+    ep_fd: i32,
+    arch: std.os.CpuArch,
+    fd: i32,
+    tag: u64,
+    registered: bool,
+    mut cur_mask: u32,
+    want_mask: u32,
+) needs { std.os.EpollSys } {
+    if !registered || cur_mask == want_mask { return }
+    let _ = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_MOD, fd, std.os.ep_entry_for(arch, want_mask, tag))
+    cur_mask = want_mask
+}
+
+/// Bridges raw `stdin` (fd 0) and `stdout` (fd 1) bidirectionally to the daemon Unix socket.
+/// Strictly protocol-clean on `stdout`; diagnostics go to `stderr` only.
+pub fn run_bridge(
+    socket_path: str,
+    session_name: str,
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+
+    if ensure_daemon_running(socket_path, session_name) is .Err(msg) {
+        std.sys.Stdio.eprintln("bmux bridge: $msg")
+        return 1u8
+    }
+
+    let sock_fd: i32 = match (try std.os.unix_connect(socket_path)) {
+        .Ok(fd) => {
+            let _ = try std.os.set_nonblocking(fd)
+            std.os.into_raw(move fd)
+        }
+        .Err(std.os.Errno { code }) => {
+            std.sys.Stdio.eprintln("bmux bridge: cannot connect to $socket_path (errno $code)")
+            return 1u8
+        }
+    }
+    defer std.os.close_quiet(std.os.from_raw(sock_fd))
+
+    let ep_fd = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bmux bridge: epoll_create1 failed (errno $code)")
+            return 1u8
+        }
+    }
+    defer std.os.close_quiet(std.os.from_raw(ep_fd))
+
+    let _ = try std.os.fcntl_nonblocking(0i32, true)
+    let _ = try std.os.fcntl_nonblocking(1i32, true)
+
+    let arch = std.os.host_cpu()
+    let layout = std.os.epoll_layout(arch)
+
+    let in_mask: u32 = std.os.EPOLLIN
+    let in_epolled = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_ADD, 0i32, std.os.ep_entry_for(arch, in_mask, BRIDGE_TAG_STDIN)) == 0i32
+    let out_mask: u32 = 0u32
+    let out_epolled = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_ADD, 1i32, std.os.ep_entry_for(arch, out_mask, BRIDGE_TAG_STDOUT)) == 0i32
+    let sock_mask: u32 = std.os.EPOLLIN
+    let sock_ep_rc = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_ADD, sock_fd, std.os.ep_entry_for(arch, sock_mask, BRIDGE_TAG_SOCK))
+    if sock_ep_rc != 0i32 {
+        std.sys.Stdio.eprintln("bmux bridge: epoll_ctl failed on daemon socket (errno $sock_ep_rc)")
+        return 1u8
+    }
+
+    let to_sock = std.bytes.Bytes.with_capacity(16_384u64)
+    let to_stdout = std.bytes.Bytes.with_capacity(32_768u64)
+    let stdin_eof = false
+    let sock_eof = false
+    let sock_wr_closed = false
+    let stdout_broken = false
+    let evs = std.os.EpollEvents { words: [0u32; 256] }
+
+    while true {
+        // Fallback drain when stdin is a regular file (EPERM on epoll_ctl).
+        if !in_epolled && !stdin_eof && to_sock.len() < BRIDGE_HIGH_WATER {
+            if bridge_read_nonblock(0i32, mut to_sock, BRIDGE_HIGH_WATER) {
+                stdin_eof = true
+            }
+        }
+
+        if !sock_wr_closed && to_sock.len() > 0u64 {
+            if bridge_write_nonblock(sock_fd, mut to_sock) {
+                sock_wr_closed = true
+                to_sock.clear()
+            }
+        }
+
+        if !stdout_broken && to_stdout.len() > 0u64 {
+            if bridge_write_nonblock(1i32, mut to_stdout) {
+                stdout_broken = true
+                to_stdout.clear()
+            }
+        }
+
+        // Half-close daemon write side once stdin hits EOF and all pending requests are flushed.
+        if stdin_eof && to_sock.len() == 0u64 && !sock_wr_closed {
+            let s = std.os.from_raw(sock_fd)
+            let _ = try std.os.shutdown_write(s)
+            let _ = std.os.into_raw(move s)
+            sock_wr_closed = true
+        }
+
+        if stdout_broken || (sock_eof && to_stdout.len() == 0u64) { break }
+
+        let want_in: u32 = if !stdin_eof && to_sock.len() < BRIDGE_HIGH_WATER { std.os.EPOLLIN } else { 0u32 }
+        let want_out: u32 = if to_stdout.len() > 0u64 { std.os.EPOLLOUT } else { 0u32 }
+        let want_sock: u32 = (if !sock_eof && to_stdout.len() < BRIDGE_HIGH_WATER { std.os.EPOLLIN } else { 0u32 })
+            | (if !sock_wr_closed && to_sock.len() > 0u64 { std.os.EPOLLOUT } else { 0u32 })
+
+        bridge_update_ep(ep_fd, arch, 0i32, BRIDGE_TAG_STDIN, in_epolled, mut in_mask, want_in)
+        bridge_update_ep(ep_fd, arch, 1i32, BRIDGE_TAG_STDOUT, out_epolled, mut out_mask, want_out)
+        bridge_update_ep(ep_fd, arch, sock_fd, BRIDGE_TAG_SOCK, true, mut sock_mask, want_sock)
+
+        let wait_ms: i32 = if (!in_epolled && !stdin_eof && to_sock.len() < BRIDGE_HIGH_WATER)
+            || (!out_epolled && to_stdout.len() > 0u64)
+        {
+            0i32
+        } else {
+            -1i32
+        }
+        let ready = std.os.EpollSys.epoll_wait(ep_fd, mut evs, 16i32, wait_ms) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { 0i32 } else { break }
+            }
+        }
+        let ei: i32 = 0i32
+        while ei < ready {
+            let idx = ei.to_u64()
+            let flags = std.os.ep_event_flags(evs, layout, idx)
+            let tag = std.os.ep_event_data(evs, layout, idx)
+            if tag == BRIDGE_TAG_STDIN && (flags & (std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+                if bridge_read_nonblock(0i32, mut to_sock, BRIDGE_HIGH_WATER) {
+                    stdin_eof = true
+                }
+            } else if tag == BRIDGE_TAG_SOCK && (flags & (std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+                if bridge_read_nonblock(sock_fd, mut to_stdout, BRIDGE_HIGH_WATER) {
+                    sock_eof = true
+                }
+            } else if tag == BRIDGE_TAG_STDOUT && (flags & (std.os.EPOLLERR | std.os.EPOLLHUP)) != 0u32 {
+                stdout_broken = true
+            }
+            ei += 1i32
+        }
+    }
+
+    0u8
+}

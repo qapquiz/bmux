@@ -70,6 +70,48 @@ priv struct PendingWait {
     pub deadline_ns: u64,
 }
 
+/// Minimum interval between non-urgent PTY-driven `RenderFrame` emissions (~60 Hz).
+pub const FRAME_COALESCE_NS: u64 = 16_000_000u64
+
+/// Pure per-client `RenderFrame` coalescer and backpressure pacer.
+/// Ensures at most one frame is ever in flight (`out_buf_len == 0` required before emitting),
+/// pushes interactive/urgent UI changes immediately with zero lag, and coalesces continuous
+/// PTY bursts to ~60 Hz so slow pipes never build up stale frame backlogs.
+@derive(Copy, Eq, Show)
+pub struct FrameCoalescer {
+    pub dirty: bool = false,
+    pub urgent: bool = false,
+    pub last_sent_ns: u64 = 0u64,
+}
+
+pub fn FrameCoalescer.mark_urgent(mut f: FrameCoalescer) {
+    f.dirty = true
+    f.urgent = true
+}
+
+pub fn FrameCoalescer.should_emit(f: FrameCoalescer, now_ns: u64, out_buf_len: u64) -> bool {
+    if !f.dirty || out_buf_len > 0u64 { return false }
+    if f.urgent || f.last_sent_ns == 0u64 { return true }
+    now_ns >= f.last_sent_ns + FRAME_COALESCE_NS
+}
+
+pub fn FrameCoalescer.on_emitted(mut f: FrameCoalescer, now_ns: u64) {
+    f.dirty = false
+    f.urgent = false
+    f.last_sent_ns = now_ns
+}
+
+/// Returns the `epoll_wait` timeout (ms) needed to flush a deferred PTY-burst frame on time.
+pub fn FrameCoalescer.next_wait_ms(f: FrameCoalescer, now_ns: u64, out_buf_len: u64, default_ms: i32) -> i32 {
+    if !f.dirty || f.urgent || out_buf_len > 0u64 || f.last_sent_ns == 0u64 {
+        return default_ms
+    }
+    let due = f.last_sent_ns + FRAME_COALESCE_NS
+    if now_ns >= due { return 0i32 }
+    let rem_ms = ((due - now_ns) + 999_999u64) / 1_000_000u64
+    std.num.clamp(rem_ms.to_i32(), 1i32, default_ms)
+}
+
 priv struct ClientConn {
     pub id: u64,
     pub fd: i32,
@@ -83,7 +125,7 @@ priv struct ClientConn {
     pub view_rows: u16,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
-    pub needs_frame: bool,
+    pub pacer: FrameCoalescer,
 }
 
 priv struct Daemon {
@@ -100,7 +142,8 @@ priv struct Daemon {
     pub clients: Vec<ClientConn>,
     pub next_client_id: u64,
     pub frame_seq: u64,
-    pub dirty_state: bool,
+    pub pty_dirty: bool,
+    pub urgent_dirty: bool,
     pub running: bool,
 }
 
@@ -360,7 +403,7 @@ priv fn Daemon.apply_client_viewport(
     d.clients[client_idx].view_rows = eff_r
     d.clients[client_idx].sidebar_visible = sidebar_visible
     d.clients[client_idx].sidebar_width = eff_sb_w
-    d.clients[client_idx].needs_frame = true
+    d.clients[client_idx].pacer.mark_urgent()
     (eff_c, eff_r, eff_sb_w)
 }
 
@@ -575,25 +618,29 @@ priv fn Daemon.build_render_frame(
     }
 }
 
-priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.os.EpollSys, std.os.Libc } {
-    let broadcast = d.dirty_state
-    d.dirty_state = false
+priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+    let now_ns = std.sys.Clock.now()
+    let pty_b = d.pty_dirty
+    let urg_b = d.urgent_dirty
+    d.pty_dirty = false
+    d.urgent_dirty = false
     for ci in 0u64..d.clients.len() {
         if !d.clients[ci].attached || d.clients[ci].closed { continue }
-        if !broadcast && !d.clients[ci].needs_frame { continue }
-        // Backpressure guard: skip push if client write buffer is already backed up.
-        if d.clients[ci].out_buf.len() < 262_144u64 {
+        if urg_b {
+            d.clients[ci].pacer.mark_urgent()
+        } else if pty_b {
+            d.clients[ci].pacer.dirty = true
+        }
+        if d.clients[ci].pacer.should_emit(now_ns, d.clients[ci].out_buf.len()) {
             let frame = d.build_render_frame(
                 d.clients[ci].view_cols,
                 d.clients[ci].view_rows,
                 d.clients[ci].sidebar_visible,
                 d.clients[ci].sidebar_width,
             )
-            d.clients[ci].needs_frame = false
+            d.clients[ci].pacer.on_emitted(now_ns)
             d.queue_response(ci, .Frame(move frame))
             d.flush_client(ci)
-        } else {
-            d.clients[ci].needs_frame = true
         }
     }
 }
@@ -603,9 +650,9 @@ priv fn Daemon.reply_or_mark_dirty(
     client_idx: u64,
     resp: IpcResponse,
 ) needs { std.os.EpollSys } {
-    d.dirty_state = true
+    d.urgent_dirty = true
     if d.clients[client_idx].attached {
-        d.clients[client_idx].needs_frame = true
+        d.clients[client_idx].pacer.mark_urgent()
         if resp is .Error { .. } {
             d.queue_response(client_idx, resp)
         }
@@ -653,19 +700,19 @@ priv fn Daemon.handle_request(
                 }
             }
             d.sync_active_layout_sizes()
-            d.dirty_state = true
+            d.urgent_dirty = true
         }
         .ResizeClient { cols, rows, sidebar_visible, sidebar_width } => {
             let _ = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
             d.sync_active_layout_sizes()
-            d.dirty_state = true
+            d.urgent_dirty = true
         }
         .Detach => {
             d.clients[client_idx].attached = false
             d.clients[client_idx].close_after_flush = true
             d.queue_response(client_idx, .Ok)
             d.sync_active_layout_sizes()
-            d.dirty_state = true
+            d.urgent_dirty = true
         }
         .SetColorScheme { light } => {
             let next_scheme: vt.ColorScheme = if light { .Light } else { .Dark }
@@ -832,7 +879,7 @@ priv fn Daemon.handle_request(
             let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             if d.live_panes[lidx].term.viewport_offset() > 0u64 {
                 d.live_panes[lidx].term.scroll(.Bottom)
-                d.dirty_state = true
+                d.urgent_dirty = true
             }
             if !data.is_empty() {
                 let bytes = std.bytes.of_str(data)
@@ -849,7 +896,7 @@ priv fn Daemon.handle_request(
                     let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
                     if kind != terminal.KEY_RELEASE && d.live_panes[lidx].term.viewport_offset() > 0u64 {
                         d.live_panes[lidx].term.scroll(.Bottom)
-                        d.dirty_state = true
+                        d.urgent_dirty = true
                     }
                     let us_opt: Option<u32> = if us_key == 0u32 { .None } else { .Some(us_key) }
                     if to_vt_key_event(code, mods, kind, key, us_opt) is .Some(vt_ev) {
@@ -864,7 +911,7 @@ priv fn Daemon.handle_request(
                     let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
                     if d.live_panes[lidx].term.viewport_offset() > 0u64 {
                         d.live_panes[lidx].term.scroll(.Bottom)
-                        d.dirty_state = true
+                        d.urgent_dirty = true
                     }
                     if !text.is_empty() {
                         let encoded = d.live_panes[lidx].term.encode_paste(text)
@@ -1098,10 +1145,10 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let evs: Vec<vt.Event> = []
     let clips: Vec<str> = []
-    for _ in 0u64..16u64 {
+    for _ in 0u64..32u64 {
         scratch.clear()
         if d.live_panes[idx].pty.read_some(mut scratch) == 0u64 { break }
-        d.dirty_state = true
+        d.pty_dirty = true
         d.live_panes[idx].osc52.feed(scratch.view_of(), mut clips)
         d.live_panes[idx].term.feed(scratch.view_of())
         evs.clear()
@@ -1140,7 +1187,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
     if d.live_panes[idx].pty.try_wait() is .Some(code) {
         let _ = d.model.mark_pane_exited(pane_id, .Some(code))
         let _ = d.status.clear_active_on_boundary(pane_id)
-        d.dirty_state = true
+        d.urgent_dirty = true
     }
 }
 
@@ -1151,7 +1198,7 @@ priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
             if d.live_panes[i].pty.try_wait() is .Some(code) {
                 let _ = d.model.mark_pane_exited(pid, .Some(code))
                 let _ = d.status.clear_active_on_boundary(pid)
-                d.dirty_state = true
+                d.urgent_dirty = true
             }
         }
     }
@@ -1198,7 +1245,7 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             view_rows: 24u16,
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            needs_frame: false,
+            pacer: FrameCoalescer {},
         })
     }
 }
@@ -1210,6 +1257,7 @@ priv fn Daemon.read_client(
     let .Some(cidx) = d.find_client(client_id) else { return }
     let fd = d.clients[cidx].fd
     let scratch: [u8; 4096] = [0u8; 4096]
+    let eof_in = false
     for _ in 0u64..16u64 {
         let n = std.os.Libc.read(fd, mut scratch) catch {
             std.os.Errno { code } => {
@@ -1219,7 +1267,7 @@ priv fn Daemon.read_client(
             }
         }
         if n <= 0i64 {
-            d.clients[cidx].closed = true
+            eof_in = true
             break
         }
         d.clients[cidx].in_buf.push_bytes(scratch[0u64..n.to_u64()])
@@ -1241,6 +1289,19 @@ priv fn Daemon.read_client(
         d.handle_request(cidx, req)
         d.flush_client(cidx)
     }
+
+    if eof_in {
+        if d.clients[cidx].attached {
+            d.clients[cidx].attached = false
+            d.sync_active_layout_sizes()
+            d.urgent_dirty = true
+        }
+        if d.clients[cidx].out_buf.len() == 0u64 {
+            d.clients[cidx].closed = true
+        } else {
+            d.clients[cidx].close_after_flush = true
+        }
+    }
 }
 
 priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { BmuxSys, std.os.Libc, std.os.EpollSys } {
@@ -1258,7 +1319,7 @@ priv fn Daemon.reap_closed_clients(mut d: Daemon) needs { BmuxSys, std.os.Libc, 
     }
     if reaped_attached {
         d.sync_active_layout_sizes()
-        d.dirty_state = true
+        d.urgent_dirty = true
     }
 }
 
@@ -1348,14 +1409,23 @@ pub fn run_daemon(
         clients: [],
         next_client_id: 1u64,
         frame_seq: 0u64,
-        dirty_state: false,
+        pty_dirty: false,
+        urgent_dirty: false,
         running: true,
     }
     d.epoll_add(listener_fd, std.os.EPOLLIN, TAG_LISTENER)
 
     let evs = std.os.EpollEvents { words: [0u32; 256] }
     while d.running {
-        let ready = std.os.EpollSys.epoll_wait(d.ep_fd, mut evs, 64i32, 25i32) catch {
+        let now_ns = std.sys.Clock.now()
+        let wait_ms: i32 = 25i32
+        for ci in 0u64..d.clients.len() {
+            if d.clients[ci].attached && !d.clients[ci].closed {
+                let c_ms = d.clients[ci].pacer.next_wait_ms(now_ns, d.clients[ci].out_buf.len(), wait_ms)
+                if c_ms < wait_ms { wait_ms = c_ms }
+            }
+        }
+        let ready = std.os.EpollSys.epoll_wait(d.ep_fd, mut evs, 64i32, wait_ms) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { 0i32 } else { break }
             }
