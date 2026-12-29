@@ -172,3 +172,38 @@ test "Ctrl+b comma renames active workspace and supports custom Ctrl+a prefix" {
     assert r.handle_event(km_key(97u32, terminal.MOD_CTRL), empty) == .Noop
     assert r.handle_event(km_key(84u32, 0u8), empty) == .CycleTheme
 }
+
+test "Kitty standalone modifier/lock presses preserve prefix mode and shifted lowercase letters normalize" {
+    let r = KeyRouter.with_prefix(98u8)
+    let empty: [u8] = []
+
+    // Standalone Shift outside prefix mode is ignored, not forwarded.
+    assert r.handle_event(km_key(57441u32, terminal.MOD_SHIFT), empty) == .Noop
+
+    // Ctrl+b -> Left Shift (57441) -> T (84, MOD_SHIFT) triggers CycleTheme.
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(57441u32, terminal.MOD_SHIFT), empty) == .Noop
+    assert r.prefix_active
+    assert r.handle_event(km_key(84u32, terminal.MOD_SHIFT), empty) == .CycleTheme
+
+    // Ctrl+b -> Right Shift (57447) + CapsLock (57358) -> % triggers SplitHorizontal.
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(57447u32, terminal.MOD_SHIFT), empty) == .Noop
+    assert r.handle_event(km_key(57358u32, 0u8), empty) == .Noop
+    assert r.handle_event(km_key(37u32, terminal.MOD_SHIFT), empty) == .SplitHorizontal
+
+    // Ctrl+b -> Left Ctrl (57442) -> Ctrl+b forwards literal 0x02.
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(57442u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Forward("\x02")
+
+    // Shifted lowercase fallback in prefix mode (`t` + MOD_SHIFT -> CycleTheme).
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(116u32, terminal.MOD_SHIFT), empty) == .CycleTheme
+
+    // Shifted lowercase fallback in copy mode (`v`/`g` + MOD_SHIFT -> line select / bottom).
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(91u32, 0u8), empty) == .EnterCopyMode
+    assert r.handle_event(km_key(118u32, terminal.MOD_SHIFT), empty) == .CopyToggleSelect { line_mode: true }
+    assert r.handle_event(km_key(103u32, terminal.MOD_SHIFT), empty) == .ScrollPane { mode: "bottom", delta: 0i64 }
+}

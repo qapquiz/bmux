@@ -192,6 +192,16 @@ priv fn is_prefix_key(prefix_key: u8, code: u32, mods: u8) -> bool {
     code == ctrl_code && mods == 0u8
 }
 
+priv fn apply_shift_ascii(code: u32, mods: u8) -> u32 {
+    if (mods & (terminal.MOD_SHIFT | terminal.MOD_CTRL | terminal.MOD_ALT)) == terminal.MOD_SHIFT
+        && code >= 97u32 && code <= 122u32
+    {
+        code - 32u32
+    } else {
+        code
+    }
+}
+
 @derive(Copy, Eq)
 priv enum PromptKeyResult {
     Continue,
@@ -235,6 +245,10 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
             .ForwardPaste(move s)
         }
         .Key { code, mods, kind, key, us_key } => {
+            // Ignore Kitty standalone modifier (57441..=57454) and lock (57358..=57360) key events.
+            if (code >= 57441u32 && code <= 57454u32) || (code >= 57358u32 && code <= 57360u32) {
+                return .Noop
+            }
             if kind == terminal.KEY_RELEASE {
                 if r.rename_active || r.copy_mode || r.prefix_active {
                     return .Noop
@@ -279,6 +293,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                     return .Noop
                 }
 
+                let code = apply_shift_ascii(code, mods)
                 if code == 113u32 { // q always exits copy mode
                     r.reset_copy(false)
                     return .ExitCopyMode
@@ -349,6 +364,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
 
             if r.prefix_active {
                 r.prefix_active = false
+                let code = apply_shift_ascii(code, mods)
                 if code == 91u32 { // [ enters copy/scrollback mode
                     r.reset_copy(true)
                     return .EnterCopyMode
