@@ -37,14 +37,16 @@ pub fn AgentState.parse(s: str) -> Option<AgentState> {
     }
 }
 
-/// Priority rank for aggregating multiple records within a pane or across panes.
-pub fn AgentState.rank(s: AgentState) -> u8 {
-    match s {
+/// Priority rank for aggregating multiple records within a pane (`blocked` > unacked `error` >
+/// active `working` > unacked `done` > acked `error` > acked `done` > `idle`), so an
+/// acknowledged completion record never masks live `working` or newer unacked completions.
+priv fn record_display_rank(state: AgentState, acknowledged: bool) -> u8 {
+    match state {
+        .Blocked => 6u8
+        .Error => if acknowledged { 2u8 } else { 5u8 }
+        .Working => 4u8
+        .Done => if acknowledged { 1u8 } else { 3u8 }
         .Idle => 0u8
-        .Done => 1u8
-        .Working => 2u8
-        .Error => 3u8
-        .Blocked => 4u8
     }
 }
 
@@ -305,7 +307,7 @@ pub fn StatusTracker.summarize_pane(t: StatusTracker, pane_id: u64) -> PaneStatu
     let best_seq: u64 = 0u64
     let any_attention = false
     for i in 0u64..count {
-        let r = t.buckets[b_idx].records[i].state.rank()
+        let r = record_display_rank(t.buckets[b_idx].records[i].state, t.buckets[b_idx].records[i].acknowledged)
         let sq = t.buckets[b_idx].records[i].seq
         if record_attention_rank(t.buckets[b_idx].records[i].state, t.buckets[b_idx].records[i].acknowledged) > 0u8 {
             any_attention = true

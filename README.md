@@ -209,7 +209,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 43 unit & live PTY/VT tests
+blood test         # 55 unit, live PTY/VT, and pkg/verify model-checking tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

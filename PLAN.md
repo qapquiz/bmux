@@ -47,6 +47,7 @@
 | `mouse.blood` + `mouse_tests.blood` | Pure mouse router: click sidebar workspaces/panes or split panes to focus, wheel scroll for scrollback, drag split dividers to resize | Done |
 | `render.blood` + `render_tests.blood` | `pkg/terminal` compositor: left sidebar with OSC 7501 badges/progress/msgs, split dividers, per-pane headers (incl. scrollback offset), clipped styled VT row blitter, active cursor routing, status bar (`^B`/`^A`, `COPY`, `/search`, `RENAME`, flash) | Done |
 | `attach.blood` | Interactive TUI attach loop (`terminal.Host` raw alt-screen + mouse + `ExitCleanup`, `WakeChannel.wait_host`, `terminal.Screen`, OSC 52 clipboard yank, upward outer OSC 7501 forwarding + `state=clear` on detach) | Done |
+| `verify_tests.blood` | Formal `pkg/verify` model-checking (`explore`, `conform`, `liveness`) & shrinking `verify.property` tests for `SessionModel`+`LayoutTree`+zoom, `StatusTracker`, `KeyRouter`, `MouseRouter`, and streaming parsers | Done |
 
 ### Important Technical Notes for Next Agents
 1. **Why `pty_posix.blood` instead of `pkg/pty`:** On Debian 13 arm64 (this machine), `/usr/include/aarch64-linux-gnu/asm/bitsperlong.h` symlinks into `/usr/lib/linux/uapi/arm64/...`, which Blood's external-package C include sandbox refuses. Using `extern service BmuxSys` directly avoids C compilation altogether and links cleanly.
@@ -190,3 +191,12 @@
 - **2026-12-29 (Blood `v0.0.26` toolchain & lockfile upgrade):**
   - Upgraded to Blood `0.0.26`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `5e39bf1df33b`), declared explicit `ui.tokens` dependency in `package.blood` for `v0.0.26`'s undeclared-dep check (`#8925`), verified `blood rewrite --to 0.0.26 --from 0.0.25` required no source migrations, bumped `BLOOD_VERSION` to `0.0.26` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
   - `blood check`, `blood test` (`44 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
+- **2026-12-29 (Formal `pkg/verify` model checking, mutation gates, and multi-record status fix):**
+  - Added `verify` under `test_deps` in `package.blood` (zero production binary overhead) and created `verify_tests.blood` with 11 formal verification tests:
+    - Exhaustive `explore` + `conform` over `SessionModel` + `LayoutTree` + pane zoom (disjoint/exact-coverage rect geometry, active pane validity, workspace/pane bijectivity) plus 30-step `verify.property` stress test.
+    - Exhaustive `explore` + `conform` over single-record and 3-slot hierarchical multi-record `StatusTracker` (`""`, `"build"`, `"build/test"`) plus `liveness` proof that attention rotation is starvation-free (`[]<>FocusedP1 && []<>FocusedP2`).
+    - Exhaustive `explore` + `conform` over `KeyRouter` (mode exclusivity, Kitty standalone modifier/lock invariance, shifted lowercase normalization) plus `liveness` proof that `Escape` returns to Normal mode from every reachable modal state.
+    - Exhaustive `explore` + `conform` over `MouseRouter` (drag/selection exclusivity, mid-drag zoom divider guard, strict pane clamping).
+    - Shrinking `verify.property` tests for `CopyCursor` (scrollback shifts, all 12 Vim/line/viewport motions, offscreen visual anchor rendering), `take_line_frame`, and `Osc52Scanner` (BEL & ST).
+    - Fail-first mutation checks (`verify.breaks` + `verify.assert_all_break`) proving zoom, liveness, and Kitty conformance specs catch planted bugs.
+  - **Bug caught & fixed in `status.blood`:** `bmux.status.hier.conform` exposed that `StatusTracker.summarize_pane` ranked records by raw `AgentState.rank()`, allowing an acknowledged `Error` to mask live `Working` (emitting `state=clear` to the outer terminal) or resurrect a false error alert when a sibling record reached unacknowledged `Done`. Replaced with `record_display_rank(state, acknowledged)` (`Blocked > unacked Error > Working > unacked Done > acked Error > acked Done > Idle`).
