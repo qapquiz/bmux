@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.25+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.26+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -187,3 +187,6 @@
   - Added per-workspace `zoomed_pane: Option<u64>` and `WorkspaceMeta.compute_layout` in `model.blood` (no-op on single-pane workspaces; auto-unzooms on split, close, resize, directional focus, or focusing a different pane in the same workspace; preserves zoom per workspace when switching workspaces).
   - Added `IpcRequest.ToggleZoomPane` / `IpcResponse.Zoomed` (`protocol.blood`), `KeyCommand.ToggleZoom` (`Ctrl+b z` in `keymap.blood`), daemon layout/PTY resize handling (`daemon.blood`), single-pane flash feedback (`attach.blood`), `bmux pane zoom [PANE_ID]` CLI (`cli.blood`), mid-drag divider guard (`mouse.blood`), and `ZOOM +N` / `Z` indicators across the zoomed pane header, sidebar, and status bar (`render.blood`).
   - Verified with `blood check`, `blood test` (`43 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E confirming `Ctrl+b z` toggles zoom, resizes PTY/VT to full stage, and restores split dimensions on unzoom/auto-unzoom.
+- **2026-12-29 (Blood `v0.0.26` toolchain & lockfile upgrade):**
+  - Upgraded to Blood `0.0.26`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `5e39bf1df33b`), declared explicit `ui.tokens` dependency in `package.blood` for `v0.0.26`'s undeclared-dep check (`#8925`), verified `blood rewrite --to 0.0.26 --from 0.0.25` required no source migrations, bumped `BLOOD_VERSION` to `0.0.26` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
+  - `blood check`, `blood test` (`44 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.

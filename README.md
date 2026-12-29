@@ -37,7 +37,7 @@ Each release archive (`bmux-v<ver>-<target>.tar.gz`, published with `SHA256SUMS.
 
 ### Build from Source
 
-- **Blood toolchain:** `v0.0.25+` (`blood --version`)
+- **Blood toolchain:** `v0.0.26+` (`blood --version`)
 - **Platform:** Linux `x86_64` or `arm64` (Clang 16+, glibc 2.27+)
 
 ```sh
