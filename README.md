@@ -21,23 +21,19 @@ An **agent-aware, client-server terminal multiplexer** written in [Blood](https:
 
 ### Pre-built Binaries (Linux `x86_64` & `arm64`)
 
-Download the latest release archive from [GitHub Releases](https://github.com/qapquiz/bmux/releases/latest) (verified with `SHA256SUMS.txt`):
+Install the latest release into `~/.local/bin` (SHA-256 verified):
 
 ```sh
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64)  TARGET="linux-x86_64" ;;
-  aarch64) TARGET="linux-arm64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
-esac
-
-VER="v0.1.5"
-curl -fsSLO "https://github.com/qapquiz/bmux/releases/download/${VER}/bmux-${VER}-${TARGET}.tar.gz"
-tar -xzf "bmux-${VER}-${TARGET}.tar.gz"
-install -m 755 "bmux-${VER}-${TARGET}/bmux" ~/.local/bin/bmux
+curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh
 ```
 
-Each release tarball includes the `bmux` binary, `README.md`, and the bundled agent skill at `skills/bmux/SKILL.md`.
+Customize with flags (`--version v0.1.5`, `--dir /usr/local/bin`) or environment variables (`BMUX_VERSION`, `BMUX_INSTALL_DIR`, `BMUX_REPO`), for example:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh -s -- --version v0.1.5 --dir /usr/local/bin
+```
+
+Each release archive (`bmux-v<ver>-<target>.tar.gz`, published with `SHA256SUMS.txt` on [GitHub Releases](https://github.com/qapquiz/bmux/releases)) includes the `bmux` binary, `README.md`, and the bundled agent skill at `skills/bmux/SKILL.md`.
 
 ### Build from Source
 
