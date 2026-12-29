@@ -513,6 +513,50 @@ pub fn ThemePalette.dracula() -> ThemePalette {
     }
 }
 
+/// Dark obsidian & crimson theme with `#C7313A` as the primary accent.
+pub fn ThemePalette.crimson() -> ThemePalette {
+    ThemePalette {
+        is_light: false,
+        sidebar_bg: terminal.rgb(25u8, 20u8, 23u8),             // #191417
+        sidebar_header_bg: terminal.rgb(33u8, 26u8, 30u8),      // #211a1e
+        sidebar_active_ws_bg: terminal.rgb(52u8, 31u8, 38u8),   // #341f26
+        sidebar_active_pane_bg: terminal.rgb(42u8, 29u8, 34u8), // #2a1d22
+        sidebar_sep_bg: terminal.rgb(19u8, 16u8, 19u8),         // #131013
+        border_fg: terminal.rgb(69u8, 49u8, 57u8),              // #453139
+        divider_fg: terminal.rgb(69u8, 49u8, 57u8),             // #453139
+        fg: terminal.rgb(245u8, 236u8, 239u8),                  // #f5ecef
+        fg_dim: terminal.rgb(174u8, 154u8, 162u8),              // #ae9aa2
+        accent: terminal.rgb(199u8, 49u8, 58u8),                // #c7313a
+        pane_hdr_bg: terminal.rgb(28u8, 22u8, 25u8),            // #1c1619
+        pane_hdr_active_bg: terminal.rgb(52u8, 31u8, 38u8),     // #341f26
+        pane_hdr_fg: terminal.rgb(245u8, 236u8, 239u8),         // #f5ecef
+        pane_hdr_dim_fg: terminal.rgb(174u8, 154u8, 162u8),     // #ae9aa2
+        pane_hdr_blocked_bg: terminal.rgb(62u8, 46u8, 22u8),    // #3e2e16
+        pane_hdr_error_bg: terminal.rgb(74u8, 28u8, 36u8),      // #4a1c24
+        pane_hdr_copy_bg: terminal.rgb(22u8, 82u8, 90u8),       // #16525a
+        pane_hdr_copy_fg: terminal.rgb(236u8, 250u8, 251u8),    // #ecfafb
+        pane_hdr_copy_badge_fg: terminal.rgb(242u8, 180u8, 65u8), // #f2b441
+        state_blocked: terminal.rgb(242u8, 180u8, 65u8),        // #f2b441
+        state_error: terminal.rgb(255u8, 107u8, 122u8),         // #ff6b7a
+        state_working: terminal.rgb(88u8, 199u8, 206u8),        // #58c7ce
+        state_done: terminal.rgb(99u8, 201u8, 145u8),           // #63c991
+        state_idle: terminal.rgb(122u8, 102u8, 110u8),          // #7a666e
+        selection_fg: terminal.rgb(250u8, 245u8, 245u8),        // #faf5f5
+        selection_bg: terminal.rgb(120u8, 36u8, 45u8),          // #78242d
+        copy_cursor_fg: terminal.rgb(20u8, 15u8, 18u8),         // #140f12
+        copy_cursor_bg: terminal.rgb(242u8, 180u8, 65u8),       // #f2b441
+        copy_badge_bg: terminal.rgb(22u8, 123u8, 128u8),        // #167b80
+        copy_sel_badge_bg: terminal.rgb(184u8, 107u8, 20u8),    // #b86b14
+        status_bg: terminal.rgb(16u8, 13u8, 16u8),              // #100d10
+        status_fg: terminal.rgb(174u8, 154u8, 162u8),           // #ae9aa2
+        status_hi_fg: terminal.rgb(245u8, 236u8, 239u8),        // #f5ecef
+        status_session_bg: terminal.rgb(38u8, 24u8, 29u8),      // #26181d
+        badge_ink_fg: terminal.rgb(250u8, 245u8, 245u8),        // #faf5f5
+        rename_badge_bg: terminal.rgb(163u8, 74u8, 40u8),       // #a34a28
+        flash_fg: terminal.rgb(99u8, 201u8, 145u8),             // #63c991
+    }
+}
+
 /// Ordered list of built-in preset names (used for `bmux theme list` and `Ctrl+b T` cycling).
 pub fn builtin_theme_names() -> Vec<str> {
     [
@@ -525,6 +569,7 @@ pub fn builtin_theme_names() -> Vec<str> {
         "gruvbox-dark",
         "nord",
         "dracula",
+        "crimson",
     ]
 }
 
@@ -540,6 +585,7 @@ pub fn ThemePalette.by_name(raw_name: str) -> Option<ThemePalette> {
         "gruvbox-dark" | "gruvbox_dark" | "gruvbox" => .Some(ThemePalette.gruvbox_dark())
         "nord" => .Some(ThemePalette.nord())
         "dracula" => .Some(ThemePalette.dracula())
+        "crimson" | "blood" => .Some(ThemePalette.crimson())
         _ => .None
     }
 }

@@ -17,7 +17,7 @@ test "parse_theme_color handles hex, shorthand, default, ansi, palette, and name
 
 test "builtin theme presets resolve and cycle cleanly" {
     let names = builtin_theme_names()
-    assert names.len() == 9u64
+    assert names.len() == 10u64
     let i: u64 = 0u64
     while i < names.len() {
         assert ThemePalette.by_name(names[i]) is .Some(_)
@@ -25,15 +25,20 @@ test "builtin theme presets resolve and cycle cleanly" {
     }
     assert ThemePalette.by_name("Tokyo-Night") == .Some(ThemePalette.tokyo_night())
     assert ThemePalette.by_name("catppuccin_latte") == .Some(ThemePalette.catppuccin_latte())
+    assert ThemePalette.by_name("crimson") == .Some(ThemePalette.crimson())
+    assert ThemePalette.by_name("blood") == .Some(ThemePalette.crimson())
+    assert ThemePalette.crimson().accent == terminal.rgb(0xC7u8, 0x31u8, 0x3Au8)
     assert ThemePalette.by_name("nonexistent") is .None
 
     let light_p = ThemePalette.light()
     assert light_p.is_light
     assert !ThemePalette.dark().is_light
+    assert !ThemePalette.crimson().is_light
     assert ThemePalette.catppuccin_latte().is_light
 
     assert next_builtin_theme("dark") == "light"
-    assert next_builtin_theme("dracula") == "dark"
+    assert next_builtin_theme("dracula") == "crimson"
+    assert next_builtin_theme("crimson") == "dark"
 
     // Default dark and light presets match demo.html tokens.
     let dark_p = ThemePalette.dark()

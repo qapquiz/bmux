@@ -13,7 +13,7 @@ An **agent-aware, client-server terminal multiplexer** written in [Blood](https:
 - **Client-server Unix-socket daemon:** Single-process `epoll` daemon over a `0600` Unix domain socket with same-UID `unix_peer` enforcement and multi-client viewport negotiation; sessions and panes survive client detach.
 - **Modern TUI & terminal protocol fidelity:** Left workspace/agent sidebar with live Unicode badges, braille spinner, and inline progress bars, binary split-pane VT compositor, per-pane Kitty keyboard protocol (`CSI u`, preserving `Ctrl+Enter` / `Shift+Enter` / `Alt+Enter`), xterm `modifyOtherKeys`, DECCKM, bracketed paste, focus reporting, and child mouse/alt-screen forwarding for full-screen TUIs (Claude Code, `vim`/`nvim`, `htop`, `less`).
 - **Copy mode, pane-aware selection & clipboard:** Visible amber copy-mode cursor with keyboard visual selection across scrollback and search (`Ctrl+b [`), pane-clamped drag/double/triple-click selection, child `OSC 52` / Kitty `OSC 5522` clipboard passthrough, automatic `tmux`/`screen` DCS wrapping, and detached local clipboard sync (`wl-copy`, `xclip`, `xsel`, `pbcopy`, or custom `clipboard_cmd`).
-- **Themes & live light/dark sync:** 9 built-in presets + `auto` (`OSC 11` / `DEC 2031` live appearance tracking and child pane color-scheme propagation), custom theme files, live reload (`Ctrl+b r`), and live preset cycling (`Ctrl+b T`).
+- **Themes & live light/dark sync:** 10 built-in presets + `auto` (`OSC 11` / `DEC 2031` live appearance tracking and child pane color-scheme propagation), custom theme files, live reload (`Ctrl+b r`), and live preset cycling (`Ctrl+b T`).
 - **Agent-ready CLI & JSON control plane:** Every spawned pane receives `BMUX_SOCKET`, `BMUX_SESSION`, and `BMUX_PANE`. Agents can inspect and orchestrate sibling panes via `--json` commands including blocking `bmux wait`.
 - **Zero external C sources:** Uses pure-Blood POSIX PTY and syscall bindings (`pty_posix.blood`).
 
@@ -191,7 +191,7 @@ copy_cursor_bg = "#facc15"
 ```
 
 **Built-in themes** (`bmux theme list`, cycle live with `Ctrl+b T`, reload config live with `Ctrl+b r`):
-`dark`, `light`, `ansi` (inherits your terminal emulator's palette), `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `dracula`, and `auto` (live-tracks terminal light/dark changes via `OSC 11` / `DEC 2031` and forwards color-scheme reports to child panes).
+`dark`, `light`, `ansi` (inherits your terminal emulator's palette), `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `dracula`, `crimson` (alias `blood`, `#C7313A` accent), and `auto` (live-tracks terminal light/dark changes via `OSC 11` / `DEC 2031` and forwards color-scheme reports to child panes).
 
 Custom themes can also be placed at `~/.config/bmux/themes/<name>.toml` with an optional `base = "<preset>"`, `light = true|false`, and any color token overrides.
 
