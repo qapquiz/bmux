@@ -82,6 +82,9 @@ pub struct WirePaneFrame {
     pub cursor_visible: bool,
     pub cursor_row: u64,
     pub cursor_col: u64,
+    /// DECSCUSR cursor shape (`0` = default, `1` = block blink, `2` = block,
+    /// `3` = underline blink, `4` = underline, `5` = bar blink, `6` = bar).
+    pub cursor_shape: u8 = 0u8,
     pub scrollback_len: u64,
     pub scroll_offset: u64,
     pub mouse_tracking: u8 = 0u8,

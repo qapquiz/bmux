@@ -518,10 +518,21 @@ priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     }
 }
 
+/// Encodes a `vt.CursorShape` + `blink` flag into its DECSCUSR numeric code (`1..=6`).
+pub fn encode_vt_cursor_shape(shape: vt.CursorShape, blink: bool) -> u8 {
+    match shape {
+        .Block => if blink { 1u8 } else { 2u8 }
+        .Underline => if blink { 3u8 } else { 4u8 }
+        .Bar => if blink { 5u8 } else { 6u8 }
+    }
+}
+
 priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
     let snap = pane.term.snapshot()
     pane.term.clear_dirty()
 
+    let cur = pane.term.cursor()
+    let cursor_shape = encode_vt_cursor_shape(cur.shape, cur.blink)
     let (cursor_visible, cursor_row, cursor_col) = if snap.cursor is .Visible { row, col, .. } {
         (true, row, col)
     } else {
@@ -568,6 +579,7 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
         cursor_visible,
         cursor_row,
         cursor_col,
+        cursor_shape,
         scrollback_len: snap.scroll.scrollback_len,
         scroll_offset: snap.scroll.viewport_offset,
         mouse_tracking,

@@ -197,6 +197,7 @@ WirePaneFrame {
     cursor_visible: bool,
     cursor_row: u64,              // 0-based inside inner terminal viewport
     cursor_col: u64,              // 0-based inside inner terminal viewport
+    cursor_shape: u8,             // DECSCUSR 0=Default, 1=BlockBlink, 2=Block, 3=UnderlineBlink, 4=Underline, 5=BarBlink, 6=Bar
     scrollback_len: u64,
     scroll_offset: u64,           // 0 = live bottom; >0 = lines scrolled into history
     mouse_tracking: u8,           // 0=None, 1=X10, 2=Normal, 3=Button, 4=Any

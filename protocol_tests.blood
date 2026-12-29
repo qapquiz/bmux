@@ -122,3 +122,11 @@ test "parse_cli_args parses bridge subcommand with session and socket flags in a
     let a3: [str; 2] = ["bridge", "--help"]
     assert parse_cli_args(a3).show_help
 }
+
+test "DECSCUSR cursor shapes encode from vt.Terminal" {
+    let term = vt.Terminal.new(10u64, 40u64)
+    for code in 1u8..=6u8 {
+        term.feed_str("\x1b[$code q")
+        assert encode_vt_cursor_shape(term.cursor().shape, term.cursor().blink) == code
+    }
+}

@@ -471,3 +471,46 @@ test "compositor renders zoom indicators in pane header, sidebar, and status bar
     assert st.contains("ZOOM +1")
     assert st.contains("^b z unzoom")
 }
+
+test "desired_cursor_shape tracks active pane DECSCUSR and resets in copy/rename modes" {
+    let p1 = test_wire_pane(1u64, Rect.new(27u16, 0u16, 36u16, 19u16))
+    p1.cursor_shape = 6u8
+    let p2 = test_wire_pane(2u64, Rect.new(64u16, 0u16, 36u16, 19u16))
+    p2.cursor_shape = 4u8
+
+    let frame = RenderFrame {
+        seq: 1u64,
+        cols: 100u16,
+        rows: 20u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: SessionSnapshot {
+            session_name: "dev",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .None,
+            outer_osc7501: "",
+            workspaces: [],
+            panes: [],
+        },
+        dividers: [],
+        panes: [move p1, move p2],
+    }
+
+    let router = KeyRouter.with_prefix(98u8)
+    assert desired_cursor_shape(frame, router) == .Bar
+
+    frame.session.active_pane = .Some(2u64)
+    assert desired_cursor_shape(frame, router) == .Underline
+
+    router.copy_mode = true
+    assert desired_cursor_shape(frame, router) == .Default
+    router.copy_mode = false
+    router.rename_active = true
+    assert desired_cursor_shape(frame, router) == .Default
+    router.rename_active = false
+
+    frame.session.active_pane = .None
+    assert desired_cursor_shape(frame, router) == .Default
+}

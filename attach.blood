@@ -56,6 +56,27 @@ priv fn frame_has_working_pane(f: RenderFrame) -> bool {
     false
 }
 
+/// Computes the DECSCUSR cursor shape to apply to the outer host terminal for `frame`.
+/// Resets to `.Default` while `bmux` owns input (copy/search or rename mode) or when no active pane is visible.
+pub fn desired_cursor_shape(frame: RenderFrame, router: KeyRouter) -> terminal.CursorShape {
+    if router.copy_mode || router.rename_active { return .Default }
+    let .Some(ap) = frame.session.active_pane else { return .Default }
+    for p in frame.panes {
+        if p.pane_id == ap {
+            return match p.cursor_shape {
+                1u8 => .BlockBlink
+                2u8 => .Block
+                3u8 => .UnderlineBlink
+                4u8 => .Underline
+                5u8 => .BarBlink
+                6u8 => .Bar
+                _ => .Default
+            }
+        }
+    }
+    .Default
+}
+
 priv fn sync_color_scheme(
     sock_fd: i32,
     palette: ThemePalette,
@@ -145,6 +166,7 @@ pub fn run_attach(
     let copy_cursor: Option<CopyCursor> = .None
     let last_outer_osc = ""
     let last_outer_title = ""
+    let last_cursor_shape: terminal.CursorShape = .Default
     let flash_msg = ""
     let flash_until_ns: u64 = 0u64
     let rev: u64 = 0u64
@@ -583,6 +605,11 @@ pub fn run_attach(
             rev += 1u64
             let nbytes = screen.present(rev)
             let _ = host.show(mut screen, nbytes)
+            let want_cursor_shape = desired_cursor_shape(f, router)
+            if want_cursor_shape != last_cursor_shape {
+                let _ = host.set_cursor_shape(want_cursor_shape)
+                last_cursor_shape = want_cursor_shape
+            }
             needs_redraw = false
         } else if running && screen.modes.want != 0u8 {
             // Flush negotiated host modes (e.g. Kitty keyboard push after CSI ? 0 u reply) immediately.
@@ -590,7 +617,8 @@ pub fn run_attach(
         }
     }
 
-    // Clear forwarded outer OSC 7501 status and restore outer window title before closing.
+    // Clear forwarded outer OSC 7501 status and restore outer window title before closing
+    // (`host.close()` restores DECSCUSR via `ExitCleanup`).
     if !last_outer_osc.is_empty() {
         let _ = host.write(b"\x1b]7501;state=clear\x1b\\")
     }
