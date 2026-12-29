@@ -28,7 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]")
     write_out_line("  ls")
     write_out_line("  ws new|ls|focus|rename|close ...")
-    write_out_line("  pane new|split|ls|focus|resize|close ...")
+    write_out_line("  pane new|split|ls|focus|resize|zoom|close ...")
     write_out_line("  send [--pane ID] [--enter] <text>")
     write_out_line("  read [--pane ID] [--lines N] [--scrollback]")
     write_out_line("  status [--pane ID] | status set [--pane ID] --state S [--kind K] [--progress N] [--app A] [--msg M] [--id ID]")
@@ -99,6 +99,11 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             }
             0u8
         }
+        .Zoomed { ws_id, pane_id, zoomed } => {
+            let verb = if zoomed { "zoomed" } else { "unzoomed" }
+            write_out_line("$verb pane $pane_id (workspace $ws_id)")
+            0u8
+        }
         .Frame(f) => {
             write_out_line("frame ${f.seq} (${f.cols}x${f.rows}, ${f.panes.len()} panes)")
             0u8
@@ -107,7 +112,11 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             write_out_line("session: ${snap.session_name} (pid ${snap.pid})")
             for ws in snap.workspaces {
                 let star = if snap.active_ws == .Some(ws.id) { "*" } else { " " }
-                write_out_line("  $star ws ${ws.id}: ${ws.name}")
+                let z_txt = match ws.zoomed_pane {
+                    .Some(zp) => " [zoomed: p$zp]"
+                    .None => ""
+                }
+                write_out_line("  $star ws ${ws.id}: ${ws.name}${z_txt}")
                 for p in snap.panes {
                     if p.workspace_id != ws.id { continue }
                     let pstar = if snap.active_pane == .Some(p.id) { ">" } else { " " }
@@ -285,7 +294,7 @@ pub fn run_cli(
 
     if cmd == "pane" {
         if pos.len() < 2u64 {
-            return fail_msg("pane requires a subcommand: new|split|ls|focus|resize|close", as_json)
+            return fail_msg("pane requires a subcommand: new|split|ls|focus|resize|zoom|close", as_json)
         }
         let sub = pos[1].clone()
         if sub == "split" || sub == "new" {
@@ -296,6 +305,8 @@ pub fn run_cli(
             if pos.len() < 3u64 { return fail_msg("pane focus requires <pane_id>", as_json) }
             let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
             return run_ipc(sock_path, .FocusPane { pane_id }, as_json)
+        } else if sub == "zoom" {
+            return run_pane_zoom(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "close" {
             if pos.len() < 3u64 { return fail_msg("pane close requires <pane_id>", as_json) }
             let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
@@ -409,6 +420,27 @@ priv fn run_pane_split(
         i += 1u64
     }
     run_ipc(sock_path, .SplitPane { target_pane, axis, command, cwd, cols, rows }, as_json)
+}
+
+priv fn run_pane_zoom(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let pane_id: Option<u64> = .None
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+            pane_id = parse_u64_opt(args[i + 1u64])
+            i += 1u64
+        } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
+            pane_id = .Some(pid)
+        }
+        i += 1u64
+    }
+    run_ipc(sock_path, .ToggleZoomPane { pane_id }, as_json)
 }
 
 priv fn run_send(

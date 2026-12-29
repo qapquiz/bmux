@@ -7,6 +7,21 @@ pub struct WorkspaceMeta {
     pub name: str,
     pub layout: LayoutTree,
     pub active_pane: Option<u64>,
+    pub zoomed_pane: Option<u64>,
+}
+
+/// Computes effective pane placements and dividers for `ws`, collapsing to the zoomed
+/// pane across the full `area` when zoomed.
+pub fn WorkspaceMeta.compute_layout(ws: WorkspaceMeta, area: Rect) -> LayoutResult {
+    if ws.zoomed_pane is .Some(zpid) && ws.layout.contains(zpid) {
+        let panes: Vec<PanePlacement> = if area.w > 0u16 && area.h > 0u16 {
+            [PanePlacement { pane_id: zpid, rect: area }]
+        } else {
+            []
+        }
+        return LayoutResult { panes, dividers: [] }
+    }
+    ws.layout.compute(area)
 }
 
 @derive(Eq, Show)
@@ -67,6 +82,7 @@ pub fn SessionModel.create_workspace(
         name: ws_name,
         layout: LayoutTree.single(pane_id),
         active_pane: .Some(pane_id),
+        zoomed_pane: .None,
     })
     m.panes.push(PaneMeta {
         id: pane_id,
@@ -127,6 +143,7 @@ pub fn SessionModel.split_pane(
     if !m.workspaces[ws_idx].layout.split(target_pane, pane_id, axis) {
         return .None
     }
+    m.workspaces[ws_idx].zoomed_pane = .None
     m.workspaces[ws_idx].active_pane = .Some(pane_id)
     m.active_ws = .Some(ws_id)
     m.panes.push(PaneMeta {
@@ -147,6 +164,9 @@ pub fn SessionModel.focus_pane(mut m: SessionModel, pane_id: u64) -> bool {
     let .Some(ws_idx) = m.find_ws_index(ws_id) else { return false }
     m.active_ws = .Some(ws_id)
     m.workspaces[ws_idx].active_pane = .Some(pane_id)
+    if m.workspaces[ws_idx].zoomed_pane is .Some(zpid) && zpid != pane_id {
+        m.workspaces[ws_idx].zoomed_pane = .None
+    }
     true
 }
 
@@ -156,6 +176,9 @@ pub fn SessionModel.focus_direction(mut m: SessionModel, area: Rect, dir: FocusD
     let res = m.workspaces[ws_idx].layout.compute(area)
     let next_id = focus_in_direction(res.panes.view_of(), cur_pane, dir)?
     m.workspaces[ws_idx].active_pane = .Some(next_id)
+    if m.workspaces[ws_idx].zoomed_pane is .Some(zpid) && zpid != next_id {
+        m.workspaces[ws_idx].zoomed_pane = .None
+    }
     .Some(next_id)
 }
 
@@ -163,7 +186,32 @@ pub fn SessionModel.resize_pane(mut m: SessionModel, pane_id: u64, axis: SplitAx
     let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
     let ws_id = m.panes[p_idx].workspace_id
     let .Some(ws_idx) = m.find_ws_index(ws_id) else { return false }
-    m.workspaces[ws_idx].layout.resize(pane_id, axis, delta_permille)
+    if m.workspaces[ws_idx].layout.resize(pane_id, axis, delta_permille) {
+        m.workspaces[ws_idx].zoomed_pane = .None
+        return true
+    }
+    false
+}
+
+/// Toggles zoom on `pane_id` within its workspace.
+/// Returns `Some((ws_id, zoomed))` on success, or `None` if `pane_id` does not exist.
+/// Zooming a workspace with only a single pane is a no-op (`zoomed == false`).
+pub fn SessionModel.toggle_zoom_pane(mut m: SessionModel, pane_id: u64) -> Option<(u64, bool)> {
+    let .Some(p_idx) = m.find_pane_index(pane_id) else { return .None }
+    let ws_id = m.panes[p_idx].workspace_id
+    let .Some(ws_idx) = m.find_ws_index(ws_id) else { return .None }
+    m.active_ws = .Some(ws_id)
+    m.workspaces[ws_idx].active_pane = .Some(pane_id)
+    if m.workspaces[ws_idx].zoomed_pane == .Some(pane_id) {
+        m.workspaces[ws_idx].zoomed_pane = .None
+        return .Some((ws_id, false))
+    }
+    if m.workspaces[ws_idx].layout.pane_ids().len() <= 1u64 {
+        m.workspaces[ws_idx].zoomed_pane = .None
+        return .Some((ws_id, false))
+    }
+    m.workspaces[ws_idx].zoomed_pane = .Some(pane_id)
+    .Some((ws_id, true))
 }
 
 priv fn SessionModel.remove_workspace_at(mut m: SessionModel, ws_idx: u64, ws_id: u64) {
@@ -188,6 +236,11 @@ pub fn SessionModel.close_pane(mut m: SessionModel, pane_id: u64) -> bool {
         .Some(fallback) => {
             if m.workspaces[ws_idx].active_pane == .Some(pane_id) {
                 m.workspaces[ws_idx].active_pane = .Some(fallback)
+            }
+            if m.workspaces[ws_idx].zoomed_pane == .Some(pane_id)
+                || m.workspaces[ws_idx].layout.pane_ids().len() <= 1u64
+            {
+                m.workspaces[ws_idx].zoomed_pane = .None
             }
         }
         .None => m.remove_workspace_at(ws_idx, ws_id)

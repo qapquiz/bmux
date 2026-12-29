@@ -87,6 +87,31 @@ priv fn find_pane_view(panes: [PaneView], pane_id: u64) -> Option<u64> {
     .None
 }
 
+priv fn active_ws_zoom_info(snap: SessionSnapshot) -> (Option<u64>, u64) {
+    let .Some(ws_id) = snap.active_ws else { return (.None, 0u64) }
+    for ws in snap.workspaces {
+        if ws.id == ws_id {
+            if ws.zoomed_pane is .Some(zpid) {
+                let hidden: u64 = if ws.pane_ids.len() > 1u64 { ws.pane_ids.len() - 1u64 } else { 0u64 }
+                return (.Some(zpid), hidden)
+            }
+            return (.None, 0u64)
+        }
+    }
+    (.None, 0u64)
+}
+
+priv fn is_pane_zoomed(snap: SessionSnapshot, pane_id: u64) -> bool {
+    for ws in snap.workspaces {
+        if ws.zoomed_pane == .Some(pane_id) { return true }
+    }
+    false
+}
+
+priv fn zoom_pill_label(hidden_panes: u64) -> str {
+    if hidden_panes > 0u64 { " ZOOM +$hidden_panes " } else { " ZOOM " }
+}
+
 /// One visual row in the left sidebar, shared between `render_sidebar` and `hit_sidebar`.
 @derive(Copy, Eq, Show)
 pub enum SidebarRow {
@@ -97,8 +122,6 @@ pub enum SidebarRow {
     PaneTitle(u64),
     PaneMsg(u64),
     PaneProgress(u64, u8),
-    FooterSep,
-    FooterLine(u8),
 }
 
 /// Computes the exact ordered row layout of the left sidebar for height `main_h`,
@@ -133,15 +156,6 @@ pub fn build_sidebar_rows(frame: RenderFrame, main_h: u64) -> Vec<SidebarRow> {
         }
     }
 
-    if main_h >= rows.len() + 4u64 {
-        for _ in rows.len()..(main_h - 3u64) {
-            rows.push(.Blank)
-        }
-        rows.push(.FooterSep)
-        rows.push(.FooterLine(0u8))
-        rows.push(.FooterLine(1u8))
-    }
-
     rows
 }
 
@@ -171,31 +185,7 @@ priv fn draw_pane_card_bg(
     bg
 }
 
-priv fn put_footer_pair(
-    mut grid: terminal.Grid,
-    row: u64,
-    sb_w: u64,
-    left: (str, str),
-    right: (str, str),
-    theme: ThemePalette,
-) {
-    if sb_w <= 2u64 { return }
-    let (k1, l1) = left
-    let (k2, l2) = right
-    let key_st = terminal.style_fg_bg(theme.fg_dim, theme.sidebar_bg)
-    let lbl_st = terminal.style_fg_bg(theme.state_idle, theme.sidebar_bg)
-    let full = "$k1 $l1 · $k2 $l2"
-    if std.text.str_width(full) <= sb_w - 1u64 {
-        let col = terminal.put_str_clipped(mut grid, 1u64, row, sb_w - 1u64, k1, key_st)
-        col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, " $l1 · ", lbl_st)
-        col = terminal.put_str_clipped(mut grid, col, row, sb_w - col, k2, key_st)
-        let _ = terminal.put_str_clipped(mut grid, col, row, sb_w - col, " $l2", lbl_st)
-        return
-    }
-    let _ = terminal.put_str_fit(mut grid, 1u64, row, sb_w - 1u64, full, lbl_st, .Right)
-}
-
-priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
+priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
     let sb_w = frame.sidebar_width.to_u64()
     if sb_w == 0u64 || frame.rows < 2u16 { return }
     let main_h = (frame.rows - 1u16).to_u64()
@@ -208,7 +198,6 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
     let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
     let rows = build_sidebar_rows(frame, main_h)
     let sep_st = terminal.style_fg_bg(theme.border_fg, theme.sidebar_bg)
-    let pfx = std.text.ascii_lower_str(prefix_label(prefix_key))
     for row in 0u64..rows.len() {
         match rows[row] {
             .Header => {
@@ -232,7 +221,7 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                     }
                 }
             }
-            .HeaderSep | .FooterSep => terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
+            .HeaderSep => terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
             .Blank => ()
             .Workspace(ws_index) => {
                 let ws = frame.session.workspaces[ws_index]
@@ -257,13 +246,18 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                 let count_txt = "${ws_panes}p"
                 let count_w = std.text.str_width(count_txt)
                 let show_dot = !is_ws_active && (has_blocked || has_error)
-                let right_w = count_w + (if show_dot { 2u64 } else { 0u64 })
+                let show_zoom = ws.zoomed_pane is .Some(_)
+                let right_w = count_w + (if show_dot { 2u64 } else { 0u64 }) + (if show_zoom { 2u64 } else { 0u64 })
                 let has_right = sb_w > right_w + 6u64
                 if has_right {
                     let rx = sb_w - 1u64 - right_w
                     if show_dot {
                         let dot_fg = if has_blocked { theme.state_blocked } else { theme.state_error }
                         terminal.put_grapheme(mut grid, rx, row, "◆", terminal.style_full(dot_fg, ws_bg, bold))
+                        rx += 2u64
+                    }
+                    if show_zoom {
+                        terminal.put_grapheme(mut grid, rx, row, "Z", terminal.style_full(legible_fg(theme.accent, ws_bg, theme.fg), ws_bg, bold))
                     }
                     let _ = terminal.put_str_clipped(mut grid, sb_w - 1u64 - count_w, row, count_w, count_txt, dim_st)
                 }
@@ -297,8 +291,12 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                     let name_st = terminal.style_full(name_fg, p_bg, terminal.Attr { bits: if is_p_active { ui.tokens.ATTR_BOLD } else { 0u16 } })
                     let id_st = terminal.style_fg_bg(legible_fg(theme.state_idle, p_bg, theme.badge_ink_fg), p_bg)
                     if left_end > 2u64 + id_w {
-                        let _ = terminal.put_str_clipped(mut grid, 2u64, row, id_w, id_txt, id_st)
-                        let _ = terminal.put_str_fit(mut grid, 2u64 + id_w, row, left_end - 2u64 - id_w, name, name_st, .Right)
+                        let cur_x = terminal.put_str_clipped(mut grid, 2u64, row, id_w, id_txt, id_st)
+                        if is_pane_zoomed(frame.session, p.id) && left_end > cur_x + 2u64 {
+                            let z_st = terminal.style_full(legible_fg(theme.accent, p_bg, theme.fg), p_bg, bold)
+                            cur_x = terminal.put_str_clipped(mut grid, cur_x, row, 2u64, "Z ", z_st)
+                        }
+                        let _ = terminal.put_str_fit(mut grid, cur_x, row, left_end - cur_x, name, name_st, .Right)
                     } else {
                         let _ = terminal.put_str_fit(mut grid, 2u64, row, left_end - 2u64, "$id_txt$name", name_st, .Right)
                     }
@@ -337,13 +335,6 @@ priv fn render_sidebar(frame: RenderFrame, prefix_key: u8, theme: ThemePalette, 
                     } else {
                         let _ = terminal.put_str_fit(mut grid, 2u64, row, avail, "$pct%", pct_st, .Right)
                     }
-                }
-            }
-            .FooterLine(line_idx) => {
-                if line_idx == 0u8 {
-                    put_footer_pair(mut grid, row, sb_w, ("Alt+n", "attn"), ("$pfx %/\"", "split"), theme)
-                } else {
-                    put_footer_pair(mut grid, row, sb_w, ("$pfx [", "copy"), ("$pfx T", "theme"), theme)
                 }
             }
         }
@@ -449,6 +440,8 @@ priv fn render_pane(
     pane: WirePaneFrame,
     pane_meta_opt: Option<PaneView>,
     is_active: bool,
+    is_zoomed: bool,
+    hidden_panes: u64,
     spin_tick: u64,
     selection: Option<PaneSelection>,
     copy_cursor: Option<CopyCursor>,
@@ -515,7 +508,12 @@ priv fn render_pane(
         let bw = std.text.str_width(badge_txt)
         let has_badge = rw > bw + 4u64
         let badge_x = if has_badge { rx0 + rw - bw - 1u64 } else { rx0 + rw }
-        let left_end = if has_badge { badge_x - 1u64 } else if rw > 1u64 { rx0 + rw - 1u64 } else { rx0 + rw }
+        let z_pill = if is_zoomed { zoom_pill_label(hidden_panes) } else { "" }
+        let z_w = std.text.str_width(z_pill)
+        let right_anchor = if has_badge { badge_x - 1u64 } else if rw > 1u64 { rx0 + rw - 1u64 } else { rx0 + rw }
+        let has_zoom_pill = is_zoomed && right_anchor > rx0 + z_w + 5u64
+        let zoom_x = if has_zoom_pill { right_anchor - z_w } else { right_anchor }
+        let left_end = if has_zoom_pill { zoom_x - 1u64 } else { right_anchor }
 
         let col = rx0 + 1u64
         let dim_fg = legible_fg(if pane_copy is .Some(_) { theme.pane_hdr_copy_fg } else { theme.pane_hdr_dim_fg }, hdr_bg, hdr_fg)
@@ -545,6 +543,10 @@ priv fn render_pane(
         if !msg_txt.is_empty() && col + 4u64 <= left_end {
             let msg_st = terminal.style_full(dim_fg, hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_DIM })
             let _ = terminal.put_str_fit(mut grid, col, ry, left_end - col, " — $msg_txt", msg_st, .Right)
+        }
+        if has_zoom_pill {
+            let z_st = terminal.style_full(theme.badge_ink_fg, theme.accent, bold)
+            let _ = terminal.put_str_clipped(mut grid, zoom_x, ry, z_w, z_pill, z_st)
         }
         if has_badge {
             let b_st = if pane_copy is .Some(cc) {
@@ -771,9 +773,14 @@ priv fn render_status_bar(
         put_seg(mut grid, mut col, y, w, " NORMAL ", terminal.style_full(theme.accent, theme.status_session_bg, bold))
     }
 
-    // 2. Session chip
+    // 2. Session chip (+ zoom pill when active workspace is zoomed)
+    let (zoomed_opt, hidden_panes) = active_ws_zoom_info(frame.session)
     put_seg(mut grid, mut col, y, w, " ", base_st)
     put_seg(mut grid, mut col, y, w, " bmux:${frame.session.session_name} ", terminal.style_full(fg_hi, theme.status_session_bg, bold))
+    if zoomed_opt is .Some(_) {
+        put_seg(mut grid, mut col, y, w, " ", base_st)
+        put_seg(mut grid, mut col, y, w, zoom_pill_label(hidden_panes), terminal.style_full(theme.badge_ink_fg, theme.accent, bold))
+    }
 
     // 3. Mode details / flash / icon-prefixed attention summary
     if router.rename_active {
@@ -811,15 +818,27 @@ priv fn render_status_bar(
         [("Enter", "confirm"), ("Esc", "cancel")]
     } else if router.copy_mode {
         [("hjkl", "move"), ("v/V", "sel"), ("y", "copy"), ("q", "exit"), ("/", "search"), ("0/$", "line")]
-    } else {
+    } else if zoomed_opt is .Some(_) {
         [
+            ("$pfx z", "unzoom"),
             ("Alt+n", "attn"),
             ("Alt+b", "sidebar"),
             ("$pfx [", "copy"),
             ("$pfx d", "detach"),
             ("Alt+1..9", "ws"),
-            ("$pfx ,", "rename"),
             ("$pfx T", "theme"),
+        ]
+    } else {
+        [
+            ("Alt+n", "attn"),
+            ("Alt+b", "sidebar"),
+            ("$pfx %/\"", "split"),
+            ("$pfx z", "zoom"),
+            ("$pfx [", "copy"),
+            ("$pfx d", "detach"),
+            ("Alt+1..9", "ws"),
+            ("$pfx T", "theme"),
+            ("$pfx ,", "rename"),
         ]
     }
     render_status_hints(mut grid, col, y, w, hints.view_of(), theme)
@@ -843,18 +862,20 @@ pub fn render_frame_into_grid(
     terminal.clear(mut grid)
     terminal.hide_cursor(mut grid)
 
-    render_sidebar(frame, router.prefix_key, theme, spin_tick, mut grid)
+    render_sidebar(frame, theme, spin_tick, mut grid)
     render_dividers(frame, theme, mut grid)
 
     // Draw each visible pane
+    let (zoomed_opt, hidden_panes) = active_ws_zoom_info(frame.session)
     for pi in 0u64..frame.panes.len() {
         let pid = frame.panes[pi].pane_id
         let is_active = frame.session.active_pane == .Some(pid)
+        let is_zoomed = zoomed_opt == .Some(pid)
         let meta_opt: Option<PaneView> = match find_pane_view(frame.session.panes.view_of(), pid) {
             .Some(idx) => .Some(frame.session.panes[idx].clone())
             .None => .None
         }
-        render_pane(frame.panes[pi], meta_opt, is_active, spin_tick, selection, copy_cursor, theme, mut grid)
+        render_pane(frame.panes[pi], meta_opt, is_active, is_zoomed, hidden_panes, spin_tick, selection, copy_cursor, theme, mut grid)
     }
 
     render_status_bar(frame, router, copy_cursor, flash_msg, spin_tick, theme, mut grid)

@@ -84,6 +84,7 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 | `Ctrl+b 1`..`9` | Switch to workspace 1–9 |
 | `Ctrl+b` + Arrow | Move pane focus directionally |
 | `Ctrl+b H` / `J` / `K` / `L` | Resize active split |
+| `Ctrl+b z` | Toggle zoom on active pane (auto-unzooms on split, close, resize, or focus change) |
 | `Ctrl+b [` | Enter copy / scrollback mode |
 | `Ctrl+b b` | Toggle sidebar |
 | `Ctrl+b a` | Jump to next attention pane |
@@ -142,6 +143,7 @@ bmux kill-server
 bmux pane split [PANE_ID] [-h|-v] [--cmd CMD] [--cwd DIR]
 bmux pane focus <PANE_ID>
 bmux pane resize <PANE_ID> <h|v> <DELTA_PERMILLE>
+bmux pane zoom [PANE_ID]
 bmux pane close <PANE_ID>
 
 # Agent I/O, inspection & orchestration
@@ -207,7 +209,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 40 unit & live PTY/VT tests
+blood test         # 43 unit & live PTY/VT tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

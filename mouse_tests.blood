@@ -69,7 +69,7 @@ test "mouse clicks focus sidebar workspaces, panes, and split panes" {
     let f = mouse_test_frame()
 
     // Row 0 = header, Row 1 = header sep, Row 2 = ws 1, Row 3 = pane 1, Row 4 = pane 1 msg,
-    // Row 5 = pane 2, Row 6 = workspace gap, Row 7 = ws 2, Row 8 = pane 3, Rows 18..20 = footer.
+    // Row 5 = pane 2, Row 6 = workspace gap, Row 7 = ws 2, Row 8 = pane 3, Rows 9..20 = empty sidebar.
     assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 0u32, 0u8, false, 50u64) == .Noop
     assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 1u32, 0u8, false, 75u64) == .Noop
     assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 2u32, 0u8, false, 100u64) == .FocusWorkspace(1u64)
@@ -309,4 +309,51 @@ test "copy-mode Vim word motions (w/e/b, W/E/B) and ^/$ non-blank jumps" {
     cc.row = 2u32
     cc.col = 17u32
     assert cc.jump(f, "word_next") == -1i64
+}
+
+test "zoomed frame avoids phantom divider drags and spans full stage for selection, wheel, and copy mode" {
+    let f = mouse_test_frame()
+    // Simulate pane 1 zoomed across full stage (x=27, w=73, h=21) with no dividers.
+    f.session.workspaces[0u64].zoomed_pane = .Some(1u64)
+    f.dividers = []
+    f.panes = [
+        WirePaneFrame {
+            pane_id: 1u64, rect: Rect.new(27u16, 0u16, 73u16, 21u16),
+            cursor_visible: true, cursor_row: 0u64, cursor_col: 0u64,
+            scrollback_len: 50u64, scroll_offset: 0u64, rows: [],
+        },
+    ]
+
+    let m = MouseRouter.new()
+    // Pressing at old divider x=63 focuses zoomed pane 1 and starts selection (not divider drag).
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 5u32, 0u8, false, 1_000_000_000u64) == .FocusPane(1u64)
+    assert !m.dragging
+    assert m.selecting
+
+    // Dragging across the right half (x=95) stays inside zoomed pane 1 (local col 68).
+    assert m.handle(f, terminal.MOUSE_DRAG, 0u8, 95u32, 6u32, 0u8, false, 1_050_000_000u64) == .SelectionChanged
+    assert m.handle(f, terminal.MOUSE_RELEASE, 0u8, 95u32, 6u32, 0u8, false, 1_100_000_000u64)
+        == .CopySelection(PaneSelection {
+            pane_id: 1u64, anchor_col: 36u32, anchor_row: 4u32, focus_col: 68u32, focus_row: 5u32, kind: 0u8,
+        })
+
+    // Wheel scroll on right half scrolls zoomed pane 1.
+    assert m.handle(f, terminal.MOUSE_SCROLL_UP, 0u8, 90u32, 5u32, 0u8, false, 1_200_000_000u64)
+        == .ScrollPane { pane_id: 1u64, delta: 3i64 }
+
+    // Clicking hidden sibling pane 2 in sidebar still emits FocusPane(2) so daemon auto-unzooms.
+    assert m.handle(f, terminal.MOUSE_PRESS, 0u8, 5u32, 5u32, 0u8, false, 1_300_000_000u64) == .FocusPane(2u64)
+
+    // Mid-drag divider guard clears dragging cleanly when dividers disappear (e.g. zoom toggled).
+    m.dragging = true
+    assert m.handle(f, terminal.MOUSE_DRAG, 0u8, 70u32, 5u32, 0u8, false, 1_400_000_000u64) == .Noop
+    assert !m.dragging
+
+    // Copy mode cursor spans the full zoomed inner width (73 cols -> max col 72).
+    let .Some(cc) = CopyCursor.enter_for_frame(f) else {
+        assert false
+        return
+    }
+    assert cc.move_by(f, 100i32, 0i32) == 0i64
+    assert cc.col == 72u32
 }

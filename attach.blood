@@ -406,6 +406,24 @@ pub fn run_attach(
                                     let _ = send_req_nonblock(sock_fd, .ResizePane { pane_id: pid, axis: split_axis_str(axis), delta_permille })
                                 }
                             }
+                            .ToggleZoom => {
+                                let single_pane = false
+                                if latest_frame is .Some(f) && f.session.active_ws is .Some(ws_id) {
+                                    for ws in f.session.workspaces {
+                                        if ws.id == ws_id {
+                                            single_pane = ws.pane_ids.len() <= 1u64
+                                            break
+                                        }
+                                    }
+                                }
+                                if single_pane {
+                                    flash_msg = "single pane (nothing to zoom)"
+                                    flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
+                                    needs_redraw = true
+                                } else {
+                                    let _ = send_req_nonblock(sock_fd, .ToggleZoomPane { pane_id: .None })
+                                }
+                            }
                             .NextAttention => {
                                 let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
                             }

@@ -137,10 +137,9 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert row6.contains("─")
     assert row6.contains("65%")
 
-    // Pinned sidebar footer (rows 16..18 on 20-row grid)
-    assert grid_row_text(grid, 16u64).contains("─")
-    assert grid_row_text(grid, 17u64).contains("Alt+n attn")
-    assert grid_row_text(grid, 18u64).contains("^b [ copy")
+    // Sidebar bottom stays clean (shortcut hints live solely in the status bar).
+    assert !grid_row_text(grid, 17u64).contains("Alt+n")
+    assert !grid_row_text(grid, 18u64).contains("^b [")
 
     let status_row = grid_row_text(grid, 19u64)
     assert status_row.contains("^B")
@@ -203,7 +202,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     assert terminal.cell_style(grid, 99u64, 19u64).bg == light.status_bg
 }
 
-test "sidebar renders background attention dot, spinner frames, badges, ellipsis truncation, and hides footer when tight" {
+test "sidebar renders background attention dot, spinner frames, badges, and ellipsis truncation" {
     let frame = RenderFrame {
         seq: 2u64,
         cols: 80u16,
@@ -275,15 +274,6 @@ test "sidebar renders background attention dot, spinner frames, badges, ellipsis
     assert r8.contains("✕ err")
     assert terminal.cell_style(grid, 2u64, 8u64).bg == dark.pane_hdr_error_bg
     assert grid_row_text(grid, 9u64).contains("◆ ask")
-
-    // With 10 content rows and main_h = 15 (15 >= 10 + 4), footer still fits at rows 12..14.
-    assert grid_row_text(grid, 13u64).contains("Alt+n attn")
-
-    // Shrink height to 13 (main_h = 12 < 10 + 4) -> footer is cleanly omitted.
-    frame.rows = 13u16
-    render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, mut grid)
-    assert !grid_row_text(grid, 10u64).contains("Alt+n")
-    assert !grid_row_text(grid, 11u64).contains("^b [")
 }
 
 test "compositor resolves box-drawing split intersections, pane header msg truncation, and progressive status hints" {
@@ -346,14 +336,16 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     assert hdr0.contains("○ p2 sh")
     assert hdr0.contains("· idle")
 
-    // Wide terminal (130 cols) shows NORMAL, ✓ all clear, and full right hints including ^b T theme.
-    frame.cols = 130u16
+    // Wide terminal (140 cols) shows NORMAL, ✓ all clear, and full right hints including split and theme.
+    frame.cols = 140u16
     render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
     let st_wide = grid_row_text(grid, 19u64)
     assert st_wide.contains("NORMAL")
     assert st_wide.contains("bmux:prod")
     assert st_wide.contains("✓ all clear")
     assert st_wide.contains("Alt+n attn")
+    assert st_wide.contains("^b %/\" split")
+    assert st_wide.contains("^b z zoom")
     assert st_wide.contains("^b d detach")
     assert st_wide.contains("^b T theme")
 
@@ -422,4 +414,60 @@ test "format_outer_title reflects active pane, session, and blocked/error attent
     snap.active_pane = .None
     snap.panes[0].status.state = .Idle
     assert format_outer_title(snap) == "bmux:dev"
+}
+
+test "compositor renders zoom indicators in pane header, sidebar, and status bar without dividers" {
+    let p1 = test_wire_pane(1u64, Rect.new(27u16, 0u16, 73u16, 19u16))
+    p1.rows = [WireRow { bg_spans: [], runs: [WireRun { start_col: 0u64, text: "zoomed full stage", fg: .Default, bg: .Default, attrs: 0u16 }] }]
+
+    let frame = RenderFrame {
+        seq: 4u64,
+        cols: 100u16,
+        rows: 20u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: SessionSnapshot {
+            session_name: "dev",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .None,
+            outer_osc7501: "",
+            workspaces: [WorkspaceView { id: 1u64, name: "agents", active_pane: .Some(1u64), zoomed_pane: .Some(1u64), pane_ids: [1u64, 2u64] }],
+            panes: [
+                test_pane_view(1u64, 1u64, "claude", .Working, "", .None, "", false),
+                test_pane_view(2u64, 1u64, "sh", .Idle, "", .None, "", false),
+            ],
+        },
+        dividers: [],
+        panes: [move p1],
+    }
+
+    let dark = ThemePalette.dark()
+    let grid = terminal.new_grid(100u64, 20u64)
+    let router = KeyRouter.with_prefix(98u8)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+
+    // Zoomed pane header displays ZOOM +1 pill alongside status badge.
+    let row0 = grid_row_text(grid, 0u64)
+    assert row0.contains("● p1 claude")
+    assert row0.contains("ZOOM +1")
+    assert row0.contains("⠋ run")
+
+    // Zoomed content renders cleanly with no split divider at old midpoint x=63.
+    let row1 = grid_row_text(grid, 1u64)
+    assert row1.contains("zoomed full stage")
+    assert terminal.cell_text(grid, 63u64, 1u64) != "│"
+
+    // Sidebar workspace and pane rows display Z markers.
+    let ws_row = grid_row_text(grid, 2u64)
+    assert ws_row.contains("▾ 1 agents")
+    assert ws_row.contains("Z 2p")
+    let p1_row = grid_row_text(grid, 3u64)
+    assert p1_row.contains("p1 Z claude")
+
+    // Status bar shows ZOOM +1 pill and ^b z unzoom hint.
+    let st = grid_row_text(grid, 19u64)
+    assert st.contains("ZOOM +1")
+    assert st.contains("^b z unzoom")
 }

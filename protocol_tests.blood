@@ -51,4 +51,20 @@ test "IPC request and response round-trip through newline framing" {
     let rdec = std.json.decode_bytes<IpcResponse>(rline.view_of())?
     assert rdec == resp
     assert rbuf.len() == 0u64
+
+    let zreq = IpcRequest.ToggleZoomPane { pane_id: .Some(2u64) }
+    let zbuf = encode_frame(zreq)
+    let .Some(zline) = take_line_frame(mut zbuf) else {
+        assert false
+        return
+    }
+    assert std.json.decode_bytes<IpcRequest>(zline.view_of())? == zreq
+
+    let zresp = IpcResponse.Zoomed { ws_id: 1u64, pane_id: 2u64, zoomed: true }
+    let zrbuf = encode_frame(zresp)
+    let .Some(zrline) = take_line_frame(mut zrbuf) else {
+        assert false
+        return
+    }
+    assert std.json.decode_bytes<IpcResponse>(zrline.view_of())? == zresp
 }

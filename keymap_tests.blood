@@ -21,6 +21,10 @@ test "Ctrl+b prefix routes split, close, detach, and double Ctrl+b forwards lite
     assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
     assert r.handle_event(km_key(100u32, 0u8), empty) == .Detach // d
 
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(122u32, 0u8), empty) == .ToggleZoom // z
+    assert !r.prefix_active
+
     // Double Ctrl+b sends literal 0x02 to the pane
     assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
     assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Forward("\x02")

@@ -50,6 +50,7 @@ pub enum KeyCommand {
     FocusWorkspaceIndex(u64),
     FocusDir(FocusDir),
     ResizePane { axis: SplitAxis, delta_permille: i32 },
+    ToggleZoom,
     NextAttention,
     EnterCopyMode,
     ExitCopyMode,
@@ -365,6 +366,7 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 if code == 110u32 { return .NextWorkspace } // n
                 if code == 112u32 { return .PrevWorkspace } // p
                 if code == 98u32 { return .ToggleSidebar } // b
+                if code == 122u32 { return .ToggleZoom } // z
                 if code == 97u32 { return .NextAttention } // a
                 if code == 114u32 { return .ReloadConfig } // r reloads config.toml + theme
                 if code == 84u32 { return .CycleTheme } // T cycles built-in themes live

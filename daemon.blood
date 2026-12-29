@@ -188,6 +188,7 @@ priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.
             id: ws.id,
             name: ws.name.clone(),
             active_pane: ws.active_pane,
+            zoomed_pane: ws.zoomed_pane,
             pane_ids: ws.layout.pane_ids(),
         })
     }
@@ -460,7 +461,7 @@ priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     let .Some(ws_id) = d.model.active_ws else { return }
     let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
     let (stage_w, stage_h) = d.negotiated_stage_dims()
-    let layout_res = d.model.workspaces[ws_idx].layout.compute(Rect.new(0u16, 0u16, stage_w, stage_h))
+    let layout_res = d.model.workspaces[ws_idx].compute_layout(Rect.new(0u16, 0u16, stage_w, stage_h))
     for pl in layout_res.panes {
         let inner = pane_inner_rect(pl.rect)
         let want_w: u16 = if inner.w == 0u16 { 1u16 } else { inner.w }
@@ -553,7 +554,7 @@ priv fn Daemon.build_render_frame(
     let pane_frames: Vec<WirePaneFrame> = []
 
     if d.model.active_ws is .Some(ws_id) && d.model.find_ws_index(ws_id) is .Some(ws_idx) {
-        let layout_res = d.model.workspaces[ws_idx].layout.compute(stage_rect)
+        let layout_res = d.model.workspaces[ws_idx].compute_layout(stage_rect)
         dividers = layout_res.dividers
         for pl in layout_res.panes {
             if d.find_live_pane(pl.pane_id) is .Some(lidx) {
@@ -780,6 +781,7 @@ priv fn Daemon.handle_request(
             let next_opt = d.model.focus_direction(Rect.new(0u16, 0u16, stage_w, stage_h), fdir)
             if next_opt is .Some(pid) {
                 let _ = d.status.acknowledge(pid)
+                d.sync_active_layout_sizes()
             }
             d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: next_opt })
         }
@@ -806,6 +808,16 @@ priv fn Daemon.handle_request(
             } else {
                 d.queue_response(client_idx, .Error { message: "cannot resize pane $pane_id along $axis" })
             }
+        }
+        .ToggleZoomPane { pane_id } => {
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+            let .Some((ws_id, zoomed)) = d.model.toggle_zoom_pane(pid) else {
+                d.queue_response(client_idx, .Error { message: "pane $pid not found" })
+                return
+            }
+            let _ = d.status.acknowledge(pid)
+            d.sync_active_layout_sizes()
+            d.reply_or_mark_dirty(client_idx, .Zoomed { ws_id, pane_id: pid, zoomed })
         }
         .ClosePane { pane_id } => {
             if d.model.close_pane(pane_id) {
@@ -877,6 +889,7 @@ priv fn Daemon.handle_request(
                         let prev_active = d.model.active_pane_id()
                         if d.model.focus_pane(pane_id) && prev_active != .Some(pane_id) {
                             focus_changed = true
+                            d.sync_active_layout_sizes()
                         }
                     }
                     let .Some(lidx) = d.find_live_pane(pane_id) else {

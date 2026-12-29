@@ -33,7 +33,7 @@
 |---|---|---|
 | `package.blood` | Blood manifest (`vt`, `terminal`, `toml` deps; `ffi.symbols` for POSIX PTY/process syscalls) | Done |
 | `layout.blood` + `layout_tests.blood` | Pure binary split tree (`LayoutTree`), `Rect` geometry, `Divider`s, clamping resize, geometric `focus_in_direction`, multi-client `negotiate_stage_dims` | Done |
-| `model.blood` + `model_tests.blood` | Pure `SessionModel` (`WorkspaceMeta`, `PaneMeta`, split/close/focus/rename) | Done |
+| `model.blood` + `model_tests.blood` | Pure `SessionModel` (`WorkspaceMeta` with per-workspace `zoomed_pane`, `PaneMeta`, split/close/focus/rename/zoom) | Done |
 | `status.blood` + `status_tests.blood` | Pure `StatusTracker` (OSC 7501 records, hierarchical `id`, base64 decode, OSC 133/exit boundary clearing, attention queue, outer OSC 7501 formatter) | Done |
 | `config.blood` + `config_tests.blood` | TOML config loader (`$BMUX_CONFIG`, XDG, `~/.config/bmux/config.toml`) for custom prefix, sidebar visibility/width, mouse, theme, and default shell | Done |
 | `protocol.blood` + `protocol_tests.blood` | `@derive(std.Json)` newline-delimited IPC `IpcRequest`/`IpcResponse` (including `Attach`, `ResizeClient`, `Detach`, `FocusDirection`, `FocusWorkspaceIndex`, `CycleWorkspace`, `ScrollPane`, `SearchPane`, `YankPane`, `RenderFrame`) | Done |
@@ -43,7 +43,7 @@
 | `cli.blood` | CLI parser & human/`--json` renderer (`attach` / default no-arg attach, `new`, `ls`, `ws`, `pane`, `send`, `read`, `status`, `wait`, `attention`, `kill-server`, `__daemon`) | Done |
 | `main.blood` | Thin entrypoint wiring `Host`, `Libc`, `ProcSys`, `EpollSys`, `ExitCleanup`, `terminal.HostSys`, `terminal.TermWakeCtlSys`, `BmuxSys` | Done |
 | `demo.html` | Self-contained single-page video demo & interactive showcase (4-scene 48s timeline + live controls) | Done |
-| `keymap.blood` + `keymap_tests.blood` | Configurable `Ctrl+<key>` prefix router (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `a`, `,` inline rename, `[` copy/scroll/search/yank mode, `H`/`J`/`K`/`L`, arrows, literal double-prefix), direct `Alt` chords, VT key & paste encoder | Done |
+| `keymap.blood` + `keymap_tests.blood` | Configurable `Ctrl+<key>` prefix router (`%`/`|`, `"`/`-`, `x`, `c`, `n`/`p`, `d`, `b`, `z`, `a`, `,` inline rename, `[` copy/scroll/search/yank mode, `H`/`J`/`K`/`L`, arrows, literal double-prefix), direct `Alt` chords, VT key & paste encoder | Done |
 | `mouse.blood` + `mouse_tests.blood` | Pure mouse router: click sidebar workspaces/panes or split panes to focus, wheel scroll for scrollback, drag split dividers to resize | Done |
 | `render.blood` + `render_tests.blood` | `pkg/terminal` compositor: left sidebar with OSC 7501 badges/progress/msgs, split dividers, per-pane headers (incl. scrollback offset), clipped styled VT row blitter, active cursor routing, status bar (`^B`/`^A`, `COPY`, `/search`, `RENAME`, flash) | Done |
 | `attach.blood` | Interactive TUI attach loop (`terminal.Host` raw alt-screen + mouse + `ExitCleanup`, `WakeChannel.wait_host`, `terminal.Screen`, OSC 52 clipboard yank, upward outer OSC 7501 forwarding + `state=clear` on detach) | Done |
@@ -102,12 +102,11 @@
 
 ### Milestone 5 — TUI Visual Polish (`demo.html` Aesthetic) [DONE]
 - [x] **M5.1 Shared sidebar row model (`render.blood` + `mouse.blood`):**
-  - Extracted pure `SidebarRow` / `build_sidebar_rows(frame, main_h)` layout helper shared by `render_sidebar` and `hit_sidebar` so mouse click targets stay strictly synchronized with header separators, workspace gaps, progress bars, and the optional pinned footer.
+  - Extracted pure `SidebarRow` / `build_sidebar_rows(frame, main_h)` layout helper shared by `render_sidebar` and `hit_sidebar` so mouse click targets stay strictly synchronized with header separators, workspace gaps, and progress bars.
 - [x] **M5.2 Upgraded sidebar hierarchy, cards & Unicode badges (`render.blood`):**
   - Header with bold `bmux` + right-aligned session & pane count (`default · 2p`), and subtle horizontal separator (`─`).
   - 1-row breathing space between workspaces, muted workspace index, `▾`/`▸` active/inactive markers, and right-aligned attention indicator (`◆`) when a background workspace has a `blocked`/`error` pane.
   - Pane cards with column-0 accent bar (`▎` in `accent` / amber / red), tinted row backgrounds for `blocked` & `error` states, 10-frame braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) + crisp Unicode status icons (`⠋ run`/`⠋ 68%`, `◆ perm`/`◆ ask`/`◆ auth`, `✕ err`, `✓ done`, `· idle`), inline progress bar (`━━━━━─── 68%`) when `status.progress` is present, and clean ellipsis (`…`) truncation on long titles/messages.
-  - Optional pinned sidebar footer (separated by `─` when vertical room allows) showing compact quick shortcuts (`Alt+n attn · ^b %/" split`, `^b [ copy · ^b T theme`).
 - [x] **M5.3 Pane headers & status bar polish (`render.blood`):**
   - Pane headers with active/inactive indicator dot (`●`/`○`), clean title + dimmed `— msg` with `…` truncation, right-aligned colored status badge / copy-mode pill, and clean box-drawing divider intersections (`├`/`┤`/`┬`/`┴`/`┼`) where splits and the sidebar border meet.
   - Status bar with distinct mode pill (`NORMAL`, `^B`, `COPY`, `COPY SEL`, `RENAME`), `bmux:<session>` chip, icon-prefixed attention summary (`◆ N blocked`, `✕ N error`, `⠋ N working`, `✓ all clear`), and keycap-styled right hints that progressively drop lower-priority items on narrow terminals.
@@ -182,3 +181,9 @@
 - **2026-12-27 (Blood `v0.0.25` toolchain & lockfile upgrade):**
   - Upgraded to Blood `0.0.25`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `vt` → `427981f4d5a5`), verified `blood rewrite --to 0.0.25 --from 0.0.23` required no source migrations, bumped `BLOOD_VERSION` to `0.0.25` in `.github/workflows/release.yml`, and updated version references in `README.md` and `PLAN.md`.
   - `blood check`, `blood test` (`40 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.
+- **2026-12-27 (Remove duplicate sidebar shortcut footer):**
+  - Removed the redundant pinned shortcut footer from `render_sidebar` / `SidebarRow` / `build_sidebar_rows` and folded `^b %/" split` into the bottom status bar's progressive right-aligned hints so shortcuts live in one place and the sidebar has 3 extra rows for workspaces/panes.
+- **2026-12-29 (Pane zoom `Ctrl+b z` & `bmux pane zoom`):**
+  - Added per-workspace `zoomed_pane: Option<u64>` and `WorkspaceMeta.compute_layout` in `model.blood` (no-op on single-pane workspaces; auto-unzooms on split, close, resize, directional focus, or focusing a different pane in the same workspace; preserves zoom per workspace when switching workspaces).
+  - Added `IpcRequest.ToggleZoomPane` / `IpcResponse.Zoomed` (`protocol.blood`), `KeyCommand.ToggleZoom` (`Ctrl+b z` in `keymap.blood`), daemon layout/PTY resize handling (`daemon.blood`), single-pane flash feedback (`attach.blood`), `bmux pane zoom [PANE_ID]` CLI (`cli.blood`), mid-drag divider guard (`mouse.blood`), and `ZOOM +N` / `Z` indicators across the zoomed pane header, sidebar, and status bar (`render.blood`).
+  - Verified with `blood check`, `blood test` (`43 passed, 0 failed`), `blood lint --dead` (`0 warnings`, `0 dead`), `blood build -o ./bmux`, and live PTY E2E confirming `Ctrl+b z` toggles zoom, resizes PTY/VT to full stage, and restores split dimensions on unzoom/auto-unzoom.

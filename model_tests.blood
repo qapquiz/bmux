@@ -64,3 +64,79 @@ test "parse_osc_cwd decodes OSC 7 URIs and plain paths and rejects malformed inp
     assert parse_osc_cwd("file:///tmp/%ZZ") == .None
     assert parse_osc_cwd("file:///tmp/bad%00null") == .None
 }
+
+test "per-workspace pane zoom collapses layout and auto-unzooms on split, close, resize, and focus changes" {
+    let m = SessionModel.new("dev")
+    let area = Rect.new(27u16, 0u16, 73u16, 23u16)
+    let (ws1, p1) = m.create_workspace("work", "sh", "/tmp")
+
+    // Single-pane workspace zoom is a no-op.
+    assert m.toggle_zoom_pane(p1) == .Some((ws1, false))
+    assert m.workspaces[0].zoomed_pane is .None
+
+    let .Some(p2) = m.split_pane(p1, .Horizontal, "sh", "/tmp") else {
+        assert false
+        return
+    }
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Zoom p2: layout collapses to p2 across full stage with no dividers.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
+    assert m.workspaces[0].zoomed_pane == .Some(p2)
+    let zlayout = m.workspaces[0].compute_layout(area)
+    assert zlayout.dividers.is_empty()
+    assert zlayout.panes.len() == 1u64
+    assert zlayout.panes[0] == PanePlacement { pane_id: p2, rect: area }
+
+    // Focusing the already-zoomed pane preserves zoom.
+    assert m.focus_pane(p2)
+    assert m.workspaces[0].zoomed_pane == .Some(p2)
+
+    // Switching to another workspace and back preserves per-workspace zoom state.
+    let (ws2, _) = m.create_workspace("other", "sh", "/tmp")
+    assert m.active_ws == .Some(ws2)
+    assert m.workspaces[0].zoomed_pane == .Some(p2)
+    assert m.workspaces[1].zoomed_pane is .None
+    assert m.focus_workspace(ws1)
+    assert m.workspaces[0].zoomed_pane == .Some(p2)
+
+    // Toggling zoom again restores split layout and dividers.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, false))
+    assert m.workspaces[0].zoomed_pane is .None
+    let unz = m.workspaces[0].compute_layout(area)
+    assert unz.panes.len() == 2u64
+    assert unz.dividers.len() == 1u64
+
+    // Auto-unzoom on directional focus to sibling pane.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
+    assert m.focus_direction(area, .Left) == .Some(p1)
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Auto-unzoom on focus_pane to another pane in the same workspace.
+    assert m.toggle_zoom_pane(p1) == .Some((ws1, true))
+    assert m.focus_pane(p2)
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Auto-unzoom on resize_pane.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
+    assert m.resize_pane(p2, .Horizontal, 50i32)
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Auto-unzoom on split_pane.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
+    let .Some(p3) = m.split_pane(p2, .Vertical, "sh", "/tmp") else {
+        assert false
+        return
+    }
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Auto-unzoom when closing the zoomed pane.
+    assert m.toggle_zoom_pane(p3) == .Some((ws1, true))
+    assert m.close_pane(p3)
+    assert m.workspaces[0].zoomed_pane is .None
+
+    // Auto-unzoom when closing a sibling leaves only one pane in the workspace.
+    assert m.toggle_zoom_pane(p1) == .Some((ws1, true))
+    assert m.close_pane(p2)
+    assert m.workspaces[0].zoomed_pane is .None
+}

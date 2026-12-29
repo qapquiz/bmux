@@ -65,7 +65,10 @@ bmux ws rename <WS_ID> <NAME>
 bmux ws focus <WS_ID>
 bmux pane focus <PANE_ID>
 bmux pane resize <PANE_ID> <h|v> <DELTA_PERMILLE>
+bmux pane zoom [PANE_ID]
 ```
+
+`bmux pane zoom` toggles per-workspace zoom on the given pane (or active pane when omitted), expanding it across the full stage; splitting, closing, resizing, or focusing a sibling pane auto-unzooms (`bmux --json ls` reports each workspace's `zoomed_pane`).
 
 ## Drive panes and read output
 

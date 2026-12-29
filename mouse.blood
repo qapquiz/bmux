@@ -452,7 +452,7 @@ pub fn MouseRouter.handle(
     now_ns: u64,
 ) -> MouseAction {
     if m.dragging {
-        if kind == terminal.MOUSE_RELEASE {
+        if kind == terminal.MOUSE_RELEASE || frame.dividers.is_empty() {
             m.dragging = false
             return .Noop
         }

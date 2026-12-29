@@ -8,6 +8,7 @@ pub struct WorkspaceView {
     pub id: u64,
     pub name: str,
     pub active_pane: Option<u64>,
+    pub zoomed_pane: Option<u64> = .None,
     pub pane_ids: Vec<u64>,
 }
 
@@ -194,6 +195,9 @@ pub enum IpcRequest {
         axis: str,
         delta_permille: i32,
     },
+    ToggleZoomPane {
+        pane_id: Option<u64>,
+    },
     ClosePane {
         pane_id: u64,
     },
@@ -272,6 +276,11 @@ pub enum IpcResponse {
     Focused {
         ws_id: Option<u64>,
         pane_id: Option<u64>,
+    },
+    Zoomed {
+        ws_id: u64,
+        pane_id: u64,
+        zoomed: bool,
     },
     PaneText {
         pane_id: u64,
