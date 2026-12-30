@@ -37,7 +37,7 @@ Each release archive (`bmux-v<ver>-<target>.tar.gz`, published with `SHA256SUMS.
 
 ### Build from Source
 
-- **Blood toolchain:** `v0.0.26+` (`blood --version`)
+- **Blood toolchain:** `v0.0.28+` (`blood --version`)
 - **Platform:** Linux `x86_64` or `arm64` (Clang 16+, glibc 2.27+)
 
 ```sh
@@ -212,7 +212,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 57 unit, live PTY/VT, and pkg/verify model-checking tests
+blood test         # 62 unit, live PTY/VT, and pkg/verify model-checking tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

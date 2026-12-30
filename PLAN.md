@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.26+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.28+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -222,3 +222,7 @@
 - **2026-12-30 (`Pong.version` handshake, OSC 8 `WireRow.links`, & GUI plan gap closure):**
   - Added `Pong.version: str = ""` (reusing `pub const BMUX_VERSION`) and zero-overhead `@std.Json(omit_empty) links: Vec<WireLinkSpan> = []` on `WireRow` (`protocol.blood`, `daemon.blood`, `cli.blood`, `protocol_tests.blood`) so `bmux-gui` can verify daemon capabilities on connect and support `Ctrl+Click` OSC 8 hyperlinks with zero wire overhead on plain rows.
   - Closed remaining implementation gaps in `docs/bmux-gui-plan.md`: safe non-login WSL2/SSH `PATH` spawn commands, terminal default + ANSI-16 + xterm-256 palettes, complete `KeyRouter` shortcut table + Windows `WM_SYSKEYDOWN`/`AltGr` rules, fractional DPI cell snapping, box-drawing/braille rendering, cursor blink/unfocused rules, precision touchpad wheel accumulation, reconnect state machine, multi-session discovery, and shared-split dynamic block decisions.
+- **2026-12-30 (Blood `v0.0.28` toolchain & lockfile upgrade):**
+  - Upgraded to Blood `0.0.28`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `verify`, `vt` → `c3b7430d145e`), reviewed `blood rewrite --to 0.0.28 --from 0.0.26` notes, and removed the now-obsolete `raw_lf` workaround in `attach.blood` (since `pkg/terminal` `0.0.27+` decodes legacy LF `0x0A` as `Event.Key ('j', MOD_CTRL)` instead of `KEY_ENTER`).
+  - Bumped `BLOOD_VERSION` to `0.0.28` in `.github/workflows/release.yml` and updated version references in `README.md`, `PLAN.md`, and `docs/bmux-gui-plan.md`.
+  - `blood check`, `blood test` (`62 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead` across all 16 `bmux` source modules), and `blood build -o ./bmux`: **all passed**.

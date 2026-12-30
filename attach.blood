@@ -289,13 +289,6 @@ pub fn run_attach(
                     let ev = screen.read_event_at(tty_scratch[0u64..got_len], now)
                     got_len = 0u64
                     if ev is .None { break }
-                    // Preserve raw LF (0x0A, sent by Windows Terminal for Ctrl+Enter and by Ctrl+J):
-                    // pkg/terminal collapses both CR (0x0D) and LF (0x0A) into KEY_ENTER.
-                    let raw_lf = ev is .Key { code, mods: 0u8, kind: terminal.KEY_PRESS, .. }
-                        && code == terminal.KEY_ENTER
-                        && screen.keys.at > 0u64
-                        && screen.keys.at <= screen.rx.len()
-                        && screen.rx.view_of()[screen.keys.at - 1u64] == 10u8
                     if ev is .Resize { cols, rows, .. } {
                         let nc = if cols > 0u32 && cols < 65535u32 { cols.to_u16() } else { cur_cols }
                         let nr = if rows > 0u32 && rows < 65535u32 { rows.to_u16() } else { cur_rows }
@@ -381,9 +374,7 @@ pub fn run_attach(
                                 let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data, enter: false })
                             }
                             .ForwardKey { code, mods, kind, key, us_key } => {
-                                if raw_lf {
-                                    let _ = send_req_nonblock(sock_fd, .SendInput { pane_id: .None, data: "\n", enter: false })
-                                } else if kind != terminal.KEY_RELEASE || active_pane_wants_key_releases(latest_frame) {
+                                if kind != terminal.KEY_RELEASE || active_pane_wants_key_releases(latest_frame) {
                                     let _ = send_req_nonblock(sock_fd, .PaneInput(.Key {
                                         pane_id: .None,
                                         code,
