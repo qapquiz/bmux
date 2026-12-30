@@ -27,10 +27,10 @@ Install the latest release into `~/.local/bin` (SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh
 ```
 
-Customize with flags (`--version v0.1.13`, `--dir /usr/local/bin`) or environment variables (`BMUX_VERSION`, `BMUX_INSTALL_DIR`, `BMUX_REPO`), for example:
+Customize with flags (`--version v0.1.14`, `--dir /usr/local/bin`) or environment variables (`BMUX_VERSION`, `BMUX_INSTALL_DIR`, `BMUX_REPO`), for example:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh -s -- --version v0.1.13 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh -s -- --version v0.1.14 --dir /usr/local/bin
 ```
 
 Each release archive (`bmux-v<ver>-<target>.tar.gz`, published with `SHA256SUMS.txt` on [GitHub Releases](https://github.com/qapquiz/bmux/releases)) includes the `bmux` binary, `README.md`, and the bundled agent skill at `skills/bmux/SKILL.md`.
