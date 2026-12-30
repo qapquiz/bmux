@@ -1,6 +1,6 @@
 # `bmux-gui` — Native GPU Desktop Client Plan & Wire Protocol Spec
 
-> **Self-contained handoff spec.** Everything needed to build `bmux-gui` on Windows (or Linux) from scratch against an existing `bmux` (`v0.1.10+`) daemon without inspecting the `bmux` source tree. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.28`) and live `./bmux bridge` captures.
+> **Self-contained handoff spec.** Everything needed to build `bmux-gui` on Windows (or Linux) from scratch against an existing `bmux` (`v0.1.15+`) daemon without inspecting the `bmux` source tree. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.28`) and live `./bmux bridge` captures.
 
 ---
 
@@ -55,7 +55,7 @@ Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stde
 
 ### Connection Lifecycle & Version Handshake
 - **State machine:** `Connecting` → `Attached` → `Disconnected { reason, stderr_tail }` (with an explicit Reconnect action on `wsl --shutdown`, SSH drop, or non-zero child exit — never leave a frozen blank window).
-- **Version check:** Send `"Ping"` immediately before `Attach`. Verify `Pong.version` is present and `>= 0.1.12` (required for `native_layout`, `layout_tree`, `SetPaneSizes`, and `cursor_shape`; `>= 0.1.13` for `Pong.version` and `WireRow.links`). If `version` is empty or too old, surface an actionable banner ("Upgrade `bmux` in WSL2/remote host via `install.sh` and restart `bmux kill-server`").
+- **Version check:** Send `"Ping"` immediately before `Attach`. Verify `Pong.version` is present and `>= 0.1.15` (required for `Pong.version`, `native_layout`, `layout_tree` with `node_id`, `SetPaneSizes`, `SetSplitRatio`, `cursor_shape`, and `WireRow.links`). If `version` is empty or `< 0.1.15`, surface an actionable banner ("Upgrade `bmux` in WSL2/remote host via `install.sh` and restart `bmux kill-server`").
 - **Multi-session discovery (Phase 3):** `bmux ls` inspects a single session. To list all live sessions on a host, scan `*.sock` under `$XDG_RUNTIME_DIR/bmux/` (fallback `/tmp/bmux-$(id -u)/`).
 
 ### Bridge & Framing Rules
@@ -67,14 +67,14 @@ Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stde
    - `bmux bridge` uses non-blocking `epoll` with `256 KiB` (`262_144` bytes) high-water marks in both directions.
    - `daemon.blood` runs a per-client `FrameCoalescer`:
      - Enforces **at most 1 in-flight `RenderFrame`** (`out_buf.len() == 0` required before emitting the next frame), so slow pipes never accumulate stale frame backlogs.
-     - Interactive / structural changes (`Attach`, `ResizeClient`, focus, split, close, zoom, scroll, status updates) are marked **urgent** and emitted with **0 ms delay**.
+     - Interactive / structural changes (`Attach`, `ResizeClient`, `SetPaneSizes`, `SetSplitRatio`, focus, split, close, zoom, scroll, status updates) are marked **urgent** and emitted with **0 ms delay**.
      - Continuous PTY bursts (`seq 1 50000`, build logs) are coalesced to **~60 Hz** (`FRAME_COALESCE_NS = 16_000_000` ns).
 6. **Clean shutdown:** Send `"Detach"\n` (waits for `"Ok"\n`), then close the child `stdin` pipe. Closing `stdin` directly also triggers a clean write-side half-close (`shutdown_write`) in `bmux bridge`, allowing pending responses to flush before exit. Sessions and PTYs survive client detach.
 
 ### Critical Streaming Semantics (Attached vs. Detached)
 Once a client sends `Attach`, the daemon switches that connection into **streaming attached mode**:
 - **Do NOT wait for `"Ok"` after sending mutations while attached.**
-  - `Attach`, `ResizeClient`, `CreateWorkspace`, `RenameWorkspace`, `FocusWorkspace`, `FocusWorkspaceIndex`, `CycleWorkspace`, `CloseWorkspace`, `SplitPane`, `FocusPane`, `FocusDirection`, `FocusNextAttention`, `ResizePane`, `ToggleZoomPane`, `ClosePane`, `ScrollPane`, `SearchPane`, and `SetStatus` do **not** emit `"Ok"` / `Focused` / `Zoomed` / `PaneCreated` / `WorkspaceCreated` when attached — instead they push an urgent `{"Frame":{"0":{...}}}` (or `{"Error":{"message":"..."}}` on failure).
+  - `Attach`, `ResizeClient`, `SetPaneSizes`, `CreateWorkspace`, `RenameWorkspace`, `FocusWorkspace`, `FocusWorkspaceIndex`, `CycleWorkspace`, `CloseWorkspace`, `SplitPane`, `FocusPane`, `FocusDirection`, `FocusNextAttention`, `ResizePane`, `SetSplitRatio`, `ToggleZoomPane`, `ClosePane`, `ScrollPane`, `SearchPane`, and `SetStatus` do **not** emit `"Ok"` / `Focused` / `Zoomed` / `PaneCreated` / `WorkspaceCreated` when attached — instead they push an urgent `{"Frame":{"0":{...}}}` (or `{"Error":{"message":"..."}}` on failure).
   - `PaneInput`, `SendInput`, and `SetColorScheme` emit **no direct ack** on success when attached; PTY output/echo naturally produces subsequent `Frame` pushes.
   - `YankPane`, `YankSelection`, and **asynchronous child OSC 52 / Kitty OSC 5522 clipboard writes** emit `{"Yanked":{"pane_id":N,"text":"..."}}` directly on the attached stream.
   - `Detach` emits `"Ok"` and closes the daemon side after flushing.
@@ -116,7 +116,8 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 | `FocusPane` | `{"FocusPane":{"pane_id":u64}}` | `Frame` (or `Error`) | Focuses pane (switches workspace if needed), acknowledges `Done`/`Error`, auto-unzooms if switching to a different pane in a zoomed workspace. |
 | `FocusDirection` | `{"FocusDirection":{"dir":"left"\|"right"\|"up"\|"down"}}` | `Frame` | Geometric focus navigation (`"h"`/`"j"`/`"k"`/`"l"` aliases accepted). Auto-unzooms. |
 | `FocusNextAttention` | `"FocusNextAttention"` | `Frame` | Jumps to highest-priority attention pane (`Blocked` > unacked `Error` > unacked `Done`), rotating across ties. |
-| `ResizePane` | `{"ResizePane":{"pane_id":u64,"axis":"h"\|"v","delta_permille":i32}}` | `Frame` (or `Error`) | Adjusts nearest enclosing split ratio along `axis` (clamped `100..=900` permille; positive grows `pane_id`). Auto-unzooms. |
+| `ResizePane` | `{"ResizePane":{"pane_id":u64,"axis":"h"\|"v","delta_permille":i32}}` | `Frame` (or `Error`) | Adjusts nearest enclosing split ratio along `axis` (clamped `100..=900` permille; positive grows `pane_id`). Auto-unzooms. Use for keyboard/CLI steps (`Ctrl+b H/J/K/L`). |
+| `SetSplitRatio` | `{"SetSplitRatio":{"node_id":u64,"ratio_permille":u16}}` | `Frame` (or `Error`) | **Native GUI divider drag API.** Sets an absolute ratio (clamped `100..=900` permille) directly on split `node_id` from `RenderFrame.layout_tree` in the active workspace (reaches outer splits in nested same-axis layouts like `[1 \| 3] \|\| [2 \| 4]` with zero rounding drift). Auto-unzooms if zoomed; returns `Error` on leaf/invalid `node_id`. |
 | `ToggleZoomPane` | `{"ToggleZoomPane":{"pane_id":u64\|null}}` | `Frame` (or `Error`) | Toggles per-workspace zoom on `pane_id` (or active pane). No-op if workspace has only 1 pane. |
 | `CreateWorkspace` | `{"CreateWorkspace":{"name":str,"command":str,"cwd":str,"cols":u16,"rows":u16}}` | `Frame` (or `Error`) | Empty `name` auto-names `"ws-<id>"`; empty `cwd` inherits active pane CWD. |
 | `RenameWorkspace` | `{"RenameWorkspace":{"ws_id":u64,"name":str}}` | `Frame` (or `Error`) | Non-empty `name` required. |
@@ -141,7 +142,7 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 |---|---|---|
 | `Ok` | `"Ok"` | `Detach`, `KillServer`, and detached mutation acks. |
 | `Error` | `{"Error":{"message":str}}` | Malformed JSON or failed request. |
-| `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`version` added in `v0.1.13`, empty on older daemons). |
+| `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`bmux-gui` requires `version >= 0.1.15`; empty on `< 0.1.13` daemons). |
 | `Frame` | `{"Frame":{"0":RenderFrame}}` | Streaming frame push to attached clients. |
 | `Yanked` | `{"Yanked":{"pane_id":u64,"text":str}}` | Reply to `YankPane`/`YankSelection`, **or unsolicited broadcast** when any child pane writes to clipboard via OSC 52 or Kitty OSC 5522! |
 | `Session` | `{"Session":{"0":SessionSnapshot}}` | Reply to `"ListSession"`. |
@@ -170,7 +171,7 @@ RenderFrame {
 
 WireLayoutNode =
     | {"Leaf":{"pane_id":u64}}
-    | {"Split":{"axis":SplitAxis,"ratio_permille":u16,"first":WireLayoutNode,"second":WireLayoutNode}}
+    | {"Split":{"node_id":u64,"axis":SplitAxis,"ratio_permille":u16,"first":WireLayoutNode,"second":WireLayoutNode}}
 
 PaneSizeSpec {
     pane_id: u64,
@@ -242,7 +243,7 @@ Divider     { axis: SplitAxis, x: u16, y: u16, len: u16 }
 
 WirePaneFrame {
     pane_id: u64,
-    rect: Rect,                   // Outer pane box (includes 1-row header if rect.h >= 3)
+    rect: Rect,                   // TUI fallback box only — IGNORE when `native_layout: true` (use `layout_tree` + `rows.len()` / `PaneView.{cols,rows}`)
     cursor_visible: bool,
     cursor_row: u64,              // 0-based inside inner terminal viewport
     cursor_col: u64,              // 0-based inside inner terminal viewport
@@ -360,14 +361,15 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 `bmux` cleanly separates **topology ownership** (daemon) from **pixel geometry ownership** (`bmux-gui`):
 
 1. **Daemon owns the split tree (`layout_tree`):**
-   - Every `RenderFrame` carries `layout_tree: Option<WireLayoutNode>` with the active workspace's real binary split tree (`Leaf { pane_id }` and `Split { axis, ratio_permille, first, second }`, where `ratio_permille` is clamped `100..=900`).
+   - Every `RenderFrame` carries `layout_tree: Option<WireLayoutNode>` with the active workspace's real binary split tree (`Leaf { pane_id }` and `Split { node_id, axis, ratio_permille, first, second }`, where `node_id` is the split's stable `LayoutTree` node index and `ratio_permille` is clamped `100..=900`).
    - When the active workspace has `zoomed_pane != null`, `layout_tree` **still carries the full underlying split tree** (so the GUI never loses topology), while `zoomed_pane` tells the GUI to render only that pane across the full stage rect (and `RenderFrame.panes` contains only the zoomed pane).
-2. **`bmux-gui` owns pixel layout (`native_layout: true` + `SetPaneSizes`):**
+2. **`bmux-gui` owns pixel layout (`native_layout: true` + `SetPaneSizes` + `SetSplitRatio`):**
    - Connect with `{"Attach":{"cols":stage_cols,"rows":stage_rows,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}`.
+   - **Ignore `pane.rect` in native mode:** When `native_layout: true`, `WirePaneFrame.rect` is strictly a TUI cell-space fallback and must be ignored by the GUI. Derive every pane's pixel bounds from `RenderFrame.layout_tree` (or the full pixel stage rect when `zoomed_pane != null`), and read live terminal cell dimensions from `pane.rows.len()` and `PaneView.{cols, rows}`.
    - Compute the pixel stage rect (`window_px` minus native pixel sidebar & status bar).
    - Walk `layout_tree` recursively in pixels (or assign the full pixel stage rect to `zoomed_pane`):
-     - For `Split { axis: "Horizontal", ratio_permille, first, second }`: divide available width minus a crisp `1–2 px` vertical divider gap using `ratio_permille / 1000.0` (zero wasted cell columns!).
-     - For `Split { axis: "Vertical", ratio_permille, first, second }`: divide available height minus a crisp `1–2 px` horizontal divider gap using `ratio_permille / 1000.0` (zero wasted cell rows!).
+     - For `Split { node_id, axis: "Horizontal", ratio_permille, first, second }`: divide available width minus a crisp `1–2 px` vertical divider gap using `ratio_permille / 1000.0` (zero wasted cell columns!), associating that divider handle with `node_id`.
+     - For `Split { node_id, axis: "Vertical", ratio_permille, first, second }`: divide available height minus a crisp `1–2 px` horizontal divider gap using `ratio_permille / 1000.0` (zero wasted cell rows!), associating that divider handle with `node_id`.
    - Inside each pane's pixel box, reserve **any desired pixel header height** (e.g., `24–28 px` DIPs, or **`0 px` for headerless panes**) — the remaining `content_rect` is the terminal viewport.
    - For each visible `TerminalBlock`, compute exact cell dims from DirectWrite monospace metrics:
      ```text
@@ -375,7 +377,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
      rows = max(1, floor(content_rect.h / cell_h))
      ```
    - Send `SetPaneSizes` **only when any visible pane's `(cols, rows)` changed** (window resize, DPI/font change, sidebar toggle, split/close/zoom, or divider drag crossing a cell boundary).
-   - **Smooth pixel divider dragging:** While dragging a divider in pixels, compute `delta_permille = round(delta_px * 1000 / split_span_px)` and send `ResizePane { pane_id, axis, delta_permille }` (which smoothly updates `ratio_permille` in `layout_tree`). Only emit `SetPaneSizes` when a pane's integer `(cols, rows)` actually changes.
+   - **Smooth pixel divider dragging (`SetSplitRatio`):** Record the dragged divider's `node_id` and its enclosing split span in pixels. On pointer move, compute the **absolute** ratio `ratio_permille = clamp(round(pointer_offset_px * 1000 / split_span_px), 100, 900)` and send `SetSplitRatio { node_id, ratio_permille }` (eliminating rounding drift and reaching outer dividers in nested same-axis splits like `[1 | 3] || [2 | 4]`). Cancel any active drag if `active_ws` or pane membership changes so a stale `node_id` is never reused. Only emit `SetPaneSizes` when a pane's integer `(cols, rows)` actually changes. Keep `ResizePane` for keyboard shortcuts (`Ctrl+b H/J/K/L`).
 3. **Multi-Client Per-Pane Negotiation (Verified in `layout.blood` & `daemon.blood`):**
    - **GUI-only (`native_layout: true`):** Every pane's PTY and `vt.Terminal` are resized to the **exact 1:1 `(cols, rows)`** sent in `SetPaneSizes` — zero daemon-subtracted header rows, zero 1-cell divider gaps. Newly spawned panes (before the GUI's first `SetPaneSizes`) keep their initial spawned size and are never shrunk to `0`.
    - **TUI + GUI simultaneously:** For each pane, the daemon computes `min(tui_inner, gui_pane_size)` per dimension (`negotiate_pane_dims`) so neither client clips. Detaching or disconnecting either client immediately restores the other client's exact dimensions. Always render using `pane.rows.len()` and `PaneView.{cols, rows}` from each incoming `RenderFrame`.
@@ -388,7 +390,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 // Client -> bmux bridge
 "Ping"
 // bmux bridge -> Client
-{"Pong":{"pid":154012,"session":"demo","version":"0.1.12"}}
+{"Pong":{"pid":195775,"session":"split-test","version":"0.1.15"}}
 ```
 
 #### 2. Native GUI Attach (`native_layout: true`) & Exact `SetPaneSizes`
@@ -403,24 +405,30 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 {"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":92,"rows":31}]}}
 ```
 
-#### 3. Split, Pixel-Ratio Resize & Independent `SetPaneSizes` (`layout_tree` Updates)
+#### 3. Split, Direct `SetSplitRatio` Resize & Independent `SetPaneSizes` (`layout_tree` Updates)
 ```json
-// SplitPane (horizontal) -> daemon pushes Frame with Split layout_tree:
+// SplitPane (horizontal) -> daemon pushes Frame with Split layout_tree carrying node_id:
 {"SplitPane":{"target_pane":null,"axis":"h","command":"","cwd":"","cols":0,"rows":0}}
 // layout_tree in returned Frame:
-{"Split":{"axis":"Horizontal","ratio_permille":500,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":2}}}}
+{"Split":{"node_id":0,"axis":"Horizontal","ratio_permille":500,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":2}}}}
 
 // Client lays out both panes in pixels and sends independent exact cell sizes:
 {"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":50,"rows":29},{"pane_id":2,"cols":62,"rows":29}]}}
 
-// Smooth divider drag via ResizePane -> layout_tree updates ratio_permille to 650:
-{"ResizePane":{"pane_id":1,"axis":"h","delta_permille":150}}
+// Nested same-axis splits [1 | 3] || [2 | 4]: outer divider has node_id=0, inner splits have node_id=1 and node_id=2.
+// Direct divider drag via SetSplitRatio moves ONLY the outer split to 700 without touching inner splits:
+{"SetSplitRatio":{"node_id":0,"ratio_permille":700}}
 // layout_tree in returned Frame:
-{"Split":{"axis":"Horizontal","ratio_permille":650,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":2}}}}
+{"Split":{"node_id":0,"axis":"Horizontal","ratio_permille":700,"first":{"Split":{"node_id":1,"axis":"Horizontal","ratio_permille":500,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":3}}}},"second":{"Split":{"node_id":2,"axis":"Horizontal","ratio_permille":500,"first":{"Leaf":{"pane_id":2}},"second":{"Leaf":{"pane_id":4}}}}}}
 
-// ToggleZoomPane -> zoomed_pane=2, panes=[pane 2], while layout_tree preserves full Split topology!
+// Invalid or leaf node_id returns Error:
+{"SetSplitRatio":{"node_id":999,"ratio_permille":500}}
+// Response:
+{"Error":{"message":"split node 999 not found"}}
+
+// ToggleZoomPane -> zoomed_pane=1, panes=[pane 1], while layout_tree preserves full Split topology!
 {"ToggleZoomPane":{"pane_id":null}}
-{"SetPaneSizes":{"sizes":[{"pane_id":2,"cols":112,"rows":29}]}}
+{"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":112,"rows":29}]}}
 ```
 
 #### 4. Styled `WireRow` with Truecolor `Rgb` `WireBgSpan` + `WireRun` (`ATTR_BOLD = 1`), `Indexed` Color, and OSC 8 `links`
@@ -557,7 +565,7 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 
 ### Win32 Hidden-Pipe Transport Architecture
 1. Create two anonymous pipe pairs (`CreatePipe` with `bInheritHandle = TRUE` on child ends, `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` on parent ends) for child `stdin` and `stdout` (plus optional `stderr` pipe for diagnostics/toast on startup failure).
-2. Spawn `wsl.exe -- bmux bridge [-s <session>]` (or `ssh -T <host> bmux bridge ...`) via `CreateProcessW` with `dwCreationFlags = CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`.
+2. Spawn the PATH-safe non-login bridge command (`wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` or `ssh -T <host> 'PATH="$HOME/.local/bin:$PATH" exec bmux bridge -s <session>'`) via `CreateProcessW` with `dwCreationFlags = CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`.
 3. Run a small dedicated **bridge reader thread** reading `stdout` into a line ring/queue and waking the Win32 UI thread (`PostMessageW(hwnd, WM_APP_BRIDGE_MSG, 0, 0)`) whenever one or more complete JSON lines arrive.
 4. Write outbound JSON request lines from the UI thread (or a non-blocking writer queue) to the `stdin` pipe; drain the inbound queue on `WM_APP_BRIDGE_MSG`, keeping only the **latest** `RenderFrame` if multiple arrived during one vsync interval (while still processing every `Yanked` / `Error` / `Pong` message).
 
@@ -568,8 +576,8 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 ### Phase 0 — Bridge, Streaming Backpressure & Native-Layout Protocol `[DONE]`
 - [x] `bmux bridge [-s|--session NAME] [--socket PATH]` non-blocking `epoll` stdio ↔ Unix socket relay with auto-daemon startup, `256 KiB` high-water backpressure, half-close on `stdin` EOF, and strictly protocol-clean `stdout`.
 - [x] `FrameCoalescer` in `daemon.blood` (1-in-flight backpressure, 0 ms urgent pushes, ~60 Hz PTY burst coalescing).
-- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>`, `IpcRequest.SetPaneSizes`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach), DECSCUSR `cursor_shape` forwarding, `Pong.version` handshake, and zero-overhead OSC 8 `WireRow.links`.
-- [x] Unit tests (`62/62`) + headless raw-pipe E2E verified.
+- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>` with split `node_id`, `IpcRequest.SetPaneSizes`, `IpcRequest.SetSplitRatio`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach), DECSCUSR `cursor_shape` forwarding, `Pong.version` handshake (`v0.1.15+`), and zero-overhead OSC 8 `WireRow.links`.
+- [x] Unit tests (`63/63`) + headless raw-pipe E2E verified.
 
 ### Phase 1 — Minimal GPU Attach Window (MVP, `TerminalBlock` Only) `[NEXT]`
 - [ ] **P1.1 Project scaffold, `Block` seam & Win32 pipe bridge:** Set up `bmux-gui` Blood package referencing `pkg/ui` / `libs/ui/win` + `ui.tokens`; define the minimal `Block` / `BlockKind.Terminal(TerminalBlock)` / `BlockMeta` host seam; implement Win32 hidden-pipe `BridgeProcess` (`CreateProcessW` + `CREATE_NO_WINDOW` + reader thread + `WM_APP_BRIDGE_MSG` wakeup) and JSON frame codec matching the `{"0":...}` tuple rules above.
@@ -581,10 +589,10 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 ### Phase 2 — Native GPU Chrome, Mouse, Clipboard & Theme Sync
 - [ ] **P2.1 Native GPU block chrome:** Draw pixel-crisp native D3D12 shell chrome driven by `layout_tree`, `BlockMeta`, and `ThemePalette` tokens (with arbitrary pixel header height or optional `0 px` headerless panes):
   - Left sidebar (session header, collapsible workspaces with `◆` background attention indicator & `Z` zoom tag, block cards with `▎` accent bars, 10-frame braille spinner, Unicode OSC 7501 badges, smooth GPU progress bars, truncated messages).
-  - Real `1–2 px` crisp pixel split dividers with hit-slop for mouse dragging (`ResizePane` permille updates; `SetPaneSizes` emitted only when cell counts change).
+  - Real `1–2 px` crisp pixel split dividers with hit-slop for mouse dragging (`SetSplitRatio { node_id, ratio_permille }` absolute updates; `SetPaneSizes` emitted only when cell counts change).
   - Native block headers (`●`/`○`, block ID + title + dimmed `— subtitle`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
   - Bottom status bar (mode pill `NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME`, session chip, attention counters, flash message, progressive hints).
-- [ ] **P2.2 Mouse, selection & OSC 8 hyperlinks:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `ResizePane` permille), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass, and `Ctrl+Click` opening of `WireRow.links` OSC 8 hyperlinks + regex URLs via `ShellExecuteW` after `http://`/`https://`/`file://` scheme validation).
+- [ ] **P2.2 Mouse, selection & OSC 8 hyperlinks:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `SetSplitRatio { node_id, ratio_permille }`), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass, and `Ctrl+Click` opening of `WireRow.links` OSC 8 hyperlinks + regex URLs via `ShellExecuteW` after `http://`/`https://`/`file://` scheme validation).
 - [ ] **P2.3 Native clipboard & OSC 52 bridge:** Write incoming `IpcResponse.Yanked` (from `YankSelection`, `YankPane`, or child OSC 52 / Kitty OSC 5522) directly to the Win32 clipboard (`OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)`) with brief status-bar flash; paste from Win32 clipboard via `PaneInputEvent.Paste`.
 - [ ] **P2.4 Live theme & OS appearance sync:** Load `~/.config/bmux/config.toml` (or Windows `%APPDATA%\bmux-gui\config.toml`), support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `WM_SETTINGCHANGE` → `theme = "auto"` + `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetColorScheme`.
 - **Exit gate:** Full parity with `bmux attach` TUI features, plus pixel-crisp native chrome, native Windows clipboard sync, and live Windows dark/light switching.
@@ -593,7 +601,7 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 - [ ] **P3.1 OS notifications & taskbar progress (`ITaskbarList3`):**
   - Edge-trigger Windows toast notifications when an unfocused window (or background pane) transitions into OSC 7501 `Blocked` (with `kind` + `title`/`msg`), `Error`, or `Done`; clicking the notification focuses the window and sends `FocusPane`.
   - Drive Windows taskbar progress (`ITaskbarList3::SetProgressValue` / `SetProgressState`: `TBPF_NORMAL` for `Working` progress, `TBPF_PAUSED` amber for `Blocked`, `TBPF_ERROR` red for `Error`, `TBPF_NOPROGRESS` when clear) and `FlashWindowEx` when `Blocked` while unfocused.
-- [ ] **P3.2 Font, DPI & interactive zoom:** Config keys `font_family`, `font_fallback`, `font_size`, `line_height`, plus `Ctrl+=`/`Ctrl+-`/`Ctrl+0` live font scaling that recomputes `(cell_w, cell_h)` and sends `ResizeClient`.
+- [ ] **P3.2 Font, DPI & interactive zoom:** Config keys `font_family`, `font_fallback`, `font_size`, `line_height`, plus `Ctrl+=`/`Ctrl+-`/`Ctrl+0` live font scaling that recomputes `(cell_w, cell_h)` and sends `SetPaneSizes`.
 - [ ] **P3.3 Connection profiles & switcher:** Config-driven connection profiles (local WSL distros, SSH hosts, named sessions) with reconnect banner/button if the bridge pipe drops (daemon survives, re-attaches seamlessly).
 - **Exit gate:** Background agent permission prompt in WSL2 triggers native Windows taskbar amber state + toast; clicking toast jumps straight to the blocked pane.
 
@@ -606,7 +614,7 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 ---
 
 ## 6. Verification Checklist (for Windows Implementation)
-1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- bmux bridge -s gui-test`, verify `Ping` → `Pong`, `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()` (zero lost header row), `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree`, `ResizePane` → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
+1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s gui-test'`, verify `Ping` → `Pong` (`version >= 0.1.15`), `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()` (zero lost header row), `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree` with `node_id`, `SetSplitRatio` (including nested `[1 | 3] || [2 | 4]` outer split) → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
 2. **Co-attach test:** Attach both `bmux-gui.exe` (Windows) and `bmux attach` (Linux/WSL2) to the same session; verify both stay in sync on splits, zoom, input, and negotiated resize restore on detach.
 3. **Burst backpressure test:** Run `seq 1 50000` in a pane; verify UI remains responsive, memory stays bounded, and final line `50000` renders promptly with no stale backlog.
 4. **Clipboard, OSC 8 links & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; print an OSC 8 link (`\033]8;;https://example.com\033\\docs\033]8;;\033\\`) → verify `WireRow.links` hover underline + `Ctrl+Click` opens browser; emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar state, and notification.
