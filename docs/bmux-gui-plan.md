@@ -42,14 +42,21 @@ struct BlockMeta {
 3. **Current scope rule:** Implement **only `BlockKind.Terminal(TerminalBlock)`** in Phases 1–2; do not build speculative dynamic-UI schemas or widgets yet — just keep the `Block` / `BlockMeta` / `content_rect` boundary clean so adding a new `BlockKind` later is purely additive.
 
 ### Transport Commands (Plain Hidden `stdin`/`stdout` Pipes)
-Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stderr` — **do not allocate a ConPTY / PTY**:
+Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stderr` — **do not allocate a ConPTY / PTY**.
 
-| Target | Spawn Command | Notes |
+> **CRITICAL WSL2 / SSH `PATH` trap:** `wsl.exe -- bmux bridge` runs a **non-login** process, so `~/.bashrc` / `~/.profile` do NOT execute and `~/.local/bin` (where `install.sh` installs `bmux`) is often missing from `PATH`. Conversely, a login shell (`bash -lc`) can corrupt JSON framing if `.profile`/`.bashrc` prints MOTD text to `stdout`. Always spawn via a **non-login `sh -c`** wrapper that prepends `~/.local/bin` and `exec`s `bmux`:
+
+| Target | Recommended Spawn Command | Notes |
 |---|---|---|
-| **Local WSL2 (default distro)** | `wsl.exe -- bmux bridge` or `wsl.exe -- bmux bridge -s <session>` | Use `CreateProcessW` with `CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`. |
-| **Local WSL2 (named distro)** | `wsl.exe -d <distro> -- bmux bridge -s <session>` | Discover distros via `wsl.exe -l -q`. |
-| **Remote Linux over SSH** | `ssh -T <host> bmux bridge -s <session>` | `-T` disables remote PTY allocation so `stdout` stays framing-clean. |
+| **Local WSL2 (default distro)** | `wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` | `CreateProcessW` with `CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`. |
+| **Local WSL2 (named distro)** | `wsl.exe -d <distro> -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` | Discover distros via `wsl.exe -l -q` (UTF-16LE output; strip NULs/CRs). |
+| **Remote Linux over SSH** | `ssh -T <host> 'PATH="$HOME/.local/bin:$PATH" exec bmux bridge -s <session>'` | `-T` disables remote PTY allocation so `stdout` stays framing-clean. |
 | **Local Linux (dev / native)** | `bmux bridge -s <session> [--socket <path>]` | Auto-starts daemon if not running. |
+
+### Connection Lifecycle & Version Handshake
+- **State machine:** `Connecting` → `Attached` → `Disconnected { reason, stderr_tail }` (with an explicit Reconnect action on `wsl --shutdown`, SSH drop, or non-zero child exit — never leave a frozen blank window).
+- **Version check:** Send `"Ping"` immediately before `Attach`. Verify `Pong.version` is present and `>= 0.1.12` (required for `native_layout`, `layout_tree`, `SetPaneSizes`, and `cursor_shape`; `>= 0.1.13` for `Pong.version` and `WireRow.links`). If `version` is empty or too old, surface an actionable banner ("Upgrade `bmux` in WSL2/remote host via `install.sh` and restart `bmux kill-server`").
+- **Multi-session discovery (Phase 3):** `bmux ls` inspects a single session. To list all live sessions on a host, scan `*.sock` under `$XDG_RUNTIME_DIR/bmux/` (fallback `/tmp/bmux-$(id -u)/`).
 
 ### Bridge & Framing Rules
 1. **Auto-start:** `bmux bridge` automatically calls `ensure_daemon_running` (spawning detached `bmux __daemon`) if the target session daemon is not yet running.
@@ -134,7 +141,7 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 |---|---|---|
 | `Ok` | `"Ok"` | `Detach`, `KillServer`, and detached mutation acks. |
 | `Error` | `{"Error":{"message":str}}` | Malformed JSON or failed request. |
-| `Pong` | `{"Pong":{"pid":u32,"session":str}}` | Reply to `"Ping"`. |
+| `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`version` added in `v0.1.13`, empty on older daemons). |
 | `Frame` | `{"Frame":{"0":RenderFrame}}` | Streaming frame push to attached clients. |
 | `Yanked` | `{"Yanked":{"pane_id":u64,"text":str}}` | Reply to `YankPane`/`YankSelection`, **or unsolicited broadcast** when any child pane writes to clipboard via OSC 52 or Kitty OSC 5522! |
 | `Session` | `{"Session":{"0":SessionSnapshot}}` | Reply to `"ListSession"`. |
@@ -248,10 +255,12 @@ WirePaneFrame {
     rows: Vec<WireRow>,           // Length == inner terminal height (rect.h - 1 when rect.h >= 3)
 }
 
-WireRow     { bg_spans: Vec<WireBgSpan>, runs: Vec<WireRun> }
-WireBgSpan  { start_col: u64, end_col: u64, color: WireColor }   // Half-open [start_col, end_col)
-WireRun     { start_col: u64, text: str, fg: WireColor, bg: WireColor, attrs: u16 }
-WireColor   = "Default" | {"Indexed":{"0":u8}} | {"Rgb":{"r":u8,"g":u8,"b":u8}}
+WireRow      { bg_spans: Vec<WireBgSpan>, runs: Vec<WireRun>, links?: Vec<WireLinkSpan> }
+             // `links` is omitted from JSON when empty (`@std.Json(omit_empty)`), present when OSC 8 links exist!
+WireBgSpan   { start_col: u64, end_col: u64, color: WireColor }  // Half-open [start_col, end_col)
+WireRun      { start_col: u64, text: str, fg: WireColor, bg: WireColor, attrs: u16 }
+WireLinkSpan { start_col: u64, end_col: u64, uri: str }          // Half-open [start_col, end_col) OSC 8 hyperlink
+WireColor    = "Default" | {"Indexed":{"0":u8}} | {"Rgb":{"r":u8,"g":u8,"b":u8}}
 ```
 
 > **Rendering order per `WireRow`:**
@@ -313,6 +322,30 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 > - **Standalone modifier keys** (`Shift`, `Ctrl`, `Alt`, `Super`, `CapsLock`, `NumLock`, `ScrollLock`): filter out before `KeyRouter` (never let them cancel `Ctrl+b` prefix mode).
 > - **IME composition:** While Windows IME is composing (`WM_IME_STARTCOMPOSITION`..`WM_IME_ENDCOMPOSITION`), render preedit text locally; on `WM_IME_COMPOSITION` (`GCS_RESULTSTR`), forward the committed UTF-8 string via `PaneInputEvent.Paste` (or per-scalar `Key` presses if single char without bracketed paste).
 
+#### KeyRouter Shortcut Reference & Windows Input Rules
+
+`bmux-gui` runs `KeyRouter` locally (default prefix `Ctrl+b`, configurable `Ctrl+<a..z>`) before forwarding unconsumed keys via `PaneInputEvent.Key`:
+
+| Mode | Shortcut | Action / IPC Request |
+|---|---|---|
+| **Windows GUI** | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy active selection (`YankSelection`) / Paste from Win32 clipboard (`PaneInputEvent.Paste`) — leaves `Ctrl+C` free for terminal `SIGINT`. |
+| **Windows GUI** | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size zoom in / out / reset (recompute `cell_w, cell_h` → `SetPaneSizes`). |
+| **Direct `Alt`** | `Alt+1..9` | `FocusWorkspaceIndex { index: 0..8 }` |
+| **Direct `Alt`** | `Alt+h` / `j` / `k` / `l` | `FocusDirection { dir: "left" \| "down" \| "up" \| "right" }` |
+| **Direct `Alt`** | `Alt+n` / `Alt+b` | `FocusNextAttention` / Toggle sidebar visibility |
+| **Prefix (`Ctrl+b`)** | `Ctrl+b` (double) | `SendInput { data: "\x02", enter: false }` (literal prefix byte) |
+| **Prefix (`Ctrl+b`)** | `%` or `\|` / `"` or `-` | `SplitPane { axis: "h" }` / `SplitPane { axis: "v" }` |
+| **Prefix (`Ctrl+b`)** | `x` / `z` / `d` / `b` / `a` | `ClosePane` / `ToggleZoomPane` / `Detach` / Toggle sidebar / `FocusNextAttention` |
+| **Prefix (`Ctrl+b`)** | `c` / `n` / `p` / `1..9` / `,` | `CreateWorkspace` / `CycleWorkspace(+1)` / `CycleWorkspace(-1)` / `FocusWorkspaceIndex` / Inline rename (`RenameWorkspace`) |
+| **Prefix (`Ctrl+b`)** | Arrows / `H` `J` `K` `L` | `FocusDirection` / `ResizePane { delta_permille: ±50 }` |
+| **Prefix (`Ctrl+b`)** | `[` / `T` / `r` | Enter copy mode / Cycle theme preset / Reload config & theme |
+| **Copy Mode** | `h`/`j`/`k`/`l`, Arrows, `w`/`e`/`b`/`W`/`E`/`B`, `0`/`^`/`$`, `H`/`M`/`L` | Move local `CopyCursor` (auto-scroll on top/bottom edge via `ScrollPane`). *(MVP can defer copy-mode Vim motions to Phase 2 and keep mouse selection + wheel scroll in Phase 1.)* |
+| **Copy Mode** | `v`/`Space`, `V`, `y`/`Enter`, `/`, `PgUp`/`PgDn`/`g`/`G`, `q`/`Esc` | Char/line visual select, `YankSelection`/`YankPane`, `SearchPane`, `ScrollPane`, exit copy mode. |
+
+> **Critical Windows Keyboard Traps:**
+> - **Suppress Windows Alt-menu beeps:** Handle `WM_SYSKEYDOWN`, `WM_SYSKEYUP`, and `WM_SYSCHAR` (return `0` instead of forwarding to `DefWindowProcW`) for all `Alt+<key>` bindings; only pass `Alt+F4` (and `Alt+Space` if desired) to `DefWindowProcW`.
+> - **`AltGr` on non-US keyboards:** Windows synthesizes `VK_LCONTROL` + `VK_RMENU` (`MOD_CTRL | MOD_ALT`) for `AltGr`. When `ToUnicodeEx` / `WM_CHAR` produces a printable character while `AltGr` is held (e.g. `@`, `{`, `}`, `|`, `\`), strip `MOD_CTRL | MOD_ALT` so it reaches the shell as a normal printable `Key` instead of triggering `Ctrl+Alt` shortcuts.
+
 #### Mouse Constants (`PaneInputEvent.Mouse` & `WirePaneFrame.mouse_tracking`)
 - **`kind: u8`:** `0` = `MOUSE_PRESS`, `1` = `MOUSE_RELEASE`, `2` = `MOUSE_DRAG`, `3` = `MOUSE_MOVE`, `4` = `MOUSE_SCROLL_UP`, `5` = `MOUSE_SCROLL_DOWN`, `6` = `MOUSE_SCROLL_LEFT`, `7` = `MOUSE_SCROLL_RIGHT`.
 - **`button: u8`:** `0` = Left, `1` = Middle, `2` = Right, `3` = None (motion without button), `4+` = Extra buttons (`button - 4`).
@@ -355,7 +388,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 // Client -> bmux bridge
 "Ping"
 // bmux bridge -> Client
-{"Pong":{"pid":82301,"session":"demo"}}
+{"Pong":{"pid":154012,"session":"demo","version":"0.1.12"}}
 ```
 
 #### 2. Native GUI Attach (`native_layout: true`) & Exact `SetPaneSizes`
@@ -390,12 +423,14 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 {"SetPaneSizes":{"sizes":[{"pane_id":2,"cols":112,"rows":29}]}}
 ```
 
-#### 4. Styled `WireRow` with Truecolor `Rgb` `WireBgSpan` + `WireRun` (`ATTR_BOLD = 1`) and `Indexed` Color
+#### 4. Styled `WireRow` with Truecolor `Rgb` `WireBgSpan` + `WireRun` (`ATTR_BOLD = 1`), `Indexed` Color, and OSC 8 `links`
 ```json
-// Truecolor bg_span + bold RGB fg/bg run:
+// Truecolor bg_span + bold RGB fg/bg run (note: "links" omitted when empty):
 {"bg_spans":[{"start_col":0,"end_col":2,"color":{"Rgb":{"r":30,"g":40,"b":60}}}],"runs":[{"start_col":0,"text":"HI","fg":{"Rgb":{"r":250,"g":180,"b":40}},"bg":{"Rgb":{"r":30,"g":40,"b":60}},"attrs":1}]}
 // Indexed ANSI color run:
 {"bg_spans":[],"runs":[{"start_col":0,"text":"bmux","fg":{"Indexed":{"0":6}},"bg":"Default","attrs":1}]}
+// Row with OSC 8 hyperlink ("links" included only when non-empty):
+{"bg_spans":[],"runs":[{"start_col":0,"text":"docs","fg":"Default","bg":"Default","attrs":0}],"links":[{"start_col":0,"end_col":4,"uri":"https://example.com"}]}
 ```
 
 #### 5. Input Forwarding (`Key`, `Paste`, `Focus`, `Mouse`) — Note `{"0": ...}` Tuple Wrapper
@@ -466,6 +501,27 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 | `status_session_bg` / `badge_ink_fg` | `#223048` / `#0e141f` | `#dae5f7` / `#ffffff` | `#26181d` / `#faf5f5` |
 | `rename_badge_bg` / `flash_fg` | `#f0a830` / `#56c288` | `#b86f00` / `#1f8750` | `#a34a28` / `#63c991` |
 
+### Terminal Default & ANSI-16 / xterm-256 Palette (For `TerminalBlock`)
+Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `bmux-gui` renders `"Default"` and `{"Indexed":{"0":0..255}}` directly:
+
+| Terminal Token | `dark` (default) | `light` | `crimson` (`#C7313A`) |
+|---|---|---|---|
+| `term_bg` (`WireColor.Default` bg) | `#0f1520` | `#f8fafc` | `#120e10` |
+| `term_fg` (`WireColor.Default` fg) | `#e7effa` | `#1a2434` | `#f5ecef` |
+| `cursor_bg` / `cursor_fg` | `#7aa2f7` / `#0f1520` | `#2e64d6` / `#ffffff` | `#c7313a` / `#faf5f5` |
+| `ansi[0]` Black / `ansi[8]` Bright Black | `#1a2232` / `#5c6f8c` | `#1a2434` / `#64748b` | `#1d161a` / `#7a666e` |
+| `ansi[1]` Red / `ansi[9]` Bright Red | `#e85d6b` / `#ff7a87` | `#c73244` / `#dc2626` | `#d94854` / `#ff6b7a` |
+| `ansi[2]` Green / `ansi[10]` Bright Green | `#56c288` / `#76dda5` | `#1f8750` / `#16a34a` | `#63c991` / `#82e0ab` |
+| `ansi[3]` Yellow / `ansi[11]` Bright Yellow | `#f0a830` / `#facc15` | `#b86f00` / `#ca8a04` | `#f2b441` / `#ffd166` |
+| `ansi[4]` Blue / `ansi[12]` Bright Blue | `#7aa2f7` / `#99bbff` | `#2e64d6` / `#2563eb` | `#7aa2f7` / `#9cbcff` |
+| `ansi[5]` Magenta / `ansi[13]` Bright Magenta | `#bb9af7` / `#d2b8ff` | `#7c3aed` / `#9333ea` | `#d6709a` / `#f092b8` |
+| `ansi[6]` Cyan / `ansi[14]` Bright Cyan | `#4bc2c5` / `#73dfe2` | `#0f7e83` / `#0891b2` | `#58c7ce` / `#7ee0e6` |
+| `ansi[7]` White / `ansi[15]` Bright White | `#c8d6eb` / `#f5f9ff` | `#4c5e78` / `#0f172a` | `#d9cbd0` / `#faf5f5` |
+
+- **xterm-256 formula (`Indexed(n)` for `16..=255`):**
+  - `16..=231` (6×6×6 color cube): `idx = n - 16`, `r = cube[idx / 36]`, `g = cube[(idx / 6) % 6]`, `b = cube[idx % 6]` where `cube = [0, 95, 135, 175, 215, 255]`.
+  - `232..=255` (24-step grayscale ramp): `v = 8 + (n - 232) * 10`, `rgb(v, v, v)`.
+
 ### OS Light/Dark Sync (`SetColorScheme` + DEC 2031)
 - Send `{"SetColorScheme":{"light":palette.is_light}}` immediately after `Attach` and whenever the active theme switches light ↔ dark.
 - On Windows, listen for `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`) and query `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` (`0` = dark, `1` = light). When `theme == "auto"`, swap the palette, call `DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ...)`, and send `SetColorScheme`.
@@ -491,6 +547,14 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 | `ui_ime.h` | Win32 IMM32 IME composition (`WM_IME_STARTCOMPOSITION`, candidate window positioning at active pane cursor, `GCS_RESULTSTR` commit). |
 | `libs/gui2/linux` *(optional)* | Linux desktop backend if cross-platform local dev on Linux is desired alongside Windows. |
 
+### Desktop Rendering & Input Details (Windows Quality Bar)
+- **Fractional DPI scaling (`125%`, `150%`, `175%`):** Snap monospace `(cell_w, cell_h)` to **integer physical pixels** (`ceil`) before laying out `WireBgSpan` quads and glyph origins so there are zero subpixel seams between cells or blurry text baselines.
+- **Box-drawing, block elements & braille (`─│┌┐└┘█▀▄⠋⠙`):** Either render Unicode Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), and Braille (`U+2800..U+28FF`) with crisp pixel-aligned D3D12 quads, or configure a reliable fallback font chain (`Cascadia Mono`, `JetBrainsMono Nerd Font`, `Consolas`, `Segoe UI Symbol`, `Segoe UI Emoji`).
+- **Cursor blink & unfocused appearance:** Odd DECSCUSR `cursor_shape` values (`1` = `BlockBlink`, `3` = `UnderlineBlink`, `5` = `BarBlink`) blink on a ~530 ms Win32 timer (reset to visible solid on every keystroke, paused when unfocused). When the window is unfocused, draw a 1 px hollow outline block cursor instead of a solid filled block.
+- **Precision touchpad / smooth wheel scrolling:** Accumulate fractional `WM_MOUSEWHEEL` deltas (`< WHEEL_DELTA = 120`) in a per-axis remainder variable and emit one scroll step per `±120` units so trackpad scrolling is smooth and never drops small gestures.
+- **Resize-race clipping:** Between sending `SetPaneSizes` and receiving the resized `RenderFrame`, incoming frames may briefly carry the old `(cols, rows)`; always clip rendering to `min(pane.rows.len(), content_rows)` without crashing or stretching.
+- **OSC 8 clickable hyperlinks:** When `WireRow.links` is present (and optional regex URL fallback), underline hovered links while `Ctrl` is held and open `link.uri` via `ShellExecuteW` on `Ctrl+Click` (validating `http://` / `https://` / `file://` schemes).
+
 ### Win32 Hidden-Pipe Transport Architecture
 1. Create two anonymous pipe pairs (`CreatePipe` with `bInheritHandle = TRUE` on child ends, `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` on parent ends) for child `stdin` and `stdout` (plus optional `stderr` pipe for diagnostics/toast on startup failure).
 2. Spawn `wsl.exe -- bmux bridge [-s <session>]` (or `ssh -T <host> bmux bridge ...`) via `CreateProcessW` with `dwCreationFlags = CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`.
@@ -504,7 +568,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 ### Phase 0 — Bridge, Streaming Backpressure & Native-Layout Protocol `[DONE]`
 - [x] `bmux bridge [-s|--session NAME] [--socket PATH]` non-blocking `epoll` stdio ↔ Unix socket relay with auto-daemon startup, `256 KiB` high-water backpressure, half-close on `stdin` EOF, and strictly protocol-clean `stdout`.
 - [x] `FrameCoalescer` in `daemon.blood` (1-in-flight backpressure, 0 ms urgent pushes, ~60 Hz PTY burst coalescing).
-- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>`, `IpcRequest.SetPaneSizes`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach) + DECSCUSR `cursor_shape` forwarding.
+- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>`, `IpcRequest.SetPaneSizes`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach), DECSCUSR `cursor_shape` forwarding, `Pong.version` handshake, and zero-overhead OSC 8 `WireRow.links`.
 - [x] Unit tests (`62/62`) + headless raw-pipe E2E verified.
 
 ### Phase 1 — Minimal GPU Attach Window (MVP, `TerminalBlock` Only) `[NEXT]`
@@ -520,7 +584,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
   - Real `1–2 px` crisp pixel split dividers with hit-slop for mouse dragging (`ResizePane` permille updates; `SetPaneSizes` emitted only when cell counts change).
   - Native block headers (`●`/`○`, block ID + title + dimmed `— subtitle`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
   - Bottom status bar (mode pill `NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME`, session chip, attention counters, flash message, progressive hints).
-- [ ] **P2.2 Mouse & selection:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `ResizePane` permille), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, and child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass).
+- [ ] **P2.2 Mouse, selection & OSC 8 hyperlinks:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `ResizePane` permille), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass, and `Ctrl+Click` opening of `WireRow.links` OSC 8 hyperlinks + regex URLs via `ShellExecuteW` after `http://`/`https://`/`file://` scheme validation).
 - [ ] **P2.3 Native clipboard & OSC 52 bridge:** Write incoming `IpcResponse.Yanked` (from `YankSelection`, `YankPane`, or child OSC 52 / Kitty OSC 5522) directly to the Win32 clipboard (`OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)`) with brief status-bar flash; paste from Win32 clipboard via `PaneInputEvent.Paste`.
 - [ ] **P2.4 Live theme & OS appearance sync:** Load `~/.config/bmux/config.toml` (or Windows `%APPDATA%\bmux-gui\config.toml`), support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `WM_SETTINGCHANGE` → `theme = "auto"` + `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetColorScheme`.
 - **Exit gate:** Full parity with `bmux attach` TUI features, plus pixel-crisp native chrome, native Windows clipboard sync, and live Windows dark/light switching.
@@ -545,7 +609,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- bmux bridge -s gui-test`, verify `Ping` → `Pong`, `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()` (zero lost header row), `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree`, `ResizePane` → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
 2. **Co-attach test:** Attach both `bmux-gui.exe` (Windows) and `bmux attach` (Linux/WSL2) to the same session; verify both stay in sync on splits, zoom, input, and negotiated resize restore on detach.
 3. **Burst backpressure test:** Run `seq 1 50000` in a pane; verify UI remains responsive, memory stays bounded, and final line `50000` renders promptly with no stale backlog.
-4. **Clipboard & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar state, and notification.
+4. **Clipboard, OSC 8 links & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; print an OSC 8 link (`\033]8;;https://example.com\033\\docs\033]8;;\033\\`) → verify `WireRow.links` hover underline + `Ctrl+Click` opens browser; emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar state, and notification.
 5. **Input matrix test:** Verify `Ctrl+Enter`, `Shift+Enter`, `Ctrl+b T` (Shift + uppercase), `Alt+h/j/k/l`, `Alt+n`, `Alt+1..9`, bracketed paste, and CJK IME commit inside `bash`, `vim`, and Claude Code.
 
 ---
@@ -553,4 +617,4 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 ## 7. Open Decisions
 - **Repository layout:** Keep `bmux-gui` as a separate repository (clean Windows-only CI/release cadence, depends on `bmux` protocol spec) vs. a Blood sub-workspace inside `bmux` (shared `protocol.blood` / `keymap.blood` / `mouse.blood` / `theme.blood` directly).
 - **Platform rollout:** Ship Windows-only (`libs/ui/win` D3D12 + DirectWrite) first for fastest WSL2 daily-driver payoff vs. building Windows + Linux (`libs/gui2/linux`) in parallel from Phase 1.
-- **Future dynamic UI blocks (post-MVP):** Decide later whether dynamic UI blocks live purely in `bmux-gui` or are daemon-owned (so agents/CLI can spawn and update dynamic UI blocks via `bmux` IPC across sessions, while TUI clients show a text fallback or summary).
+- **Future dynamic UI blocks (post-MVP):** Decide later whether dynamic UI blocks live purely in `bmux-gui` (with a client-side layout overlay around `RenderFrame.layout_tree`) or are daemon-owned (extending `WireLayoutNode` with a non-terminal block leaf so agents/CLI can spawn dynamic UI blocks inside the same shared split tree alongside terminal panes, while TUI clients render a text fallback/summary).

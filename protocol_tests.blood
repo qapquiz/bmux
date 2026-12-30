@@ -152,4 +152,17 @@ test "WireLayoutNode and SetPaneSizes round-trip through JSON" {
         ],
     }
     assert std.json.decode<IpcRequest>(std.json.encode(sreq))? == sreq
+
+    // WireRow omits empty links on the wire (zero overhead) and round-trips OSC 8 links when present.
+    let plain_row = WireRow { bg_spans: [], runs: [] }
+    let plain_json = std.json.encode(plain_row)
+    assert !plain_json.contains("links")
+    assert std.json.decode<WireRow>(plain_json)? == plain_row
+
+    let linked_row = WireRow {
+        bg_spans: [],
+        runs: [],
+        links: [WireLinkSpan { start_col: 0u64, end_col: 4u64, uri: "https://example.com" }],
+    }
+    assert std.json.decode<WireRow>(std.json.encode(linked_row))? == linked_row
 }

@@ -70,9 +70,18 @@ pub struct WireRun {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct WireLinkSpan {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub uri: str,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct WireRow {
     pub bg_spans: Vec<WireBgSpan>,
     pub runs: Vec<WireRun>,
+    @std.Json(omit_empty)
+    pub links: Vec<WireLinkSpan> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -289,6 +298,7 @@ pub enum IpcResponse {
     Pong {
         pid: u32,
         session: str,
+        version: str = "",
     },
     Session(SessionSnapshot),
     Frame(RenderFrame),

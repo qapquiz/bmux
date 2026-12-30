@@ -599,7 +599,15 @@ priv fn build_wire_pane_frame(mut pane: LivePane, rect: Rect) -> WirePaneFrame {
                 attrs: convert_vt_attrs(st),
             })
         }
-        wire_rows.push(WireRow { bg_spans: bgs, runs })
+        let links: Vec<WireLinkSpan> = []
+        for lk in snap.rows[ri].links {
+            links.push(WireLinkSpan {
+                start_col: lk.start_col,
+                end_col: lk.end_col,
+                uri: lk.uri.clone(),
+            })
+        }
+        wire_rows.push(WireRow { bg_spans: bgs, runs, links })
     }
 
     let mouse_tracking: u8 = match pane.term.modes.mouse_tracking {
@@ -725,6 +733,7 @@ priv fn Daemon.handle_request(
             d.queue_response(client_idx, .Pong {
                 pid: std.sys.Process.pid(),
                 session: d.session_name.clone(),
+                version: BMUX_VERSION,
             })
         }
         .KillServer => {
