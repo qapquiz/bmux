@@ -34,10 +34,10 @@ struct BlockMeta {
 ```
 
 **Clean Host ↔ Block Seam (Keep Minimal — No Speculative Dynamic UI Yet):**
-1. **Block Host / Shell owns workspace chrome & routing:** Sidebar, status bar, split tree & draggable pixel dividers, block headers (active dot, title, `ZOOM +N`, status/progress badge), focus & zoom state, global keybindings (`Ctrl+b` prefix, direct `Alt` chords), clipboard, notifications, and `ThemePalette`. The shell operates strictly in **pixels/DIPs** and `BlockMeta` — never assuming every block is a monospace cell grid.
+1. **Block Host / Shell owns workspace chrome & pixel layout:** Sidebar, status bar, walking `RenderFrame.layout_tree` (or full stage when `zoomed_pane` is set) into exact pixel rects + `1–2 px` draggable split dividers, block headers (any pixel height or `0 px` headerless; active dot, title, `ZOOM +N`, status/progress badge), focus & zoom state, global keybindings (`Ctrl+b` prefix, direct `Alt` chords), clipboard, notifications, and `ThemePalette`. The shell operates strictly in **pixels/DIPs** and `BlockMeta` — never assuming every block is a monospace cell grid.
 2. **Each `Block` owns its content rect:** Given a pixel `content_rect` (below the block header) and `ThemePalette`, the block handles:
    - **Render:** Emit D3D12 quads + DirectWrite text clipped to `content_rect` (`TerminalBlock` renders `WireBgSpan` + `WireRun` + DECSCUSR cursor + selection/copy cursor).
-   - **Resize / Metrics:** `TerminalBlock` converts pixel `content_rect` → monospace `(cols, rows)` for `Attach`/`ResizeClient`; future dynamic UI blocks lay out directly in pixels/DIPs.
+   - **Resize / Metrics:** `TerminalBlock` computes `cols = max(1, floor(content_w / cell_w))`, `rows = max(1, floor(content_h / cell_h))` and reports exact per-pane sizes to the daemon via `SetPaneSizes` whenever any pane's cell dimensions change; future dynamic UI blocks lay out directly in pixels/DIPs with zero terminal-cell coupling.
    - **Input:** Receives block-local key/IME/paste/focus/pointer/wheel events (with pixel coords relative to `content_rect`) whenever global shell shortcuts do not consume them. `TerminalBlock` translates block-local pixels → 0-based terminal `(col, row)` for selection and `PaneInputEvent.{Key, Paste, Focus, Mouse}`.
 3. **Current scope rule:** Implement **only `BlockKind.Terminal(TerminalBlock)`** in Phases 1–2; do not build speculative dynamic-UI schemas or widgets yet — just keep the `Block` / `BlockMeta` / `content_rect` boundary clean so adding a new `BlockKind` later is purely additive.
 
@@ -94,8 +94,9 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 | Variant | Exact JSON Wire Shape | Attached Reply | Notes |
 |---|---|---|---|
 | `Ping` | `"Ping"` | `Pong` | Health / liveness check. |
-| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. `sidebar_width` defaults to `26` (clamped `16..=48`). |
-| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16}}` | `Frame` | Updates client viewport, re-negotiates multi-client stage size, resizes PTYs/`vt.Terminal`s. |
+| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. Set **`native_layout: true`** for `bmux-gui` (default `false` for TUI). When `native_layout: true`, initial auto-created pane uses exact `(cols, rows)` without TUI sidebar/header subtraction. |
+| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` | Updates client viewport (TUI sizing, or optional fallback stage dims for `FocusDirection` on native clients). `native_layout` defaults to `false` (sticky once `true`). |
+| `SetPaneSizes` | `{"SetPaneSizes":{"sizes":[{"pane_id":u64,"cols":u16,"rows":u16},...]}}` | `Frame` | **Native GUI primary resize API.** Sets exact 1:1 `(cols, rows)` (clamped `>= 1`, unknown `pane_id`s ignored) per pane for this client, triggers per-pane multi-client negotiation + PTY/VT resize, and pushes an urgent `Frame`. |
 | `Detach` | `"Detach"` | `"Ok"` | Leaves streaming mode, re-negotiates remaining clients, closes connection after flush. |
 | `SetColorScheme` | `{"SetColorScheme":{"light":bool}}` | *(none)* | Updates `vt.Terminal.set_color_scheme` and emits DEC 2031 (`CSI ? 997 ; 1/2 n`) to subscribed child panes. |
 | `PaneInput` (`Key`) | `{"PaneInput":{"0":{"Key":{"pane_id":u64\|null,"code":u32,"mods":u8,"kind":u8,"key":u32,"us_key":u32}}}}` | *(none; PTY echo triggers `Frame`)* | `pane_id: null` targets active pane. `us_key: 0` means `.None`. Auto-scrolls pane to bottom on press/repeat if scrolled back. |
@@ -152,11 +153,22 @@ RenderFrame {
     seq: u64,                     // Monotonically increasing frame counter
     cols: u16,                    // Echo of client's requested total cols
     rows: u16,                    // Echo of client's requested total rows
-    sidebar_visible: bool,        // Effective sidebar visibility (false if cols < 48)
-    sidebar_width: u16,           // Effective sidebar width in cells (0 when hidden)
+    sidebar_visible: bool,        // Effective sidebar visibility (TUI)
+    sidebar_width: u16,           // Effective sidebar width in cells (TUI; 0 when hidden)
     session: SessionSnapshot,     // Full metadata for all workspaces & panes
-    dividers: Vec<Divider>,       // Split dividers in active workspace (empty when zoomed)
+    layout_tree: Option<WireLayoutNode>, // Real active workspace split topology (preserved even when zoomed!)
+    dividers: Vec<Divider>,       // TUI cell-space split dividers (empty when zoomed)
     panes: Vec<WirePaneFrame>,    // Visible panes in active workspace (only zoomed pane when zoomed)
+}
+
+WireLayoutNode =
+    | {"Leaf":{"pane_id":u64}}
+    | {"Split":{"axis":SplitAxis,"ratio_permille":u16,"first":WireLayoutNode,"second":WireLayoutNode}}
+
+PaneSizeSpec {
+    pane_id: u64,
+    cols: u16,                    // Exact inner terminal columns (>= 1)
+    rows: u16,                    // Exact inner terminal rows (>= 1)
 }
 
 SessionSnapshot {
@@ -310,38 +322,31 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
   2. Holding `Shift` or `Alt` (or being in copy mode) bypasses child mouse tracking so wheel scrolls `bmux` scrollback and left-drag selects text even inside Claude Code / `vim` / `htop`.
   3. Otherwise, if `pane.mouse_tracking > 0` (or `pane.alt_screen` for wheel), forward `PaneInputEvent.Mouse` with **0-based pane-inner-local** `(col, row)`.
 
-### Layout & Coordinate Rules (Verified from `layout.blood` & `daemon.blood`)
-The daemon computes pane rectangles in whole-cell coordinates from the client's `(cols, rows, sidebar_visible, sidebar_width)`:
+### Layout & Coordinate Rules (Split-Tree Ownership in Daemon, Pixel Layout in `bmux-gui`)
 
-```text
-main_h = (rows >= 2) ? (rows - 1) : rows        // Bottom 1 row reserved for status bar
-req_w  = (sidebar_width == 0) ? 26 : clamp(sidebar_width, 16, 48)
+`bmux` cleanly separates **topology ownership** (daemon) from **pixel geometry ownership** (`bmux-gui`):
 
-if sidebar_visible && cols >= 48:
-    sb_w    = (cols >= req_w + 30) ? req_w : 20
-    stage_x = sb_w + 1                           // 1 cell column for sidebar separator
-    stage_w = max(1, cols - stage_x)
-else:
-    sb_w    = 0
-    stage_x = 0
-    stage_w = cols
-
-pane_inner_rect(pane.rect):
-    if pane.rect.h >= 3:
-        { x: pane.rect.x, y: pane.rect.y + 1, w: pane.rect.w, h: pane.rect.h - 1 }
-        // Top 1 row (pane.rect.y) is reserved for the pane header!
-    else:
-        pane.rect
-```
-
-> **Important for `bmux-gui` native pixel chrome:**
-> - **Option A (recommended for Phase 2+ native pixel chrome):** Compute the pixel area of the **pane stage** (window width minus native pixel sidebar width, window height minus native pixel status bar height), convert that stage rect into whole terminal cells `(stage_cols, stage_rows)` using DirectWrite's monospace `(cell_w, cell_h)`, and send `Attach` / `ResizeClient` with:
->   - `cols = stage_cols`
->   - `rows = stage_rows + 1` *(because daemon always subtracts 1 row for `main_h`)*
->   - `sidebar_visible = false, sidebar_width = 0`
->   Then `pane.rect` coordinates start directly at `(0, 0)` inside the GUI's pane stage! Each pane's `pane.rect.y` reserves 1 row height for its native GPU pane header, and `pane.rows` has exact height `pane.rect.h - 1` (when `h >= 3`), matching the PTY `TIOCSWINSZ` 1:1 with zero wasted cells.
-> - **Option B (Phase 1 MVP):** Send full-window `(total_cols, total_rows, sidebar_visible: true, sidebar_width: 26)` and map cell `(x, y)` directly to pixel `(x * cell_w, y * cell_h)`.
-> - **Multi-client negotiation:** When both `bmux-gui` and a smaller TUI/SSH client attach simultaneously, the daemon negotiates `(min_stage_w, min_stage_h)` so neither client clips. Always render using `pane.rect` and `pane.rows.len()` from each incoming `RenderFrame` rather than assuming panes fill the entire window.
+1. **Daemon owns the split tree (`layout_tree`):**
+   - Every `RenderFrame` carries `layout_tree: Option<WireLayoutNode>` with the active workspace's real binary split tree (`Leaf { pane_id }` and `Split { axis, ratio_permille, first, second }`, where `ratio_permille` is clamped `100..=900`).
+   - When the active workspace has `zoomed_pane != null`, `layout_tree` **still carries the full underlying split tree** (so the GUI never loses topology), while `zoomed_pane` tells the GUI to render only that pane across the full stage rect (and `RenderFrame.panes` contains only the zoomed pane).
+2. **`bmux-gui` owns pixel layout (`native_layout: true` + `SetPaneSizes`):**
+   - Connect with `{"Attach":{"cols":stage_cols,"rows":stage_rows,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}`.
+   - Compute the pixel stage rect (`window_px` minus native pixel sidebar & status bar).
+   - Walk `layout_tree` recursively in pixels (or assign the full pixel stage rect to `zoomed_pane`):
+     - For `Split { axis: "Horizontal", ratio_permille, first, second }`: divide available width minus a crisp `1–2 px` vertical divider gap using `ratio_permille / 1000.0` (zero wasted cell columns!).
+     - For `Split { axis: "Vertical", ratio_permille, first, second }`: divide available height minus a crisp `1–2 px` horizontal divider gap using `ratio_permille / 1000.0` (zero wasted cell rows!).
+   - Inside each pane's pixel box, reserve **any desired pixel header height** (e.g., `24–28 px` DIPs, or **`0 px` for headerless panes**) — the remaining `content_rect` is the terminal viewport.
+   - For each visible `TerminalBlock`, compute exact cell dims from DirectWrite monospace metrics:
+     ```text
+     cols = max(1, floor(content_rect.w / cell_w))
+     rows = max(1, floor(content_rect.h / cell_h))
+     ```
+   - Send `SetPaneSizes` **only when any visible pane's `(cols, rows)` changed** (window resize, DPI/font change, sidebar toggle, split/close/zoom, or divider drag crossing a cell boundary).
+   - **Smooth pixel divider dragging:** While dragging a divider in pixels, compute `delta_permille = round(delta_px * 1000 / split_span_px)` and send `ResizePane { pane_id, axis, delta_permille }` (which smoothly updates `ratio_permille` in `layout_tree`). Only emit `SetPaneSizes` when a pane's integer `(cols, rows)` actually changes.
+3. **Multi-Client Per-Pane Negotiation (Verified in `layout.blood` & `daemon.blood`):**
+   - **GUI-only (`native_layout: true`):** Every pane's PTY and `vt.Terminal` are resized to the **exact 1:1 `(cols, rows)`** sent in `SetPaneSizes` — zero daemon-subtracted header rows, zero 1-cell divider gaps. Newly spawned panes (before the GUI's first `SetPaneSizes`) keep their initial spawned size and are never shrunk to `0`.
+   - **TUI + GUI simultaneously:** For each pane, the daemon computes `min(tui_inner, gui_pane_size)` per dimension (`negotiate_pane_dims`) so neither client clips. Detaching or disconnecting either client immediately restores the other client's exact dimensions. Always render using `pane.rows.len()` and `PaneView.{cols, rows}` from each incoming `RenderFrame`.
+   - **TUI-only (`native_layout: false`):** 100% unchanged legacy whole-cell layout (`compute_workspace_area_with` + `pane_inner_rect`).
 
 ### Real Captured Wire Examples (Live `./bmux bridge` Output)
 
@@ -353,15 +358,39 @@ pane_inner_rect(pane.rect):
 {"Pong":{"pid":82301,"session":"demo"}}
 ```
 
-#### 2. Attach & Initial `RenderFrame`
+#### 2. Native GUI Attach (`native_layout: true`) & Exact `SetPaneSizes`
 ```json
-// Client -> bmux bridge
-{"Attach":{"cols":80,"rows":24,"sidebar_visible":true,"sidebar_width":26}}
-// bmux bridge -> Client (rows truncated for brevity; actual array has 22 rows)
-{"Frame":{"0":{"seq":1,"cols":80,"rows":24,"sidebar_visible":true,"sidebar_width":26,"session":{"session_name":"demo","pid":82301,"active_ws":1,"active_pane":1,"attention_pane":null,"outer_osc7501":"\u001b]7501;state=clear\u001b\\","workspaces":[{"id":1,"name":"main","active_pane":1,"zoomed_pane":null,"pane_ids":[1]}],"panes":[{"id":1,"workspace_id":1,"title":"","cwd":"","command":"","alive":true,"exit_code":null,"rows":22,"cols":53,"status":{"pane_id":1,"state":"Idle","kind":"","progress":null,"app":"","title":"","msg":"","needs_attention":false,"record_count":0}}]},"dividers":[],"panes":[{"pane_id":1,"rect":{"x":27,"y":0,"w":53,"h":23},"cursor_visible":true,"cursor_row":0,"cursor_col":0,"scrollback_len":0,"scroll_offset":0,"mouse_tracking":0,"alt_screen":false,"kitty_event_types":false,"rows":[{"bg_spans":[],"runs":[]}]}]}}}
+// Client -> bmux bridge (initial exact 80x29 pane, zero lost header row)
+{"Attach":{"cols":80,"rows":29,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}
+
+// bmux bridge -> Client (RenderFrame includes layout_tree; rows array has exact 29 rows)
+{"Frame":{"0":{"seq":1,"cols":80,"rows":29,"sidebar_visible":false,"sidebar_width":0,"session":{"session_name":"gui","pid":82301,"active_ws":1,"active_pane":1,"attention_pane":null,"outer_osc7501":"\u001b]7501;state=clear\u001b\\","workspaces":[{"id":1,"name":"main","active_pane":1,"zoomed_pane":null,"pane_ids":[1]}],"panes":[{"id":1,"workspace_id":1,"title":"","cwd":"","command":"","alive":true,"exit_code":null,"rows":29,"cols":80,"status":{"pane_id":1,"state":"Idle","kind":"","progress":null,"app":"","title":"","msg":"","needs_attention":false,"record_count":0}}]},"layout_tree":{"Leaf":{"pane_id":1}},"dividers":[],"panes":[{"pane_id":1,"rect":{"x":0,"y":0,"w":80,"h":28},"cursor_visible":true,"cursor_row":0,"cursor_col":0,"cursor_shape":2,"scrollback_len":0,"scroll_offset":0,"mouse_tracking":0,"alt_screen":false,"kitty_event_types":false,"rows":[{"bg_spans":[],"runs":[]}]}]}}}
+
+// Client -> bmux bridge (exact per-pane resize after pixel layout)
+{"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":92,"rows":31}]}}
 ```
 
-#### 3. Styled `WireRow` with Truecolor `Rgb` `WireBgSpan` + `WireRun` (`ATTR_BOLD = 1`) and `Indexed` Color
+#### 3. Split, Pixel-Ratio Resize & Independent `SetPaneSizes` (`layout_tree` Updates)
+```json
+// SplitPane (horizontal) -> daemon pushes Frame with Split layout_tree:
+{"SplitPane":{"target_pane":null,"axis":"h","command":"","cwd":"","cols":0,"rows":0}}
+// layout_tree in returned Frame:
+{"Split":{"axis":"Horizontal","ratio_permille":500,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":2}}}}
+
+// Client lays out both panes in pixels and sends independent exact cell sizes:
+{"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":50,"rows":29},{"pane_id":2,"cols":62,"rows":29}]}}
+
+// Smooth divider drag via ResizePane -> layout_tree updates ratio_permille to 650:
+{"ResizePane":{"pane_id":1,"axis":"h","delta_permille":150}}
+// layout_tree in returned Frame:
+{"Split":{"axis":"Horizontal","ratio_permille":650,"first":{"Leaf":{"pane_id":1}},"second":{"Leaf":{"pane_id":2}}}}
+
+// ToggleZoomPane -> zoomed_pane=2, panes=[pane 2], while layout_tree preserves full Split topology!
+{"ToggleZoomPane":{"pane_id":null}}
+{"SetPaneSizes":{"sizes":[{"pane_id":2,"cols":112,"rows":29}]}}
+```
+
+#### 4. Styled `WireRow` with Truecolor `Rgb` `WireBgSpan` + `WireRun` (`ATTR_BOLD = 1`) and `Indexed` Color
 ```json
 // Truecolor bg_span + bold RGB fg/bg run:
 {"bg_spans":[{"start_col":0,"end_col":2,"color":{"Rgb":{"r":30,"g":40,"b":60}}}],"runs":[{"start_col":0,"text":"HI","fg":{"Rgb":{"r":250,"g":180,"b":40}},"bg":{"Rgb":{"r":30,"g":40,"b":60}},"attrs":1}]}
@@ -369,7 +398,7 @@ pane_inner_rect(pane.rect):
 {"bg_spans":[],"runs":[{"start_col":0,"text":"bmux","fg":{"Indexed":{"0":6}},"bg":"Default","attrs":1}]}
 ```
 
-#### 4. Input Forwarding (`Key`, `Paste`, `Focus`, `Mouse`) — Note `{"0": ...}` Tuple Wrapper
+#### 5. Input Forwarding (`Key`, `Paste`, `Focus`, `Mouse`) — Note `{"0": ...}` Tuple Wrapper
 ```json
 {"PaneInput":{"0":{"Key":{"pane_id":null,"code":97,"mods":0,"kind":1,"key":97,"us_key":0}}}}
 {"PaneInput":{"0":{"Paste":{"pane_id":1,"text":"hello"}}}}
@@ -377,26 +406,13 @@ pane_inner_rect(pane.rect):
 {"PaneInput":{"0":{"Mouse":{"pane_id":1,"focus":true,"kind":0,"button":0,"col":2,"row":1,"mods":0}}}}
 ```
 
-#### 5. Resize, Split (with `Divider`), Zoom (with `zoomed_pane`), and Clean Detach
+#### 6. Clean Detach, OSC 7501 Blocked Status & Clipboard `Yanked` / `Error`
 ```json
-// ResizeClient -> daemon pushes updated Frame with cols=100, rows=30
-{"ResizeClient":{"cols":100,"rows":30,"sidebar_visible":true,"sidebar_width":26}}
-
-// SplitPane (horizontal) -> daemon pushes Frame with dividers=[{"axis":"Horizontal","x":63,"y":0,"len":29}] and 2 panes
-{"SplitPane":{"target_pane":null,"axis":"h","command":"","cwd":"","cols":0,"rows":0}}
-
-// ToggleZoomPane -> while attached, daemon pushes Frame with zoomed_pane=2, dividers=[], panes=[{pane_id:2, rect:{x:27,y:0,w:73,h:29}, ...}]
-{"ToggleZoomPane":{"pane_id":null}}
-// (When detached, ToggleZoomPane replies: {"Zoomed":{"ws_id":1,"pane_id":2,"zoomed":false}})
-
-// Detach -> daemon replies "Ok" and closes stream cleanly
+// Detach -> daemon replies "Ok" and closes stream cleanly (re-negotiating remaining clients)
 "Detach"
 // Response:
 "Ok"
-```
 
-#### 6. OSC 7501 Blocked Status & Clipboard `Yanked` / `Error`
-```json
 // Status snapshot entry with OSC 7501 blocked:permission + progress 68%:
 {"pane_id":1,"state":"Blocked","kind":"permission","progress":68,"app":"claude","title":"Approve tool","msg":"Run tests?","needs_attention":true,"record_count":1}
 // Aggregated outer_osc7501 string:
@@ -485,25 +501,26 @@ pane_inner_rect(pane.rect):
 
 ## 5. Phased Implementation Plan
 
-### Phase 0 — Bridge & Streaming Backpressure `[DONE in bmux v0.1.10]`
+### Phase 0 — Bridge, Streaming Backpressure & Native-Layout Protocol `[DONE]`
 - [x] `bmux bridge [-s|--session NAME] [--socket PATH]` non-blocking `epoll` stdio ↔ Unix socket relay with auto-daemon startup, `256 KiB` high-water backpressure, half-close on `stdin` EOF, and strictly protocol-clean `stdout`.
 - [x] `FrameCoalescer` in `daemon.blood` (1-in-flight backpressure, 0 ms urgent pushes, ~60 Hz PTY burst coalescing).
-- [x] Unit tests (`57/57`) + headless raw-pipe E2E verified.
+- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>`, `IpcRequest.SetPaneSizes`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach) + DECSCUSR `cursor_shape` forwarding.
+- [x] Unit tests (`62/62`) + headless raw-pipe E2E verified.
 
 ### Phase 1 — Minimal GPU Attach Window (MVP, `TerminalBlock` Only) `[NEXT]`
 - [ ] **P1.1 Project scaffold, `Block` seam & Win32 pipe bridge:** Set up `bmux-gui` Blood package referencing `pkg/ui` / `libs/ui/win` + `ui.tokens`; define the minimal `Block` / `BlockKind.Terminal(TerminalBlock)` / `BlockMeta` host seam; implement Win32 hidden-pipe `BridgeProcess` (`CreateProcessW` + `CREATE_NO_WINDOW` + reader thread + `WM_APP_BRIDGE_MSG` wakeup) and JSON frame codec matching the `{"0":...}` tuple rules above.
-- [ ] **P1.2 Monospace cell grid & `Attach`/`ResizeClient`:** Inside `TerminalBlock`, measure DirectWrite monospace cell dimensions `(cell_w, cell_h)` at window DPI, convert the stage pixel rect to cell dimensions, send initial `Ping` + `Attach` + `SetColorScheme`, and send `ResizeClient` on `WM_SIZE` / `WM_DPICHANGED`.
+- [ ] **P1.2 Pixel layout walker, monospace metrics & `SetPaneSizes`:** Measure DirectWrite monospace cell dimensions `(cell_w, cell_h)` at window DPI, send initial `Ping` + `Attach { native_layout: true, ... }` + `SetColorScheme`, walk `RenderFrame.layout_tree` (or `zoomed_pane`) into pixel rects, and send `SetPaneSizes` whenever any visible block's `floor(content_w / cell_w)` or `floor(content_h / cell_h)` changes (`WM_SIZE`, `WM_DPICHANGED`, split/close/zoom).
 - [ ] **P1.3 `TerminalBlock` cell renderer:** Render `RenderFrame.panes` inside each block's pixel `content_rect` via D3D12 quads (`WireBgSpan` + run backgrounds + DECSCUSR block/underline/bar cursor from `cursor_shape`) and DirectWrite shaped `WireRun` text with full SGR `attrs` (`Bold`, `Dim`, `Italic`, `Underline`, `Reverse`, `Hidden`, `Strike`, `Undercurl`, `Overline`) and ANSI-16 / xterm-256 / 24-bit RGB color resolution.
 - [ ] **P1.4 Shell input & `KeyRouter` port:** Translate Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN`/`WM_CHAR`/`WM_KEYUP` + IME (`ui_ime.h`) + `Ctrl+V`/middle-click paste + `WM_SETFOCUS`/`WM_KILLFOCUS` through shell `KeyRouter` (configurable `Ctrl+b` prefix, direct `Alt` chords, copy/rename modes, standalone modifier filtering), dispatching unconsumed events to the focused block (`TerminalBlock` → `PaneInputEvent.{Key, Paste, Focus}`) and shell commands to workspace/split/zoom IPC requests.
 - **Exit gate:** Launch `bmux-gui.exe` on Windows → auto-connects to WSL2 `bmux` → interactive shell, `vim`/Neovim (with DECSCUSR bar/block cursor), Claude Code, splits (`Ctrl+b %`/`"`), zoom (`Ctrl+b z`), IME, and live co-attach with a Linux `bmux attach` TUI all work cleanly with zero ConPTY.
 
 ### Phase 2 — Native GPU Chrome, Mouse, Clipboard & Theme Sync
-- [ ] **P2.1 Native GPU block chrome:** Switch to Stage-only `Attach` (`sidebar_visible: false`) and draw pixel-crisp native D3D12 shell chrome driven by `BlockMeta` and `ThemePalette` tokens:
+- [ ] **P2.1 Native GPU block chrome:** Draw pixel-crisp native D3D12 shell chrome driven by `layout_tree`, `BlockMeta`, and `ThemePalette` tokens (with arbitrary pixel header height or optional `0 px` headerless panes):
   - Left sidebar (session header, collapsible workspaces with `◆` background attention indicator & `Z` zoom tag, block cards with `▎` accent bars, 10-frame braille spinner, Unicode OSC 7501 badges, smooth GPU progress bars, truncated messages).
-  - 1–2 px crisp split dividers with hit-slop for mouse dragging (`ResizePane`).
+  - Real `1–2 px` crisp pixel split dividers with hit-slop for mouse dragging (`ResizePane` permille updates; `SetPaneSizes` emitted only when cell counts change).
   - Native block headers (`●`/`○`, block ID + title + dimmed `— subtitle`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
   - Bottom status bar (mode pill `NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME`, session chip, attention counters, flash message, progressive hints).
-- [ ] **P2.2 Mouse & selection:** Shell hit-tests sidebar, dividers (dragging smoothly in pixels → `delta_permille`), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, and child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass).
+- [ ] **P2.2 Mouse & selection:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `ResizePane` permille), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, and child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass).
 - [ ] **P2.3 Native clipboard & OSC 52 bridge:** Write incoming `IpcResponse.Yanked` (from `YankSelection`, `YankPane`, or child OSC 52 / Kitty OSC 5522) directly to the Win32 clipboard (`OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)`) with brief status-bar flash; paste from Win32 clipboard via `PaneInputEvent.Paste`.
 - [ ] **P2.4 Live theme & OS appearance sync:** Load `~/.config/bmux/config.toml` (or Windows `%APPDATA%\bmux-gui\config.toml`), support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `WM_SETTINGCHANGE` → `theme = "auto"` + `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetColorScheme`.
 - **Exit gate:** Full parity with `bmux attach` TUI features, plus pixel-crisp native chrome, native Windows clipboard sync, and live Windows dark/light switching.
@@ -525,7 +542,7 @@ pane_inner_rect(pane.rect):
 ---
 
 ## 6. Verification Checklist (for Windows Implementation)
-1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- bmux bridge -s gui-test`, verify `Ping` → `Pong`, `Attach` → `Frame`, `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Divider`, `ToggleZoomPane` → `zoomed_pane`, `SetColorScheme`, `Detach` → `Ok`.
+1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- bmux bridge -s gui-test`, verify `Ping` → `Pong`, `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()` (zero lost header row), `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree`, `ResizePane` → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
 2. **Co-attach test:** Attach both `bmux-gui.exe` (Windows) and `bmux attach` (Linux/WSL2) to the same session; verify both stay in sync on splits, zoom, input, and negotiated resize restore on detach.
 3. **Burst backpressure test:** Run `seq 1 50000` in a pane; verify UI remains responsive, memory stays bounded, and final line `50000` renders promptly with no stale backlog.
 4. **Clipboard & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar state, and notification.

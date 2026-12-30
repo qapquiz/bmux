@@ -109,3 +109,44 @@ test "multi-client stage negotiation takes smallest width and height" {
     assert w == 73u16
     assert h == 24u16
 }
+
+test "LayoutTree.to_wire converts single leaf and nested splits with ratios" {
+    let single = LayoutTree.single(1u64)
+    assert single.to_wire() == .Some(.Leaf { pane_id: 1u64 })
+
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(2u64, 3u64, .Vertical)
+    assert t.resize(1u64, .Horizontal, 150i32) // 650 permille
+    assert t.resize(2u64, .Vertical, -100i32)  // 400 permille
+
+    let expected = WireLayoutNode.Split {
+        axis: .Horizontal,
+        ratio_permille: 650u16,
+        first: .Leaf { pane_id: 1u64 },
+        second: .Split {
+            axis: .Vertical,
+            ratio_permille: 400u16,
+            first: .Leaf { pane_id: 2u64 },
+            second: .Leaf { pane_id: 3u64 },
+        },
+    }
+    assert t.to_wire() == .Some(expected)
+}
+
+test "negotiate_pane_dims supports TUI-only, exact GUI-only, and TUI+GUI min" {
+    let empty: Vec<(u16, u16)> = []
+    assert negotiate_pane_dims(.Some((53u16, 22u16)), empty.view_of()) == .Some((53u16, 22u16))
+    assert negotiate_pane_dims(.None, empty.view_of()) is .None
+
+    let gui_only: [(u16, u16); 1] = [(80u16, 29u16)]
+    assert negotiate_pane_dims(.None, gui_only) == .Some((80u16, 29u16))
+    let gui_zero: [(u16, u16); 1] = [(0u16, 0u16)]
+    assert negotiate_pane_dims(.None, gui_zero) == .Some((1u16, 1u16))
+
+    let two_guis: [(u16, u16); 2] = [(120u16, 29u16), (90u16, 40u16)]
+    assert negotiate_pane_dims(.None, two_guis) == .Some((90u16, 29u16))
+
+    let narrow_gui: [(u16, u16); 1] = [(40u16, 35u16)]
+    assert negotiate_pane_dims(.Some((53u16, 22u16)), narrow_gui) == .Some((40u16, 22u16))
+}

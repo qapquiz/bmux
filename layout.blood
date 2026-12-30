@@ -87,6 +87,29 @@ pub fn negotiate_stage_dims(stages: [Rect]) -> (u16, u16) {
     (if min_w == 0u16 { 1u16 } else { min_w }, if min_h == 0u16 { 1u16 } else { min_h })
 }
 
+/// Negotiates `(cols, rows)` for a single pane across an optional TUI inner-rect constraint
+/// and zero or more native-GUI `SetPaneSizes` constraints, taking `min` per dimension.
+/// Returns `.None` when no client constrains the pane yet (preserving its current live size).
+pub fn negotiate_pane_dims(
+    tui_inner: Option<(u16, u16)>,
+    native_sizes: [(u16, u16)],
+) -> Option<(u16, u16)> {
+    let best: Option<(u16, u16)> = match tui_inner {
+        .Some((w, h)) => .Some((std.num.max(w, 1u16), std.num.max(h, 1u16)))
+        .None => .None
+    }
+    for i in 0u64..native_sizes.len() {
+        let (nw, nh) = native_sizes[i]
+        let cw = std.num.max(nw, 1u16)
+        let ch = std.num.max(nh, 1u16)
+        best = match best {
+            .None => .Some((cw, ch))
+            .Some((bw, bh)) => .Some((std.num.min(bw, cw), std.num.min(bh, ch)))
+        }
+    }
+    best
+}
+
 /// Returns the inner terminal viewport rect inside a pane box (reserving 1 row for the pane header when `h >= 3`).
 pub fn pane_inner_rect(pane_rect: Rect) -> Rect {
     if pane_rect.h >= 3u16 {
@@ -238,6 +261,24 @@ pub fn LayoutTree.pane_ids(t: LayoutTree) -> Vec<u64> {
         }
     }
     out
+}
+
+priv fn layout_node_to_wire(t: LayoutTree, idx: u64) -> Option<WireLayoutNode> {
+    match t.nodes[idx] {
+        .Leaf { pane_id } => .Some(.Leaf { pane_id })
+        .Split { axis, ratio_permille, first, second } => {
+            let f = layout_node_to_wire(t, first)?
+            let s = layout_node_to_wire(t, second)?
+            .Some(.Split { axis, ratio_permille, first: move f, second: move s })
+        }
+        .Empty => .None
+    }
+}
+
+/// Converts this arena-indexed split tree into a nested JSON-serializable `WireLayoutNode`.
+pub fn LayoutTree.to_wire(t: LayoutTree) -> Option<WireLayoutNode> {
+    let .Some(r) = t.root else { return .None }
+    layout_node_to_wire(t, r)
 }
 
 priv fn split_span(total: u16, ratio_permille: u16) -> (u16, u16, bool) {

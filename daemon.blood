@@ -121,10 +121,12 @@ priv struct ClientConn {
     pub closed: bool,
     pub wait_req: Option<PendingWait>,
     pub attached: bool,
+    pub native_layout: bool,
     pub view_cols: u16,
     pub view_rows: u16,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
+    pub pane_sizes: Map<u64, (u16, u16)>,
     pub pacer: FrameCoalescer,
 }
 
@@ -222,6 +224,9 @@ priv fn Daemon.kill_live_pane(mut d: Daemon, pane_id: u64) needs { BmuxSys, std.
     d.live_panes[idx].pty.kill_and_close()
     let _ = d.live_panes.try_remove(idx)
     d.status.remove_pane(pane_id)
+    for ci in 0u64..d.clients.len() {
+        let _ = d.clients[ci].pane_sizes.remove(pane_id)
+    }
 }
 
 priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.sys.Process } {
@@ -482,10 +487,10 @@ priv fn convert_vt_attrs(s: vt.Style) -> u16 {
     }
 }
 
-priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
+priv fn Daemon.tui_stage_dims(d: Daemon) -> Option<(u16, u16)> {
     let stages: Vec<Rect> = []
     for i in 0u64..d.clients.len() {
-        if d.clients[i].attached && !d.clients[i].closed {
+        if d.clients[i].attached && !d.clients[i].closed && !d.clients[i].native_layout {
             let (_, st) = compute_workspace_area_with(
                 d.clients[i].view_cols,
                 d.clients[i].view_rows,
@@ -495,24 +500,58 @@ priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
             stages.push(st)
         }
     }
+    if stages.is_empty() { .None } else { .Some(negotiate_stage_dims(stages.view_of())) }
+}
+
+priv fn Daemon.negotiated_stage_dims(d: Daemon) -> (u16, u16) {
+    if d.tui_stage_dims() is .Some(dims) { return dims }
+    let stages: Vec<Rect> = []
+    for i in 0u64..d.clients.len() {
+        if d.clients[i].attached && !d.clients[i].closed {
+            stages.push(Rect.new(0u16, 0u16, d.clients[i].view_cols, d.clients[i].view_rows))
+        }
+    }
     negotiate_stage_dims(stages.view_of())
 }
 
-/// Resizes live PTYs and `vt.Terminal` instances in the active workspace to match the
-/// negotiated multi-client stage dimensions (smallest attached client width & height).
+/// Resizes live PTYs and `vt.Terminal` instances in the active workspace using per-pane
+/// multi-client negotiation across TUI clients (`compute_layout` + `pane_inner_rect`) and
+/// native-layout GUI clients (`SetPaneSizes`).
 priv fn Daemon.sync_active_layout_sizes(mut d: Daemon) needs { BmuxSys } {
     let .Some(ws_id) = d.model.active_ws else { return }
     let .Some(ws_idx) = d.model.find_ws_index(ws_id) else { return }
-    let (stage_w, stage_h) = d.negotiated_stage_dims()
-    let layout_res = d.model.workspaces[ws_idx].compute_layout(Rect.new(0u16, 0u16, stage_w, stage_h))
-    for pl in layout_res.panes {
-        let inner = pane_inner_rect(pl.rect)
-        let want_w: u16 = if inner.w == 0u16 { 1u16 } else { inner.w }
-        let want_h: u16 = if inner.h == 0u16 { 1u16 } else { inner.h }
-        if d.find_live_pane(pl.pane_id) is .Some(lidx) {
-            if d.live_panes[lidx].term.cols() != want_w.to_u64() || d.live_panes[lidx].term.rows() != want_h.to_u64() {
-                d.live_panes[lidx].term.resize(want_h.to_u64(), want_w.to_u64())
-                d.live_panes[lidx].pty.resize(want_w, want_h)
+
+    let tui_panes: Map<u64, (u16, u16)> = Map.new()
+    if d.tui_stage_dims() is .Some((tw, th)) {
+        let layout_res = d.model.workspaces[ws_idx].compute_layout(Rect.new(0u16, 0u16, tw, th))
+        for pl in layout_res.panes {
+            let inner = pane_inner_rect(pl.rect)
+            tui_panes.insert(pl.pane_id, (inner.w, inner.h))
+        }
+    }
+
+    let visible_panes: Vec<u64> = if d.model.workspaces[ws_idx].zoomed_pane is .Some(zpid) {
+        [zpid]
+    } else {
+        d.model.workspaces[ws_idx].layout.pane_ids()
+    }
+
+    let native_sizes: Vec<(u16, u16)> = []
+    for pane_id in visible_panes {
+        native_sizes.clear()
+        for ci in 0u64..d.clients.len() {
+            if d.clients[ci].attached && !d.clients[ci].closed && d.clients[ci].native_layout {
+                if d.clients[ci].pane_sizes.lookup(pane_id) is .Some(sz) {
+                    native_sizes.push(sz)
+                }
+            }
+        }
+        if negotiate_pane_dims(tui_panes.lookup(pane_id), native_sizes.view_of()) is .Some((want_w, want_h)) {
+            if d.find_live_pane(pane_id) is .Some(lidx) {
+                if d.live_panes[lidx].term.cols() != want_w.to_u64() || d.live_panes[lidx].term.rows() != want_h.to_u64() {
+                    d.live_panes[lidx].term.resize(want_h.to_u64(), want_w.to_u64())
+                    d.live_panes[lidx].pty.resize(want_w, want_h)
+                }
             }
         }
     }
@@ -605,10 +644,12 @@ priv fn Daemon.build_render_frame(
     let eff_h = if neg_h < raw_stage.h { neg_h } else { raw_stage.h }
     let stage_rect = Rect.new(raw_stage.x, raw_stage.y, eff_w, eff_h)
 
+    let layout_tree: Option<WireLayoutNode> = .None
     let dividers: Vec<Divider> = []
     let pane_frames: Vec<WirePaneFrame> = []
 
     if d.model.active_ws is .Some(ws_id) && d.model.find_ws_index(ws_id) is .Some(ws_idx) {
+        layout_tree = d.model.workspaces[ws_idx].layout.to_wire()
         let layout_res = d.model.workspaces[ws_idx].compute_layout(stage_rect)
         dividers = layout_res.dividers
         for pl in layout_res.panes {
@@ -625,6 +666,7 @@ priv fn Daemon.build_render_frame(
         sidebar_visible: sb_w > 0u16,
         sidebar_width: sb_w,
         session,
+        layout_tree,
         dividers,
         panes: pane_frames,
     }
@@ -695,17 +737,23 @@ priv fn Daemon.handle_request(
             let snap = d.build_session_snapshot()
             d.queue_response(client_idx, .Session(move snap))
         }
-        .Attach { cols, rows, sidebar_visible, sidebar_width } => {
+        .Attach { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
             d.clients[client_idx].attached = true
+            d.clients[client_idx].native_layout = native_layout
             let (eff_c, eff_r, eff_sb_w) = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
 
             // Auto-create an initial workspace with a shell if the session has none yet.
             if d.model.workspaces.is_empty() {
-                let (_, stage_rect) = compute_workspace_area_with(eff_c, eff_r, sidebar_visible, eff_sb_w)
-                let inner = pane_inner_rect(stage_rect)
+                let (init_w, init_h) = if native_layout {
+                    (eff_c, eff_r)
+                } else {
+                    let (_, stage_rect) = compute_workspace_area_with(eff_c, eff_r, sidebar_visible, eff_sb_w)
+                    let inner = pane_inner_rect(stage_rect)
+                    (inner.w, inner.h)
+                }
                 let init_cmd = d.default_shell.clone()
                 let (_, pane_id) = d.model.create_workspace("main", init_cmd, "")
-                if d.spawn_live_pane(pane_id, init_cmd, "", inner.w, inner.h) is .Err(msg) {
+                if d.spawn_live_pane(pane_id, init_cmd, "", init_w, init_h) is .Err(msg) {
                     let _ = d.model.close_pane(pane_id)
                     d.queue_response(client_idx, .Error { message: msg })
                     return
@@ -714,10 +762,20 @@ priv fn Daemon.handle_request(
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
         }
-        .ResizeClient { cols, rows, sidebar_visible, sidebar_width } => {
+        .ResizeClient { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
+            if native_layout { d.clients[client_idx].native_layout = true }
             let _ = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
+        }
+        .SetPaneSizes { sizes } => {
+            for spec in sizes {
+                if d.model.find_pane_index(spec.pane_id) is .None { continue }
+                d.clients[client_idx].pane_sizes.insert(spec.pane_id, (spec.cols, spec.rows))
+            }
+            d.clients[client_idx].native_layout = true
+            d.sync_active_layout_sizes()
+            d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .Detach => {
             d.clients[client_idx].attached = false
@@ -1253,10 +1311,12 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             closed: false,
             wait_req: .None,
             attached: false,
+            native_layout: false,
             view_cols: 80u16,
             view_rows: 24u16,
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            pane_sizes: Map.new(),
             pacer: FrameCoalescer {},
         })
     }

@@ -94,6 +94,24 @@ pub struct WirePaneFrame {
 }
 
 @derive(Eq, Show, std.Json)
+pub enum WireLayoutNode {
+    Leaf { pane_id: u64 },
+    Split {
+        axis: SplitAxis,
+        ratio_permille: u16,
+        first: WireLayoutNode,
+        second: WireLayoutNode,
+    },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PaneSizeSpec {
+    pub pane_id: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct RenderFrame {
     pub seq: u64,
     pub cols: u16,
@@ -101,6 +119,7 @@ pub struct RenderFrame {
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub session: SessionSnapshot,
+    pub layout_tree: Option<WireLayoutNode> = .None,
     pub dividers: Vec<Divider>,
     pub panes: Vec<WirePaneFrame>,
 }
@@ -144,12 +163,17 @@ pub enum IpcRequest {
         rows: u16,
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
+        native_layout: bool = false,
     },
     ResizeClient {
         cols: u16,
         rows: u16,
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
+        native_layout: bool = false,
+    },
+    SetPaneSizes {
+        sizes: Vec<PaneSizeSpec>,
     },
     Detach,
     SetColorScheme {

@@ -130,3 +130,26 @@ test "DECSCUSR cursor shapes encode from vt.Terminal" {
         assert encode_vt_cursor_shape(term.cursor().shape, term.cursor().blink) == code
     }
 }
+
+test "WireLayoutNode and SetPaneSizes round-trip through JSON" {
+    let tree = WireLayoutNode.Split {
+        axis: .Horizontal,
+        ratio_permille: 600u16,
+        first: .Leaf { pane_id: 1u64 },
+        second: .Split {
+            axis: .Vertical,
+            ratio_permille: 500u16,
+            first: .Leaf { pane_id: 2u64 },
+            second: .Leaf { pane_id: 3u64 },
+        },
+    }
+    assert std.json.decode<WireLayoutNode>(std.json.encode(tree))? == tree
+
+    let sreq = IpcRequest.SetPaneSizes {
+        sizes: [
+            PaneSizeSpec { pane_id: 1u64, cols: 80u16, rows: 29u16 },
+            PaneSizeSpec { pane_id: 2u64, cols: 44u16, rows: 14u16 },
+        ],
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(sreq))? == sreq
+}
