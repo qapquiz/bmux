@@ -935,6 +935,14 @@ priv fn Daemon.handle_request(
                 d.queue_response(client_idx, .Error { message: "cannot resize pane $pane_id along $axis" })
             }
         }
+        .SetSplitRatio { node_id, ratio_permille } => {
+            if d.model.set_split_ratio(node_id, ratio_permille) {
+                d.sync_active_layout_sizes()
+                d.reply_or_mark_dirty(client_idx, .Ok)
+            } else {
+                d.queue_response(client_idx, .Error { message: "split node $node_id not found" })
+            }
+        }
         .ToggleZoomPane { pane_id } => {
             let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
             let .Some((ws_id, zoomed)) = d.model.toggle_zoom_pane(pid) else {

@@ -121,10 +121,12 @@ test "LayoutTree.to_wire converts single leaf and nested splits with ratios" {
     assert t.resize(2u64, .Vertical, -100i32)  // 400 permille
 
     let expected = WireLayoutNode.Split {
+        node_id: 0u64,
         axis: .Horizontal,
         ratio_permille: 650u16,
         first: .Leaf { pane_id: 1u64 },
         second: .Split {
+            node_id: 2u64,
             axis: .Vertical,
             ratio_permille: 400u16,
             first: .Leaf { pane_id: 2u64 },
@@ -132,6 +134,57 @@ test "LayoutTree.to_wire converts single leaf and nested splits with ratios" {
         },
     }
     assert t.to_wire() == .Some(expected)
+}
+
+test "set_split_ratio targets nested same-axis splits, clamps bounds, and rejects leaf or invalid node_id" {
+    // Build [1 | 3] || [2 | 4]: all three splits are Horizontal, so ResizePane cannot reach outer split 0.
+    let t = LayoutTree.single(1u64)
+    assert t.split(1u64, 2u64, .Horizontal)
+    assert t.split(1u64, 3u64, .Horizontal)
+    assert t.split(2u64, 4u64, .Horizontal)
+
+    let .Some(.Split {
+        node_id: outer_id,
+        first: .Split { node_id: left_id, .. },
+        second: .Split { node_id: right_id, .. },
+        ..
+    }) = t.to_wire() else {
+        assert false
+        return
+    }
+    assert outer_id != left_id && outer_id != right_id && left_id != right_id
+
+    // Move outer split to 700 without disturbing inner splits (still 500); outer divider sits at x=70.
+    assert t.set_split_ratio(outer_id, 700u16)
+    assert t.to_wire() is .Some(.Split {
+        ratio_permille: 700u16,
+        first: .Split { ratio_permille: 500u16, .. },
+        second: .Split { ratio_permille: 500u16, .. },
+        ..
+    })
+    let geom = t.compute(Rect.new(0u16, 0u16, 101u16, 20u16))
+    assert geom.dividers[0] == Divider { axis: .Horizontal, x: 70u16, y: 0u16, len: 20u16 }
+
+    // Adjust inner splits independently and verify low/high clamping on outer split.
+    assert t.set_split_ratio(left_id, 250u16)
+    assert t.set_split_ratio(right_id, 800u16)
+    assert t.set_split_ratio(outer_id, 25u16)
+    assert t.to_wire() is .Some(.Split { ratio_permille: 100u16, .. })
+    assert t.set_split_ratio(outer_id, 999u16)
+    assert t.to_wire() is .Some(.Split {
+        ratio_permille: 900u16,
+        first: .Split { ratio_permille: 250u16, .. },
+        second: .Split { ratio_permille: 800u16, .. },
+        ..
+    })
+
+    // Leaf, out-of-bounds, and freed/empty indices must be rejected.
+    let leaf_idx = t.nodes.find_index { n => n == .Leaf { pane_id: 1u64 } } ?? 99u64
+    assert !t.set_split_ratio(leaf_idx, 500u16)
+    assert !t.set_split_ratio(999u64, 500u16)
+    let _ = t.close(4u64)
+    let empty_idx = t.nodes.find_index { n => n is .Empty } ?? 99u64
+    assert !t.set_split_ratio(empty_idx, 500u16)
 }
 
 test "negotiate_pane_dims supports TUI-only, exact GUI-only, and TUI+GUI min" {

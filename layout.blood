@@ -246,6 +246,16 @@ pub fn LayoutTree.resize(mut t: LayoutTree, target_pane: u64, axis: SplitAxis, d
     false
 }
 
+/// Sets an absolute split ratio on a specific split node (clamped to `100..=900` permille).
+pub fn LayoutTree.set_split_ratio(mut t: LayoutTree, node_id: u64, ratio_permille: u16) -> bool {
+    if node_id < t.nodes.len() && t.nodes[node_id] is .Split { axis, first, second, .. } {
+        let clamped = std.num.clamp(ratio_permille, MIN_RATIO_PERMILLE, MAX_RATIO_PERMILLE)
+        t.nodes[node_id] = .Split { axis, ratio_permille: clamped, first, second }
+        return true
+    }
+    false
+}
+
 pub fn LayoutTree.pane_ids(t: LayoutTree) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(r) = t.root else { return out }
@@ -269,7 +279,7 @@ priv fn layout_node_to_wire(t: LayoutTree, idx: u64) -> Option<WireLayoutNode> {
         .Split { axis, ratio_permille, first, second } => {
             let f = layout_node_to_wire(t, first)?
             let s = layout_node_to_wire(t, second)?
-            .Some(.Split { axis, ratio_permille, first: move f, second: move s })
+            .Some(.Split { node_id: idx, axis, ratio_permille, first: move f, second: move s })
         }
         .Empty => .None
     }

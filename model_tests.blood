@@ -122,6 +122,14 @@ test "per-workspace pane zoom collapses layout and auto-unzooms on split, close,
     assert m.resize_pane(p2, .Horizontal, 50i32)
     assert m.workspaces[0].zoomed_pane is .None
 
+    // Auto-unzoom on set_split_ratio; invalid/leaf node_id returns false and keeps zoom intact.
+    assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
+    assert !m.set_split_ratio(999u64, 400u16)
+    assert m.workspaces[0].zoomed_pane == .Some(p2)
+    assert m.set_split_ratio(0u64, 620u16)
+    assert m.workspaces[0].zoomed_pane is .None
+    assert m.workspaces[0].layout.to_wire() is .Some(.Split { node_id: 0u64, ratio_permille: 620u16, .. })
+
     // Auto-unzoom on split_pane.
     assert m.toggle_zoom_pane(p2) == .Some((ws1, true))
     let .Some(p3) = m.split_pane(p2, .Vertical, "sh", "/tmp") else {

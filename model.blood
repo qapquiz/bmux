@@ -193,6 +193,16 @@ pub fn SessionModel.resize_pane(mut m: SessionModel, pane_id: u64, axis: SplitAx
     false
 }
 
+pub fn SessionModel.set_split_ratio(mut m: SessionModel, node_id: u64, ratio_permille: u16) -> bool {
+    let .Some(ws_id) = m.active_ws else { return false }
+    let .Some(ws_idx) = m.find_ws_index(ws_id) else { return false }
+    if m.workspaces[ws_idx].layout.set_split_ratio(node_id, ratio_permille) {
+        m.workspaces[ws_idx].zoomed_pane = .None
+        return true
+    }
+    false
+}
+
 /// Toggles zoom on `pane_id` within its workspace.
 /// Returns `Some((ws_id, zoomed))` on success, or `None` if `pane_id` does not exist.
 /// Zooming a workspace with only a single pane is a no-op (`zoomed == false`).

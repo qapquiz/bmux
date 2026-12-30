@@ -131,12 +131,14 @@ test "DECSCUSR cursor shapes encode from vt.Terminal" {
     }
 }
 
-test "WireLayoutNode and SetPaneSizes round-trip through JSON" {
+test "WireLayoutNode, SetPaneSizes, and SetSplitRatio round-trip through JSON" {
     let tree = WireLayoutNode.Split {
+        node_id: 0u64,
         axis: .Horizontal,
         ratio_permille: 600u16,
         first: .Leaf { pane_id: 1u64 },
         second: .Split {
+            node_id: 2u64,
             axis: .Vertical,
             ratio_permille: 500u16,
             first: .Leaf { pane_id: 2u64 },
@@ -152,6 +154,9 @@ test "WireLayoutNode and SetPaneSizes round-trip through JSON" {
         ],
     }
     assert std.json.decode<IpcRequest>(std.json.encode(sreq))? == sreq
+
+    let rreq = IpcRequest.SetSplitRatio { node_id: 0u64, ratio_permille: 680u16 }
+    assert std.json.decode<IpcRequest>(std.json.encode(rreq))? == rreq
 
     // WireRow omits empty links on the wire (zero overhead) and round-trips OSC 8 links when present.
     let plain_row = WireRow { bg_spans: [], runs: [] }
