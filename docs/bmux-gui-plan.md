@@ -11,6 +11,36 @@
 - **`bmux attach` (TUI client):** Terminal-in-terminal frontend over the daemon Unix domain socket.
 - **`bmux-gui` (native GPU desktop frontend):** Native D3D12 + DirectWrite Win32 application (with optional Linux backend) that attaches to the **exact same live daemon** over `bmux bridge`, sharing sessions seamlessly with TUI and SSH clients while **completely bypassing ConPTY**.
 
+### Block-Based Workspace Architecture (`Terminal` as First `BlockKind`)
+`bmux-gui` treats every tile/pane inside a workspace as a **`Block`**, rather than hardcoding the workspace stage to terminal grids. **Only `TerminalBlock` is implemented for now**, but establishing this seam from Phase 1 allows future **dynamic UI blocks** (e.g., agent-driven live UI trees, diff/markdown/artifact viewers, approval cards, structured forms/inspectors) to plug directly into the same workspace splits, headers, sidebar, zoom, focus, and theme system without rewriting the shell:
+
+```text
+BlockId = u64
+
+enum BlockKind {
+    Terminal(TerminalBlock),   // Only implemented block kind for now (backed by bmux WirePaneFrame)
+    // Future: dynamic UI block kinds (declarative UI tree, approval cards, diffs, viewers, etc.)
+}
+
+struct BlockMeta {
+    id: BlockId,
+    workspace_id: u64,
+    title: str,                // Display name (e.g. app / OSC title / dynamic block title)
+    subtitle: str,             // Optional secondary text (e.g. OSC 7501 msg)
+    alive: bool,
+    zoomed: bool,
+    status: PaneStatusSummary, // Unified state/kind/progress/needs_attention for chrome & notifications
+}
+```
+
+**Clean Host ↔ Block Seam (Keep Minimal — No Speculative Dynamic UI Yet):**
+1. **Block Host / Shell owns workspace chrome & routing:** Sidebar, status bar, split tree & draggable pixel dividers, block headers (active dot, title, `ZOOM +N`, status/progress badge), focus & zoom state, global keybindings (`Ctrl+b` prefix, direct `Alt` chords), clipboard, notifications, and `ThemePalette`. The shell operates strictly in **pixels/DIPs** and `BlockMeta` — never assuming every block is a monospace cell grid.
+2. **Each `Block` owns its content rect:** Given a pixel `content_rect` (below the block header) and `ThemePalette`, the block handles:
+   - **Render:** Emit D3D12 quads + DirectWrite text clipped to `content_rect` (`TerminalBlock` renders `WireBgSpan` + `WireRun` + DECSCUSR cursor + selection/copy cursor).
+   - **Resize / Metrics:** `TerminalBlock` converts pixel `content_rect` → monospace `(cols, rows)` for `Attach`/`ResizeClient`; future dynamic UI blocks lay out directly in pixels/DIPs.
+   - **Input:** Receives block-local key/IME/paste/focus/pointer/wheel events (with pixel coords relative to `content_rect`) whenever global shell shortcuts do not consume them. `TerminalBlock` translates block-local pixels → 0-based terminal `(col, row)` for selection and `PaneInputEvent.{Key, Paste, Focus, Mouse}`.
+3. **Current scope rule:** Implement **only `BlockKind.Terminal(TerminalBlock)`** in Phases 1–2; do not build speculative dynamic-UI schemas or widgets yet — just keep the `Block` / `BlockMeta` / `content_rect` boundary clean so adding a new `BlockKind` later is purely additive.
+
 ### Transport Commands (Plain Hidden `stdin`/`stdout` Pipes)
 Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stderr` — **do not allocate a ConPTY / PTY**:
 
@@ -460,20 +490,20 @@ pane_inner_rect(pane.rect):
 - [x] `FrameCoalescer` in `daemon.blood` (1-in-flight backpressure, 0 ms urgent pushes, ~60 Hz PTY burst coalescing).
 - [x] Unit tests (`57/57`) + headless raw-pipe E2E verified.
 
-### Phase 1 — Minimal GPU Attach Window (MVP) `[NEXT]`
-- [ ] **P1.1 Project scaffold & Win32 pipe bridge:** Set up `bmux-gui` Blood package referencing `pkg/ui` / `libs/ui/win` + `ui.tokens`; implement Win32 hidden-pipe `BridgeProcess` (`CreateProcessW` + `CREATE_NO_WINDOW` + reader thread + `WM_APP_BRIDGE_MSG` wakeup) and JSON frame codec matching the `{"0":...}` tuple rules above.
-- [ ] **P1.2 Monospace cell grid & `Attach`/`ResizeClient`:** Measure DirectWrite monospace cell dimensions `(cell_w, cell_h)` at window DPI, send initial `Ping` + `Attach` + `SetColorScheme`, and send `ResizeClient` on `WM_SIZE` / `WM_DPICHANGED`.
-- [ ] **P1.3 Pane terminal cell renderer:** Render `RenderFrame.panes` via D3D12 quads (`WireBgSpan` + run backgrounds + cursor block/bar) and DirectWrite shaped `WireRun` text with full SGR `attrs` (`Bold`, `Dim`, `Italic`, `Underline`, `Reverse`, `Hidden`, `Strike`, `Undercurl`, `Overline`) and ANSI-16 / xterm-256 / 24-bit RGB color resolution.
-- [ ] **P1.4 Input & `KeyRouter` port:** Translate Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN`/`WM_CHAR`/`WM_KEYUP` + IME (`ui_ime.h`) + `Ctrl+V`/middle-click paste + `WM_SETFOCUS`/`WM_KILLFOCUS` into `KeyRouter` (configurable `Ctrl+b` prefix, direct `Alt` chords, copy/rename modes, standalone modifier filtering) and emit `PaneInputEvent.{Key, Paste, Focus}` + workspace/split/zoom IPC commands.
-- **Exit gate:** Launch `bmux-gui.exe` on Windows → auto-connects to WSL2 `bmux` → interactive shell, `vim`, Claude Code, splits (`Ctrl+b %`/`"`), zoom (`Ctrl+b z`), IME, and live co-attach with a Linux `bmux attach` TUI all work cleanly with zero ConPTY.
+### Phase 1 — Minimal GPU Attach Window (MVP, `TerminalBlock` Only) `[NEXT]`
+- [ ] **P1.1 Project scaffold, `Block` seam & Win32 pipe bridge:** Set up `bmux-gui` Blood package referencing `pkg/ui` / `libs/ui/win` + `ui.tokens`; define the minimal `Block` / `BlockKind.Terminal(TerminalBlock)` / `BlockMeta` host seam; implement Win32 hidden-pipe `BridgeProcess` (`CreateProcessW` + `CREATE_NO_WINDOW` + reader thread + `WM_APP_BRIDGE_MSG` wakeup) and JSON frame codec matching the `{"0":...}` tuple rules above.
+- [ ] **P1.2 Monospace cell grid & `Attach`/`ResizeClient`:** Inside `TerminalBlock`, measure DirectWrite monospace cell dimensions `(cell_w, cell_h)` at window DPI, convert the stage pixel rect to cell dimensions, send initial `Ping` + `Attach` + `SetColorScheme`, and send `ResizeClient` on `WM_SIZE` / `WM_DPICHANGED`.
+- [ ] **P1.3 `TerminalBlock` cell renderer:** Render `RenderFrame.panes` inside each block's pixel `content_rect` via D3D12 quads (`WireBgSpan` + run backgrounds + DECSCUSR block/underline/bar cursor from `cursor_shape`) and DirectWrite shaped `WireRun` text with full SGR `attrs` (`Bold`, `Dim`, `Italic`, `Underline`, `Reverse`, `Hidden`, `Strike`, `Undercurl`, `Overline`) and ANSI-16 / xterm-256 / 24-bit RGB color resolution.
+- [ ] **P1.4 Shell input & `KeyRouter` port:** Translate Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN`/`WM_CHAR`/`WM_KEYUP` + IME (`ui_ime.h`) + `Ctrl+V`/middle-click paste + `WM_SETFOCUS`/`WM_KILLFOCUS` through shell `KeyRouter` (configurable `Ctrl+b` prefix, direct `Alt` chords, copy/rename modes, standalone modifier filtering), dispatching unconsumed events to the focused block (`TerminalBlock` → `PaneInputEvent.{Key, Paste, Focus}`) and shell commands to workspace/split/zoom IPC requests.
+- **Exit gate:** Launch `bmux-gui.exe` on Windows → auto-connects to WSL2 `bmux` → interactive shell, `vim`/Neovim (with DECSCUSR bar/block cursor), Claude Code, splits (`Ctrl+b %`/`"`), zoom (`Ctrl+b z`), IME, and live co-attach with a Linux `bmux attach` TUI all work cleanly with zero ConPTY.
 
 ### Phase 2 — Native GPU Chrome, Mouse, Clipboard & Theme Sync
-- [ ] **P2.1 Native GPU chrome:** Switch to Stage-only `Attach` (`sidebar_visible: false`) and draw pixel-crisp native D3D12 UI chrome using `ThemePalette` tokens:
-  - Left sidebar (session header, collapsible workspaces with `◆` background attention indicator & `Z` zoom tag, pane cards with `▎` accent bars, 10-frame braille spinner, Unicode OSC 7501 badges, smooth GPU progress bars, truncated messages).
+- [ ] **P2.1 Native GPU block chrome:** Switch to Stage-only `Attach` (`sidebar_visible: false`) and draw pixel-crisp native D3D12 shell chrome driven by `BlockMeta` and `ThemePalette` tokens:
+  - Left sidebar (session header, collapsible workspaces with `◆` background attention indicator & `Z` zoom tag, block cards with `▎` accent bars, 10-frame braille spinner, Unicode OSC 7501 badges, smooth GPU progress bars, truncated messages).
   - 1–2 px crisp split dividers with hit-slop for mouse dragging (`ResizePane`).
-  - Native pane headers (`●`/`○`, pane ID + display name + dimmed `— msg`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
+  - Native block headers (`●`/`○`, block ID + title + dimmed `— subtitle`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
   - Bottom status bar (mode pill `NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME`, session chip, attention counters, flash message, progressive hints).
-- [ ] **P2.2 Mouse & selection:** Port `MouseRouter` logic — click sidebar workspaces/panes, drag dividers smoothly in pixels → `delta_permille`, left-drag/double/triple-click pane selection (`YankSelection`), wheel scroll (`ScrollPane`), and child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass.
+- [ ] **P2.2 Mouse & selection:** Shell hit-tests sidebar, dividers (dragging smoothly in pixels → `delta_permille`), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, and child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass).
 - [ ] **P2.3 Native clipboard & OSC 52 bridge:** Write incoming `IpcResponse.Yanked` (from `YankSelection`, `YankPane`, or child OSC 52 / Kitty OSC 5522) directly to the Win32 clipboard (`OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)`) with brief status-bar flash; paste from Win32 clipboard via `PaneInputEvent.Paste`.
 - [ ] **P2.4 Live theme & OS appearance sync:** Load `~/.config/bmux/config.toml` (or Windows `%APPDATA%\bmux-gui\config.toml`), support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `WM_SETTINGCHANGE` → `theme = "auto"` + `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetColorScheme`.
 - **Exit gate:** Full parity with `bmux attach` TUI features, plus pixel-crisp native chrome, native Windows clipboard sync, and live Windows dark/light switching.
@@ -506,3 +536,4 @@ pane_inner_rect(pane.rect):
 ## 7. Open Decisions
 - **Repository layout:** Keep `bmux-gui` as a separate repository (clean Windows-only CI/release cadence, depends on `bmux` protocol spec) vs. a Blood sub-workspace inside `bmux` (shared `protocol.blood` / `keymap.blood` / `mouse.blood` / `theme.blood` directly).
 - **Platform rollout:** Ship Windows-only (`libs/ui/win` D3D12 + DirectWrite) first for fastest WSL2 daily-driver payoff vs. building Windows + Linux (`libs/gui2/linux`) in parallel from Phase 1.
+- **Future dynamic UI blocks (post-MVP):** Decide later whether dynamic UI blocks live purely in `bmux-gui` or are daemon-owned (so agents/CLI can spawn and update dynamic UI blocks via `bmux` IPC across sessions, while TUI clients show a text fallback or summary).

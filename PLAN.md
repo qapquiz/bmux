@@ -117,9 +117,9 @@
   - Updated and extended unit tests for shared sidebar layout, click hit-testing (header/gaps/progress/footer), Unicode badges, 10-frame braille spinner, progress bars, ellipsis truncation, split intersections, progressive status hints, and updated default palettes; verified `blood check`, `blood test` (38/38), `blood lint --dead` (0 warnings, 0 dead), `blood build -o ./bmux`, and live PTY render smoke test at `120x28` and `64x18`.
 
 ### Milestone 6 — Native GPU Desktop Client (`bmux-gui`) [IN PROGRESS]
-- Native GPU desktop frontend (`bmux-gui`) attaching to the headless `bmux` daemon over `bmux bridge` via plain hidden stdin/stdout pipes (`wsl.exe -- bmux bridge`, `ssh -T <host> bmux bridge`, or local `bmux bridge`), skipping ConPTY while sharing live sessions with TUI/SSH clients.
+- Native GPU desktop frontend (`bmux-gui`) attaching to the headless `bmux` daemon over `bmux bridge` via plain hidden stdin/stdout pipes (`wsl.exe -- bmux bridge`, `ssh -T <host> bmux bridge`, or local `bmux bridge`), skipping ConPTY while sharing live sessions with TUI/SSH clients. Uses a block-based workspace model where **`Terminal` is one `BlockKind`** (the only block type implemented initially, keeping the shell/layout/chrome cleanly extensible for future dynamic UI blocks).
 - [x] **Phase 0 [DONE]:** `bmux bridge` non-blocking stdio-to-socket relay + `FrameCoalescer` streaming backpressure (`v0.1.10`).
-- [ ] **Phases 1–4 [NEXT]:** Minimal D3D12/DirectWrite GPU attach MVP, native GPU chrome/mouse/clipboard/theme sync, agent-first OS notifications & `ITaskbarList3` taskbar progress, and row-dirty diff / latency optimization.
+- [ ] **Phases 1–4 [NEXT]:** Minimal D3D12/DirectWrite GPU attach MVP (`TerminalBlock`), native GPU block chrome/mouse/clipboard/theme sync, agent-first OS notifications & `ITaskbarList3` taskbar progress, and row-dirty diff / latency optimization.
 - **Standalone plan & verified wire protocol spec:** see [`docs/bmux-gui-plan.md`](docs/bmux-gui-plan.md).
 
 ---
