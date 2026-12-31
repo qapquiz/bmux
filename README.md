@@ -88,6 +88,7 @@ Default prefix is **`Ctrl+b`** (customizable in `config.toml`, e.g. `prefix = "c
 | `Ctrl+b [` | Enter copy / scrollback mode |
 | `Ctrl+b b` | Toggle sidebar |
 | `Ctrl+b a` | Jump to next attention pane |
+| `Ctrl+b A` | Open interactive Attention Triage overlay (`j/k`, `Enter` jump, `a` ack, `Esc` close) |
 | `Ctrl+b d` | Detach from session |
 | `Ctrl+b r` | Reload `~/.config/bmux/config.toml` and theme live |
 | `Ctrl+b T` | Cycle built-in themes live |
@@ -137,25 +138,32 @@ bmux attach [--no-sidebar | --sidebar]
 bmux bridge [-s|--session NAME] [--socket PATH]
 
 # Session & workspace lifecycle
-bmux new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]
-bmux ls [--json]
+bmux new [--name WS] [--pane-name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...
+bmux ls [--tag K=V]... [--children-of ID|NAME] [--state S1,S2] [--json]
 bmux ws new|ls|focus|rename|close ...
 bmux kill-server
 
-# Pane management
-bmux pane split [PANE_ID] [-h|-v] [--cmd CMD] [--cwd DIR]
-bmux pane focus <PANE_ID>
-bmux pane resize <PANE_ID> <h|v> <DELTA_PERMILLE>
-bmux pane zoom [PANE_ID]
-bmux pane close <PANE_ID>
+# Pane management (accepts numeric ID or pane name)
+bmux pane split [PANE] [-h|-v] [--name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...
+bmux pane focus <PANE>
+bmux pane resize <PANE> <h|v> <DELTA_PERMILLE>
+bmux pane zoom [PANE]
+bmux pane rename [--pane PANE] <NEW_NAME>
+bmux pane tag [--pane PANE] <K=V>... [--rm K]...
+bmux pane respawn [--pane PANE] [--cmd CMD] [--cwd DIR]
+bmux pane close <PANE>
 
 # Agent I/O, inspection & orchestration
-bmux send [--pane ID] [--enter] <text>
-bmux read [--pane ID] [--lines N] [--scrollback] [--json]
-bmux status [--pane ID] [--json]
-bmux status set [--pane ID] --state <idle|working|blocked|done|error|clear> \
-    [--kind permission|question|auth] [--progress 0..100] [--app NAME] [--msg TEXT] [--id ID]
-bmux wait [--pane ID] --state blocked,done,error [--timeout SEC] [--json]
+bmux send [--pane PANE] [--enter] [--paste] [--stdin] [--key KEY]... [--force] [text]
+bmux read [--pane PANE] [--lines N] [--scrollback] [--since-line N] [--trim] [--last-command] [--json]
+bmux search [--pane PANE] [--limit N] <query> [--json]
+bmux status [--pane PANE] [--json]
+bmux status set [--pane PANE] --state <idle|working|blocked|done|error|clear> \
+    [--kind permission|question|auth] [--progress 0..100] [--app NAME] [--title TITLE] [--msg TEXT] [--id ID]
+bmux status ack [--pane PANE]
+bmux wait [--pane PANE]... [--panes P1,P2] [--ws WS] [--any|--all] \
+    [--state blocked,done,error] [--after-seq N|--change] [--exit] [--idle SEC] [--match TEXT] [--prompt] [--timeout SEC] [--json]
+bmux events [--pane PANE] [--ws WS] [--type status_changed,pane_exited] [--count N] [--json]
 bmux attention [--json]
 bmux theme list [--json]
 bmux --version [--json]
@@ -166,6 +174,8 @@ Every spawned pane automatically receives:
 - `BMUX_SOCKET` — daemon Unix socket path
 - `BMUX_SESSION` — active session name
 - `BMUX_PANE` — numeric pane ID
+- `BMUX_WORKSPACE` — numeric workspace ID
+- `BMUX_PARENT_PANE` — spawner pane ID (when created from inside another pane)
 
 `bmux pane split` and `bmux ws new` inherit the target/active pane's tracked working directory (`OSC 7` / `OSC 9;9` / `OSC 1337`) when `--cwd` is omitted. `bmux wait` blocks efficiently on the daemon's `epoll` loop (zero polling) and exits `0` when the target pane reaches a requested state, or `124` on timeout.
 

@@ -122,6 +122,22 @@
 - [ ] **Phases 1–4 [NEXT]:** Minimal D3D12/DirectWrite GPU attach MVP (`TerminalBlock`), native GPU block chrome/mouse/clipboard/theme sync, agent-first OS notifications & `ITaskbarList3` taskbar progress, and row-dirty diff / latency optimization.
 - **Standalone plan & verified wire protocol spec:** see [`docs/bmux-gui-plan.md`](docs/bmux-gui-plan.md).
 
+### Milestone 7 — Agent Orchestration v2 & Fleet Supervision UX [DONE]
+- **Orchestration v2:**
+  - [x] Multi-pane & race-free `bmux wait` (`--panes`, `--ws`, `--any`, `--all`, `--after-seq`, `--change`, `--exit`, `--idle`/`--idle-ms`, `--match`, `--prompt`) with `PaneStatusSummary.seq`
+  - [x] Streaming daemon event feed (`SubscribeEvents` / `bmux events [--json] [--pane] [--ws] [--type] [--count]`)
+  - [x] Richer `bmux send` (`--key <KEY>`, `--paste`, `--stdin`, `--force` + `Blocked` permission/auth cross-pane send guardrail)
+  - [x] Token-efficient `bmux read` (`--since-line`, `--trim`, `--last-command` via OSC 133 marks, returned `start_line`/`next_line`/`truncated`/`alive`/`exit_code`/`status`) + CLI `bmux search`
+- **Agent Lineage, Metadata & Fleet UX:**
+  - [x] Pane lineage (`parent_pane_id`, `BMUX_PARENT_PANE`, `BMUX_WORKSPACE`), pane names (`--pane-name` / `bmux pane rename`, targetable by name or ID across CLI), tags (`--tag k=v`, `bmux pane tag`, `bmux ls --tag/--children-of/--state`), custom `--env K=V`, `bmux pane respawn`, `bmux status ack`, and pane/status timestamps (`created_at_ms`, `last_output_ms`, `idle_ms`, `status_age_ms`)
+  - [x] TUI fleet polish: `pane_display_name` honoring `name` & `status.title`, elapsed durations (`45s`/`2m`), hierarchical sub-record `+N` badge, exited-pane `exit N` badge, child pane indentation (`└ `), scrollable sidebar with `▲`/`▼` indicators & wheel scroll, interactive **Attention Triage Overlay (`Ctrl+b A`)**, active-pane keypress auto-ack, plus `PosixPty` shell/pgrp cleanup fixes
+
+### Backlog — Zero-Config Awareness for Non-OSC-7501 Tools & Agents
+- [ ] Synthesize `Done`/`Error` on `--cmd` pane exit (so `bmux wait` works for plain commands without OSC 7501)
+- [ ] Full OSC 133 `C` (`CommandExecuted`) / `D` (`CommandEnd`) automatic shell status lifecycle
+- [ ] Fallback terminal protocol translation: OSC 9;4 progress, OSC 9 / OSC 99 / OSC 777 notifications, and BEL (`\x07`)
+- [ ] Built-in agent hook shims/templates (`bmux hook claude|codex|...`) and host desktop notifications (`notify_cmd` / OSC 99)
+
 ---
 
 ## Verification Log
@@ -230,3 +246,8 @@
   - Exposed each split's `LayoutTree` node index as `node_id: u64` on `WireLayoutNode.Split` (`protocol.blood`, `layout.blood`), added `LayoutTree.set_split_ratio`, `SessionModel.set_split_ratio`, and `IpcRequest.SetSplitRatio { node_id, ratio_permille }` (`daemon.blood`) clamping to `100..=900`, auto-unzooming if zoomed, broadcasting a `Frame` to attached clients, and rejecting invalid/leaf/empty `node_id`s with `Error` while preserving `ResizePane` for keyboard/CLI workflows.
   - Bumped package/CLI version to `0.1.15` (`package.blood`, `cli.blood`, `README.md`) and aligned `docs/bmux-gui-plan.md` (`node_id` + `SetSplitRatio`, unified `v0.1.15+` minimum version, consistent non-login PATH-safe `wsl.exe` spawn commands, explicit `pane.rect` native-mode guidance, and `SetPaneSizes` for Phase 3.2 font zoom).
   - Verified with `blood check`, `blood test` (`63 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead`), `blood build -o ./bmux`, and live `./bmux bridge` E2E on nested same-axis `[1 | 3] || [2 | 4]` splits.
+- **2026-12-31 (M7 — Agent Orchestration v2 & Fleet Supervision UX complete):**
+  - Added multi-pane & race-free `bmux wait` (`--panes`, `--ws`, `--any`, `--all`, `--after-seq`, `--change`, `--exit`, `--idle`/`--idle-ms`, `--match`, `--prompt`), streaming `bmux events` (`SubscribeEvents` / `DaemonEvent`), richer `bmux send` (`--key`, `--paste`, `--stdin`, `--force` + cross-pane `Blocked` permission/auth send guardrail), token-efficient `bmux read` (`--since-line`, `--trim`, `--last-command`, returned `start_line`/`next_line`/`truncated`/`alive`/`exit_code`/`status`), and CLI `bmux search`.
+  - Added pane lineage (`parent_pane_id`, `BMUX_PARENT_PANE`, `BMUX_WORKSPACE`), pane aliases (`--pane-name` / `bmux pane rename`, name-or-ID targeting across all CLI commands), tags (`--tag`, `bmux pane tag`, `bmux ls --tag/--children-of/--state`), custom `--env K=V`, `bmux pane respawn`, `bmux status ack`, and monotonic pane/status timestamps (`created_at_ms`, `last_output_ms`, `idle_ms`, `status_age_ms`, `PaneStatusSummary.seq`).
+  - Upgraded TUI fleet UX: `pane_display_name` priority (`name` > `status.title` > `app` > `title`), elapsed status durations (`45s`/`2m`), hierarchical `+N` sub-record badge, exited-pane `exit N` badge, same-workspace child indentation (`└ `), scrollable sidebar (`▲`/`▼` overflow + active-pane auto-scroll + wheel scroll), interactive **Attention Triage Overlay (`Ctrl+b A`)**, active-pane keypress auto-ack, and `PosixPty.spawn` direct-shell / process-group cleanup fixes.
+  - Verified with `blood check`, `blood test` (`68 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead`, `0 test-only exports`), `blood build -o ./bmux`, 11-check live CLI/daemon E2E suite, and live interactive PTY TUI E2E (`Ctrl+b A` triage overlay + clean detach).
