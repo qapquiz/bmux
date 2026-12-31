@@ -38,6 +38,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  events [--pane ID|NAME] [--ws WS] [--type T1,T2] [--count N]")
     write_out_line("  attention")
     write_out_line("  theme list")
+    write_out_line("  skill [show|install [--agents|--claude|--codex|--gemini|--project|--dir DIR|--path FILE]]")
     write_out_line("  kill-server")
     write_out_line("  version                      (or --version / -V)")
 }
@@ -360,6 +361,10 @@ pub fn run_cli(
     if parsed.show_version || (pos.len() > 0u64 && pos[0] == "version") {
         print_version(as_json)
         return 0u8
+    }
+
+    if pos.len() > 0u64 && pos[0] == "skill" {
+        return run_skill(pos.view_of(), 1u64, as_json)
     }
 
     let (sock_path, sess_name) = resolve_socket_path(parsed.socket_override, parsed.session_override)
@@ -1197,6 +1202,40 @@ priv fn run_events(
     }
     match run_event_stream(sock_path, .SubscribeEvents { pane_id, workspace_id, types }, as_json, max_count) {
         .Ok(()) => 0u8
+        .Err(msg) => fail_msg(msg, as_json)
+    }
+}
+
+priv fn run_skill(
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sub = if start < args.len() { args[start].clone() } else { "show" }
+    if sub == "show" {
+        if as_json {
+            write_out_line(std.json.encode(SkillDocument { name: "bmux", version: BMUX_VERSION, content: BMUX_SKILL_MD }))
+        } else {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(BMUX_SKILL_MD).view_of())
+        }
+        return 0u8
+    }
+    if sub != "install" {
+        return fail_msg("unknown skill subcommand '$sub' (use `bmux skill [show|install]`)", as_json)
+    }
+    let dest = match resolve_skill_install_path(args, start + 1u64, std.sys.Env.var("HOME")) {
+        .Ok(p) => p
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    match install_skill_to(dest) {
+        .Ok(res) => {
+            if as_json {
+                write_out_line(std.json.encode(res))
+            } else {
+                write_out_line("installed bmux skill to ${res.path}")
+            }
+            0u8
+        }
         .Err(msg) => fail_msg(msg, as_json)
     }
 }

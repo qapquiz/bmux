@@ -135,6 +135,7 @@ bmux status set --pane "$BMUX_PANE" \
 
 bmux status set --pane "$BMUX_PANE" --state done --app build --msg "All passed"
 bmux status set --pane "$BMUX_PANE" --state clear
+bmux status ack --pane <PANE>  # acknowledge done/error without changing focus
 ```
 
 ### Blocking wait (zero polling)

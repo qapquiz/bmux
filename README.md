@@ -166,6 +166,7 @@ bmux wait [--pane PANE]... [--panes P1,P2] [--ws WS] [--any|--all] \
 bmux events [--pane PANE] [--ws WS] [--type status_changed,pane_exited] [--count N] [--json]
 bmux attention [--json]
 bmux theme list [--json]
+bmux skill [show | install [--agents|--claude|--codex|--gemini|--project|--dir DIR|--path FILE]] [--json]
 bmux --version [--json]
 ```
 
@@ -210,7 +211,22 @@ Custom themes can also be placed at `~/.config/bmux/themes/<name>.toml` with an 
 
 ## Agent Skill
 
-This repository ships an agent skill at [skills/bmux/SKILL.md](skills/bmux/SKILL.md) so coding agents know how to inspect, split, drive, wait on, and report OSC 7501 status inside `bmux` sessions safely.
+`bmux` embeds the agent skill ([skills/bmux/SKILL.md](skills/bmux/SKILL.md)) directly in the binary so coding agents can read or install it without needing a repo checkout:
+
+```sh
+# Print SKILL.md directly for an agent to read (or pass --json)
+bmux skill
+
+# Install into an agent skills directory (defaults to ~/.agents/skills/bmux/SKILL.md)
+bmux skill install
+bmux skill install --claude     # ~/.claude/skills/bmux/SKILL.md
+bmux skill install --codex      # ~/.codex/skills/bmux/SKILL.md
+bmux skill install --gemini     # ~/.gemini/skills/bmux/SKILL.md
+bmux skill install --project    # .agents/skills/bmux/SKILL.md
+bmux skill install --dir /path/to/skills
+```
+
+From a source checkout, you can also symlink it directly:
 
 ```sh
 ln -sfn "$PWD/skills/bmux" ~/.agents/skills/bmux

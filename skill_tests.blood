@@ -1,0 +1,49 @@
+/// Unit tests for `skill.blood` embedded agent skill and installer helpers.
+namespace bmux
+
+test "embedded BMUX_SKILL_MD matches skills/bmux/SKILL.md on disk" {
+    assert BMUX_SKILL_MD.starts_with("---\nname: bmux\n")
+    provide { std.sys.Host } {
+        assert BMUX_SKILL_MD == std.sys.Fs.read_text("skills/bmux/SKILL.md")?
+    }
+}
+
+test "resolve_skill_install_path resolves presets, custom dir/path, and rejects invalid args" {
+    let home: Option<str> = .Some("/home/alice")
+    let empty: [str; 0] = []
+    assert resolve_skill_install_path(empty, 0u64, home) == .Ok("/home/alice/.agents/skills/bmux/SKILL.md")
+    let a_agents: [str; 1] = ["--agents"]
+    assert resolve_skill_install_path(a_agents, 0u64, home) == .Ok("/home/alice/.agents/skills/bmux/SKILL.md")
+    let a_claude: [str; 1] = ["--claude"]
+    assert resolve_skill_install_path(a_claude, 0u64, home) == .Ok("/home/alice/.claude/skills/bmux/SKILL.md")
+    let a_codex: [str; 1] = ["--codex"]
+    assert resolve_skill_install_path(a_codex, 0u64, home) == .Ok("/home/alice/.codex/skills/bmux/SKILL.md")
+    let a_gemini: [str; 1] = ["--gemini"]
+    assert resolve_skill_install_path(a_gemini, 0u64, home) == .Ok("/home/alice/.gemini/skills/bmux/SKILL.md")
+    let a_proj: [str; 1] = ["--project"]
+    assert resolve_skill_install_path(a_proj, 0u64, .None) == .Ok(".agents/skills/bmux/SKILL.md")
+    let a_dir: [str; 2] = ["--dir", "/opt/skills"]
+    assert resolve_skill_install_path(a_dir, 0u64, .None) == .Ok("/opt/skills/bmux/SKILL.md")
+    let a_path: [str; 2] = ["--path", "/tmp/custom-SKILL.md"]
+    assert resolve_skill_install_path(a_path, 0u64, .None) == .Ok("/tmp/custom-SKILL.md")
+
+    assert resolve_skill_install_path(empty, 0u64, .None).is_err()
+    let a_conflict: [str; 2] = ["--claude", "--codex"]
+    assert resolve_skill_install_path(a_conflict, 0u64, home).is_err()
+    let a_missing: [str; 1] = ["--dir"]
+    assert resolve_skill_install_path(a_missing, 0u64, home).is_err()
+    let a_unknown: [str; 1] = ["--bogus"]
+    assert resolve_skill_install_path(a_unknown, 0u64, home).is_err()
+}
+
+test "install_skill_to creates parent directories and writes SKILL.md verbatim" {
+    provide { std.sys.MemFs } {
+        let dest = "/home/alice/.claude/skills/bmux/SKILL.md"
+        let .Ok(res) = install_skill_to(dest) else {
+            assert false
+            return
+        }
+        assert res.path == dest && res.bytes == BMUX_SKILL_MD.len()
+        assert std.sys.Fs.read_text(dest)? == BMUX_SKILL_MD
+    }
+}
