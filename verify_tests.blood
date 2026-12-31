@@ -1123,18 +1123,18 @@ impl verify.Sut<MouseAbs, MouseAct> for MouseSut {
         match a {
             .ToggleZoom => sut.zoomed = !sut.zoomed
             .PressDivider => {
-                let act = sut.router.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 5u32, 0u8, false, sut.tick)
+                let act = sut.router.handle(f, terminal.MOUSE_PRESS, 0u8, 63u32, 5u32, 0u8, false, sut.tick, 0u64)
                 if sut.zoomed && act is .ResizePane { .. } { fail verify.Refused {} }
             }
             .PressPane1 => {
-                let _ = sut.router.handle(f, terminal.MOUSE_PRESS, 0u8, 30u32, 5u32, 0u8, false, sut.tick)
+                let _ = sut.router.handle(f, terminal.MOUSE_PRESS, 0u8, 30u32, 5u32, 0u8, false, sut.tick, 0u64)
             }
             .DragAcross => {
-                let act = sut.router.handle(f, terminal.MOUSE_DRAG, 0u8, 80u32, 6u32, 0u8, false, sut.tick)
+                let act = sut.router.handle(f, terminal.MOUSE_DRAG, 0u8, 80u32, 6u32, 0u8, false, sut.tick, 0u64)
                 if sut.zoomed && act is .ResizePane { .. } { fail verify.Refused {} }
             }
             .Release => {
-                let _ = sut.router.handle(f, terminal.MOUSE_RELEASE, 0u8, 80u32, 6u32, 0u8, false, sut.tick)
+                let _ = sut.router.handle(f, terminal.MOUSE_RELEASE, 0u8, 80u32, 6u32, 0u8, false, sut.tick, 0u64)
             }
         }
         // Selection must stay strictly clamped inside pane 1's inner rect.
@@ -1566,7 +1566,7 @@ test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, 
                 f.panes[0u64].scroll_offset = scroll_off
             } else {
                 // Render with current copy cursor & possibly off-screen visual anchor (vis_ac = 0xFFFFu32).
-                render_frame_into_grid(f, router, "", 0u64, .None, .Some(cc), dark, mut grid)
+                render_frame_into_grid(f, router, "", 0u64, .None, .Some(cc), dark, 0u64, 0u64, mut grid)
             }
 
             if delta != 0i64 {

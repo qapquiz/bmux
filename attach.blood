@@ -59,7 +59,7 @@ priv fn frame_has_working_pane(f: RenderFrame) -> bool {
 /// Computes the DECSCUSR cursor shape to apply to the outer host terminal for `frame`.
 /// Resets to `.Default` while `bmux` owns input (copy/search or rename mode) or when no active pane is visible.
 pub fn desired_cursor_shape(frame: RenderFrame, router: KeyRouter) -> terminal.CursorShape {
-    if router.copy_mode || router.rename_active { return .Default }
+    if router.copy_mode || router.rename_active || router.triage_active { return .Default }
     let .Some(ap) = frame.session.active_pane else { return .Default }
     for p in frame.panes {
         if p.pane_id == ap {
@@ -164,6 +164,9 @@ pub fn run_attach(
     let tty_scratch: [u8; 1024] = [0u8; 1024]
     let latest_frame: Option<RenderFrame> = .None
     let copy_cursor: Option<CopyCursor> = .None
+    let sidebar_scroll: u64 = 0u64
+    let last_active_pane: Option<u64> = .None
+    let triage_idx: u64 = 0u64
     let last_outer_osc = ""
     let last_outer_title = ""
     let last_cursor_shape: terminal.CursorShape = .Default
@@ -241,6 +244,15 @@ pub fn run_attach(
                             let _ = host.write(tb.view_of())
                             last_outer_title = move title
                         }
+                        let main_h: u64 = if frame.rows >= 2u16 { (frame.rows - 1u16).to_u64() } else { 0u64 }
+                        if frame.session.active_pane != last_active_pane {
+                            last_active_pane = frame.session.active_pane
+                            sidebar_scroll = sidebar_scroll_for_active(frame, main_h, sidebar_scroll)
+                        } else {
+                            sidebar_scroll = std.num.min(sidebar_scroll, sidebar_max_scroll(frame, main_h))
+                        }
+                        let attn_n = collect_attention_items(frame.session).len()
+                        triage_idx = if attn_n == 0u64 { 0u64 } else { std.num.min(triage_idx, attn_n - 1u64) }
                         latest_frame = .Some(move frame)
                         needs_redraw = true
                     }
@@ -309,15 +321,24 @@ pub fn run_attach(
                             needs_redraw = true
                         }
                     } else if ev is .Mouse { kind, button, col, row, mods, .. } {
-                        if latest_frame is .Some(f) {
+                        if !router.triage_active && latest_frame is .Some(f) {
                             let prev_sel = mouse_router.active_selection()
-                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now) {
+                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now, sidebar_scroll) {
                                 .Noop => ()
                                 .FocusWorkspace(ws_id) => {
                                     let _ = send_req_nonblock(sock_fd, .FocusWorkspace { ws_id })
                                 }
                                 .FocusPane(pane_id) => {
                                     let _ = send_req_nonblock(sock_fd, .FocusPane { pane_id })
+                                }
+                                .ScrollSidebar(delta) => {
+                                    let main_h: u64 = if f.rows >= 2u16 { (f.rows - 1u16).to_u64() } else { 0u64 }
+                                    let max_sc = sidebar_max_scroll(f, main_h)
+                                    let next_sc = std.num.clamp(sidebar_scroll.to_i64() + delta, 0i64, max_sc.to_i64()).to_u64()
+                                    if next_sc != sidebar_scroll {
+                                        sidebar_scroll = next_sc
+                                        needs_redraw = true
+                                    }
                                 }
                                 .ScrollPane { pane_id, delta } => {
                                     let _ = send_req_nonblock(sock_fd, .ScrollPane { pane_id: .Some(pane_id), mode: "delta", delta })
@@ -359,6 +380,7 @@ pub fn run_attach(
                         if router != prev_router {
                             needs_redraw = true
                         }
+                        let is_triage_select = cmd is .TriageSelect
                         match cmd {
                             .Noop => ()
                             .Detach => {
@@ -439,6 +461,30 @@ pub fn run_attach(
                             }
                             .NextAttention => {
                                 let _ = send_req_nonblock(sock_fd, .FocusNextAttention)
+                            }
+                            .OpenTriage => {
+                                triage_idx = 0u64
+                                needs_redraw = true
+                            }
+                            .CloseTriage => needs_redraw = true
+                            .TriageMove(delta) => {
+                                if latest_frame is .Some(f) {
+                                    let n = collect_attention_items(f.session).len()
+                                    if n > 0u64 {
+                                        triage_idx = if delta >= 0i32 { (triage_idx + 1u64) % n } else if triage_idx == 0u64 { n - 1u64 } else { triage_idx - 1u64 }
+                                    }
+                                }
+                                needs_redraw = true
+                            }
+                            .TriageSelect | .TriageAck => {
+                                if latest_frame is .Some(f) {
+                                    let items = collect_attention_items(f.session)
+                                    if !items.is_empty() {
+                                        let pid = f.session.panes[items[std.num.min(triage_idx, items.len() - 1u64)]].id
+                                        let _ = send_req_nonblock(sock_fd, if is_triage_select { .FocusPane { pane_id: pid } } else { .AckStatus { pane_id: .Some(pid) } })
+                                    }
+                                }
+                                needs_redraw = true
                             }
                             .EnterCopyMode => {
                                 if latest_frame is .Some(f) {
@@ -591,6 +637,8 @@ pub fn run_attach(
                 mouse_router.active_selection(),
                 copy_cursor,
                 active_palette,
+                sidebar_scroll,
+                triage_idx,
                 mut screen.grid,
             )
             rev += 1u64

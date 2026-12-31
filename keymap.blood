@@ -11,6 +11,7 @@ pub struct KeyRouter {
     pub search_buf: str,
     pub rename_active: bool,
     pub rename_buf: str,
+    pub triage_active: bool = false,
 }
 
 pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
@@ -24,6 +25,7 @@ pub fn KeyRouter.with_prefix(prefix_key: u8) -> KeyRouter {
         search_buf: "",
         rename_active: false,
         rename_buf: "",
+        triage_active: false,
     }
 }
 
@@ -52,6 +54,11 @@ pub enum KeyCommand {
     ResizePane { axis: SplitAxis, delta_permille: i32 },
     ToggleZoom,
     NextAttention,
+    OpenTriage,
+    CloseTriage,
+    TriageMove(i32),
+    TriageSelect,
+    TriageAck,
     EnterCopyMode,
     ExitCopyMode,
     CopyMove { dcol: i32, drow: i32 },
@@ -355,10 +362,33 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 return .Noop
             }
             if kind == terminal.KEY_RELEASE {
-                if r.rename_active || r.copy_mode || r.prefix_active {
+                if r.rename_active || r.copy_mode || r.prefix_active || r.triage_active {
                     return .Noop
                 }
                 return .ForwardKey { code, mods, kind, key, us_key }
+            }
+
+            // Attention triage overlay (`Ctrl+b A`)
+            if r.triage_active {
+                let code = apply_shift_ascii(code, mods)
+                if code == terminal.KEY_ESCAPE || code == 113u32 { // Esc / q
+                    r.triage_active = false
+                    return .CloseTriage
+                }
+                if code == terminal.KEY_ENTER {
+                    r.triage_active = false
+                    return .TriageSelect
+                }
+                if code == 106u32 || code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+                    return .TriageMove(1i32)
+                }
+                if code == 107u32 || code == terminal.KEY_UP {
+                    return .TriageMove(-1i32)
+                }
+                if code == 97u32 { // a = acknowledge selected attention pane
+                    return .TriageAck
+                }
+                return .Noop
             }
 
             // Inline workspace rename prompt (`Ctrl+b ,`)
@@ -489,6 +519,10 @@ pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u
                 if code == 98u32 { return .ToggleSidebar } // b
                 if code == 122u32 { return .ToggleZoom } // z
                 if code == 97u32 { return .NextAttention } // a
+                if code == 65u32 { // A opens attention triage overlay
+                    r.triage_active = true
+                    return .OpenTriage
+                }
                 if code == 114u32 { return .ReloadConfig } // r reloads config.toml + theme
                 if code == 84u32 { return .CycleTheme } // T cycles built-in themes live
                 if code >= 49u32 && code <= 57u32 {

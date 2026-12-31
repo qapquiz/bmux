@@ -98,7 +98,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     let grid = terminal.new_grid(100u64, 20u64)
     let router = KeyRouter.with_prefix(98u8)
     router.prefix_active = true
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
 
     let row0 = grid_row_text(grid, 0u64)
     assert row0.contains("bmux")
@@ -163,7 +163,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
         kind: 0u8,
     }
     router.prefix_active = false
-    render_frame_into_grid(frame, router, "", 0u64, .Some(sel), .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .Some(sel), .None, dark, 0u64, 0u64, mut grid)
     assert grid_row_text(grid, 1u64).contains("hello")
     assert terminal.cell_style(grid, 27u64, 1u64).bg != dark.selection_bg
     assert terminal.cell_style(grid, 28u64, 1u64).bg == dark.selection_bg
@@ -184,7 +184,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
         kind: 0u8,
     }
     router.copy_mode = true
-    render_frame_into_grid(frame, router, "", 0u64, .None, .Some(cc), dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .Some(cc), dark, 0u64, 0u64, mut grid)
     assert grid_row_text(grid, 0u64).contains("COPY SEL L1:C4")
     assert grid_row_text(grid, 19u64).contains("COPY SEL")
     assert grid_row_text(grid, 19u64).contains("p1 L1:C4")
@@ -195,7 +195,7 @@ test "compositor renders sidebar badges, split panes, cursor, and prefix status 
     // Light theme applies daylight sidebar/status/copy colors cleanly, with NORMAL pill at col 0.
     let light = ThemePalette.light()
     router.copy_mode = false
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, light, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, light, 0u64, 0u64, mut grid)
     assert grid_row_text(grid, 19u64).contains("NORMAL")
     assert terminal.cell_style(grid, 0u64, 0u64).bg == light.sidebar_header_bg
     assert terminal.cell_style(grid, 0u64, 19u64).bg == light.status_session_bg
@@ -235,7 +235,7 @@ test "sidebar renders background attention dot, spinner frames, badges, and elli
     let grid = terminal.new_grid(80u64, 16u64)
     let router = KeyRouter.with_prefix(98u8)
     // spin_tick = 3 -> 4th braille frame "⠸"
-    render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 3u64, .None, .None, dark, 0u64, 0u64, mut grid)
 
     // Header truncates long session with ellipsis while preserving pane count.
     let r0 = grid_row_text(grid, 0u64)
@@ -314,7 +314,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     let dark = ThemePalette.dark()
     let grid = terminal.new_grid(120u64, 20u64)
     let router = KeyRouter.with_prefix(98u8)
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
 
     // Sidebar border (x=26) meets horizontal split (y=9) -> ├; four-way split center (x=63, y=9) -> ┼.
     assert terminal.cell_text(grid, 26u64, 9u64) == "├"
@@ -325,7 +325,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
         Divider { axis: .Vertical, x: 27u16, y: 9u16, len: 93u16 },
         Divider { axis: .Horizontal, x: 63u16, y: 0u16, len: 9u16 },
     ]
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
     assert terminal.cell_text(grid, 63u64, 9u64) == "┴"
 
     // Pane 1 header shows ● active dot, dimmed truncated msg with …, and ✓ done badge; pane 2 shows ○ and · idle.
@@ -338,7 +338,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
 
     // Wide terminal (140 cols) shows NORMAL, ✓ all clear, and full right hints including split and theme.
     frame.cols = 140u16
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
     let st_wide = grid_row_text(grid, 19u64)
     assert st_wide.contains("NORMAL")
     assert st_wide.contains("bmux:prod")
@@ -354,7 +354,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     frame.sidebar_width = 20u16
     frame.dividers = []
     frame.panes = [test_wire_pane(1u64, Rect.new(21u16, 0u16, 41u16, 19u16))]
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
     let st_narrow = grid_row_text(grid, 19u64)
     assert st_narrow.contains("NORMAL")
     assert st_narrow.contains("✓ all clear")
@@ -365,7 +365,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     frame.cols = 44u16
     frame.sidebar_width = 0u16
     frame.sidebar_visible = false
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
     let st_tiny = grid_row_text(grid, 19u64)
     assert st_tiny.contains("✓ all clear")
     assert !st_tiny.contains("Alt+n")
@@ -374,7 +374,7 @@ test "compositor resolves box-drawing split intersections, pane header msg trunc
     frame.cols = 80u16
     router.rename_active = true
     router.rename_buf = "api"
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
     let st_ren = grid_row_text(grid, 19u64)
     assert st_ren.contains("RENAME")
     assert st_ren.contains("api")
@@ -446,7 +446,7 @@ test "compositor renders zoom indicators in pane header, sidebar, and status bar
     let dark = ThemePalette.dark()
     let grid = terminal.new_grid(100u64, 20u64)
     let router = KeyRouter.with_prefix(98u8)
-    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, mut grid)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
 
     // Zoomed pane header displays ZOOM +1 pill alongside status badge.
     let row0 = grid_row_text(grid, 0u64)
@@ -513,4 +513,93 @@ test "desired_cursor_shape tracks active pane DECSCUSR and resets in copy/rename
 
     frame.session.active_pane = .None
     assert desired_cursor_shape(frame, router) == .Default
+}
+
+test "compositor renders pane names, durations, sub-record counts, child indentation, scrollable sidebar, and triage overlay" {
+    assert format_duration_compact(500u64) == ""
+    assert format_duration_compact(45_000u64) == "45s"
+    assert format_duration_compact(135_000u64) == "2m"
+    assert format_duration_compact(7_200_000u64) == "2h"
+
+    let p1 = test_pane_view(1u64, 1u64, "claude", .Blocked, "permission", .None, "Approve deploy to prod?", true)
+    p1.name = "deployer"
+    p1.status_age_ms = 45_000u64
+    p1.status.record_count = 3u64
+    p1.tags = [KeyValue { key: "role", value: "ops" }]
+
+    let p2 = test_pane_view(2u64, 1u64, "blood", .Working, "", .None, "", false)
+    p2.parent_pane_id = .Some(1u64)
+    p2.status.title = "unit-tests"
+    p2.status_age_ms = 120_000u64
+
+    let p3 = test_pane_view(3u64, 1u64, "sh", .Idle, "", .None, "", false)
+    p3.alive = false
+    p3.exit_code = .Some(1u32)
+
+    let p4 = test_pane_view(4u64, 2u64, "codex", .Error, "", .None, "build failed", true)
+
+    let frame = RenderFrame {
+        seq: 10u64,
+        cols: 100u16,
+        rows: 10u16, // main_h = 9 (2 header rows + 7 body rows -> triggers sidebar scrolling)
+        sidebar_visible: true,
+        sidebar_width: 28u16,
+        session: SessionSnapshot {
+            session_name: "fleet",
+            pid: 1u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .Some(1u64),
+            outer_osc7501: "",
+            workspaces: [
+                WorkspaceView { id: 1u64, name: "main", active_pane: .Some(1u64), pane_ids: [1u64, 2u64, 3u64] },
+                WorkspaceView { id: 2u64, name: "ci", active_pane: .Some(4u64), pane_ids: [4u64] },
+            ],
+            panes: [move p1, move p2, move p3, move p4],
+        },
+        dividers: [],
+        panes: [test_wire_pane(1u64, Rect.new(29u16, 0u16, 71u16, 9u16))],
+    }
+
+    let dark = ThemePalette.dark()
+    let grid = terminal.new_grid(100u64, 10u64)
+    let router = KeyRouter.with_prefix(98u8)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
+
+    // Pane 1 header shows explicit name, tag pill, +2 sub-records, and 45s duration.
+    let hdr = grid_row_text(grid, 0u64)
+    assert hdr.contains("p1 deployer")
+    assert hdr.contains("[role=ops]")
+    assert hdr.contains("◆ perm +2 45s")
+
+    // Sidebar child pane p2 shows └ indentation, status.title "unit-tests", and 2m duration; p3 shows exit 1.
+    assert grid_row_text(grid, 5u64).contains("└ p2 unit-tests")
+    assert grid_row_text(grid, 5u64).contains("2m")
+    assert grid_row_text(grid, 6u64).contains("exit 1")
+
+    // Sidebar overflow below displays ▼ indicator; scrolling down shows ▲ indicator and reveals ws 2.
+    assert sidebar_max_scroll(frame, 9u64) > 0u64
+    assert grid_row_text(grid, 8u64).contains("▼")
+
+    let max_sc = sidebar_max_scroll(frame, 9u64)
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, max_sc, 0u64, mut grid)
+    assert grid_row_text(grid, 1u64).contains("▲")
+    assert grid_row_text(grid, 8u64).contains("build failed")
+
+    // Auto-scroll keeps newly focused pane 4 visible.
+    frame.session.active_pane = .Some(4u64)
+    assert sidebar_scroll_for_active(frame, 9u64, 0u64) > 0u64
+
+    // Attention Triage overlay lists blocked p1 first, error p4 second, and shows TRIAGE mode pill.
+    frame.rows = 16u16
+    frame.panes = [test_wire_pane(1u64, Rect.new(29u16, 0u16, 71u16, 15u16))]
+    router.triage_active = true
+    assert desired_cursor_shape(frame, router) == .Default
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid)
+    let all_txt = ""
+    for r in 0u64..16u64 { all_txt.push(grid_row_text(grid, r)); all_txt.push("\n") }
+    assert all_txt.contains("Attention Triage (2)")
+    assert all_txt.contains("main/p1 deployer")
+    assert all_txt.contains("ci/p4 codex")
+    assert grid_row_text(grid, 15u64).contains("TRIAGE")
 }

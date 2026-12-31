@@ -308,6 +308,7 @@ pub enum MouseAction {
     Noop,
     FocusWorkspace(u64),
     FocusPane(u64),
+    ScrollSidebar(i64),
     ScrollPane { pane_id: u64, delta: i64 },
     PaneMouse {
         pane_id: u64,
@@ -363,11 +364,11 @@ pub fn MouseRouter.active_selection(m: MouseRouter) -> Option<PaneSelection> {
     if m.select_moved { m.sel } else { .None }
 }
 
-priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32) -> MouseAction {
+priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32, sidebar_scroll: u64) -> MouseAction {
     if !frame.sidebar_visible || frame.sidebar_width == 0u16 { return .Noop }
     if col >= frame.sidebar_width.to_u32() || frame.rows < 2u16 { return .Noop }
     let main_h = (frame.rows - 1u16).to_u64()
-    let rows = build_sidebar_rows(frame, main_h)
+    let (rows, _, _) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll)
     let r = row.to_u64()
     if r >= rows.len() { return .Noop }
     match rows[r] {
@@ -450,6 +451,7 @@ pub fn MouseRouter.handle(
     mods: u8,
     copy_mode: bool,
     now_ns: u64,
+    sidebar_scroll: u64,
 ) -> MouseAction {
     if m.dragging {
         if kind == terminal.MOUSE_RELEASE || frame.dividers.is_empty() {
@@ -505,6 +507,11 @@ pub fn MouseRouter.handle(
         || kind == terminal.MOUSE_SCROLL_LEFT
         || kind == terminal.MOUSE_SCROLL_RIGHT
     {
+        if frame.sidebar_visible && frame.sidebar_width > 0u16 && col < frame.sidebar_width.to_u32() && frame.rows >= 2u16 && row < (frame.rows - 1u16).to_u32() {
+            if kind == terminal.MOUSE_SCROLL_UP { return .ScrollSidebar(-2i64) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { return .ScrollSidebar(2i64) }
+            return .Noop
+        }
         if hit_pane_frame(frame, col, row) is .Some((pid, rect, tracking, alt_screen)) {
             if !force_bmux && (tracking > 0u8 || alt_screen) {
                 let (lcol, lrow, _) = local_pane_coords(rect, col, row)
@@ -529,7 +536,7 @@ pub fn MouseRouter.handle(
     }
 
     if kind == terminal.MOUSE_PRESS && button == 0u8 {
-        let sb_act = hit_sidebar(frame, col, row)
+        let sb_act = hit_sidebar(frame, col, row, sidebar_scroll)
         if !(sb_act is .Noop) {
             return sb_act
         }

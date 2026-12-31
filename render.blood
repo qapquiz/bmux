@@ -29,6 +29,18 @@ priv fn braille_spinner(spin_tick: u64) -> str {
     frames[spin_tick % 10u64].clone()
 }
 
+/// Formats an elapsed duration in milliseconds compactly (`"45s"`, `"2m"`, `"1h"`),
+/// returning `""` for durations under 1 second.
+pub fn format_duration_compact(ms: u64) -> str {
+    if ms < 1000u64 { return "" }
+    let secs = ms / 1000u64
+    if secs < 60u64 { return "${secs}s" }
+    let mins = secs / 60u64
+    if mins < 60u64 { return "${mins}m" }
+    let hrs = mins / 60u64
+    "${hrs}h"
+}
+
 priv fn compact_badge(sum: PaneStatusSummary, spin_tick: u64) -> str {
     match sum.state {
         .Blocked => {
@@ -54,8 +66,64 @@ priv fn compact_badge(sum: PaneStatusSummary, spin_tick: u64) -> str {
     }
 }
 
+priv fn pane_badge(p: PaneView, spin_tick: u64) -> str {
+    if !p.alive && p.status.state == .Idle {
+        return match p.exit_code {
+            .Some(ec) => "exit $ec"
+            .None => "exited"
+        }
+    }
+    let out = compact_badge(p.status, spin_tick)
+    if p.status.record_count > 1u64 {
+        out.push(" +${p.status.record_count - 1u64}")
+    }
+    if (p.status.state == .Working || p.status.state == .Blocked) && p.status_age_ms >= 1000u64 {
+        out.push(" ${format_duration_compact(p.status_age_ms)}")
+    }
+    out
+}
+
 priv fn pane_display_name(p: PaneView) -> str {
-    if !p.status.app.is_empty() { p.status.app.clone() } else if !p.title.is_empty() { p.title.clone() } else { "shell" }
+    if !p.name.is_empty() {
+        p.name.clone()
+    } else if !p.status.title.is_empty() {
+        p.status.title.clone()
+    } else if !p.status.app.is_empty() {
+        p.status.app.clone()
+    } else if !p.title.is_empty() {
+        p.title.clone()
+    } else {
+        "shell"
+    }
+}
+
+priv fn pane_has_parent_in_ws(panes: [PaneView], pane_index: u64) -> bool {
+    let .Some(pp) = panes[pane_index].parent_pane_id else { return false }
+    let ws_id = panes[pane_index].workspace_id
+    for p in panes {
+        if p.id == pp && p.workspace_id == ws_id { return true }
+    }
+    false
+}
+
+/// Returns indices into `snap.panes` for all panes needing attention, ordered by
+/// tier (`Blocked` > unacked `Error` > unacked `Done`).
+pub fn collect_attention_items(snap: SessionSnapshot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let tiers: [u8; 3] = [3u8, 2u8, 1u8]
+    for want in tiers {
+        for i in 0u64..snap.panes.len() {
+            let p = snap.panes[i]
+            let tier: u8 = match p.status.state {
+                .Blocked => 3u8
+                .Error => if p.status.needs_attention { 2u8 } else { 0u8 }
+                .Done => if p.status.needs_attention { 1u8 } else { 0u8 }
+                _ => 0u8
+            }
+            if tier == want { out.push(i) }
+        }
+    }
+    out
 }
 
 /// Formats a concise outer-terminal window/tab title (`OSC 2`) reflecting session attention and active pane.
@@ -124,39 +192,77 @@ pub enum SidebarRow {
     PaneProgress(u64, u8),
 }
 
-/// Computes the exact ordered row layout of the left sidebar for height `main_h`,
-/// shared by both rendering (`render_sidebar`) and mouse hit-testing (`hit_sidebar`).
-pub fn build_sidebar_rows(frame: RenderFrame, main_h: u64) -> Vec<SidebarRow> {
-    let rows: Vec<SidebarRow> = Vec.with_capacity<SidebarRow>(main_h)
-    if main_h == 0u64 { return rows }
-    rows.push(.Header)
-    if rows.len() < main_h {
-        rows.push(.HeaderSep)
-    }
-
+priv fn build_sidebar_body_rows(frame: RenderFrame) -> Vec<SidebarRow> {
+    let body: Vec<SidebarRow> = []
     for wi in 0u64..frame.session.workspaces.len() {
-        if rows.len() >= main_h { break }
         if wi > 0u64 {
-            if rows.len() + 1u64 >= main_h { break }
-            rows.push(.Blank)
+            body.push(.Blank)
         }
         let ws_id = frame.session.workspaces[wi].id
-        rows.push(.Workspace(wi))
+        body.push(.Workspace(wi))
 
         for pi in 0u64..frame.session.panes.len() {
-            if rows.len() >= main_h { break }
             if frame.session.panes[pi].workspace_id != ws_id { continue }
-            rows.push(.PaneTitle(pi))
-            if !frame.session.panes[pi].status.msg.is_empty() && rows.len() < main_h {
-                rows.push(.PaneMsg(pi))
+            body.push(.PaneTitle(pi))
+            if !frame.session.panes[pi].status.msg.is_empty() {
+                body.push(.PaneMsg(pi))
             }
-            if frame.session.panes[pi].status.progress is .Some(pct) && rows.len() < main_h {
-                rows.push(.PaneProgress(pi, std.num.min(pct, 100u8)))
+            if frame.session.panes[pi].status.progress is .Some(pct) {
+                body.push(.PaneProgress(pi, std.num.min(pct, 100u8)))
             }
         }
     }
+    body
+}
 
-    rows
+/// Returns the maximum valid scroll offset for the sidebar body at height `main_h`.
+pub fn sidebar_max_scroll(frame: RenderFrame, main_h: u64) -> u64 {
+    if main_h <= 2u64 { return 0u64 }
+    let body_cap = main_h - 2u64
+    let body_len = build_sidebar_body_rows(frame).len()
+    if body_len > body_cap { body_len - body_cap } else { 0u64 }
+}
+
+/// Adjusts `cur_scroll` minimally so the active pane remains visible in the sidebar.
+pub fn sidebar_scroll_for_active(frame: RenderFrame, main_h: u64, cur_scroll: u64) -> u64 {
+    if main_h <= 2u64 { return 0u64 }
+    let body = build_sidebar_body_rows(frame)
+    let body_cap = main_h - 2u64
+    let max_sc = if body.len() > body_cap { body.len() - body_cap } else { 0u64 }
+    let sc = std.num.min(cur_scroll, max_sc)
+    let .Some(ap) = frame.session.active_pane else { return sc }
+    for i in 0u64..body.len() {
+        if body[i] is .PaneTitle(pi) && frame.session.panes[pi].id == ap {
+            if i < sc {
+                return i
+            }
+            if i >= sc + body_cap {
+                return std.num.min(i + 1u64 - body_cap, max_sc)
+            }
+            break
+        }
+    }
+    sc
+}
+
+/// Computes the exact ordered row layout of the left sidebar for height `main_h` and body
+/// scroll offset `scroll`, returning `(rows, has_rows_above, has_rows_below)`.
+pub fn build_sidebar_rows_scrolled(frame: RenderFrame, main_h: u64, scroll: u64) -> (Vec<SidebarRow>, bool, bool) {
+    let rows: Vec<SidebarRow> = Vec.with_capacity<SidebarRow>(main_h)
+    if main_h == 0u64 { return (rows, false, false) }
+    rows.push(.Header)
+    if main_h == 1u64 { return (rows, false, false) }
+    rows.push(.HeaderSep)
+
+    let body = build_sidebar_body_rows(frame)
+    let body_cap = main_h - 2u64
+    let max_sc = if body.len() > body_cap { body.len() - body_cap } else { 0u64 }
+    let eff_sc = std.num.min(scroll, max_sc)
+    let end = std.num.min(eff_sc + body_cap, body.len())
+    for i in eff_sc..end {
+        rows.push(body[i])
+    }
+    (rows, eff_sc > 0u64, end < body.len())
 }
 
 priv fn draw_pane_card_bg(
@@ -185,7 +291,7 @@ priv fn draw_pane_card_bg(
     bg
 }
 
-priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, mut grid: terminal.Grid) {
+priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, sidebar_scroll: u64, mut grid: terminal.Grid) {
     let sb_w = frame.sidebar_width.to_u64()
     if sb_w == 0u64 || frame.rows < 2u16 { return }
     let main_h = (frame.rows - 1u16).to_u64()
@@ -196,7 +302,7 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
     }
 
     let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
-    let rows = build_sidebar_rows(frame, main_h)
+    let (rows, has_above, has_below) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll)
     let sep_st = terminal.style_fg_bg(theme.border_fg, theme.sidebar_bg)
     for row in 0u64..rows.len() {
         match rows[row] {
@@ -221,7 +327,12 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
                     }
                 }
             }
-            .HeaderSep => terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
+            .HeaderSep => {
+                terminal.hline(mut grid, 0u64, row, sb_w, .Single, sep_st)
+                if has_above && sb_w >= 3u64 {
+                    terminal.put_grapheme(mut grid, sb_w - 2u64, row, "▲", terminal.style_fg_bg(theme.accent, theme.sidebar_bg))
+                }
+            }
             .Blank => ()
             .Workspace(ws_index) => {
                 let ws = frame.session.workspaces[ws_index]
@@ -276,14 +387,15 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
                 let is_p_active = frame.session.active_pane == .Some(p.id)
                 let p_bg = draw_pane_card_bg(frame, pane_index, row, sb_w, theme, mut grid)
 
-                let badge = compact_badge(p.status, spin_tick)
+                let badge = pane_badge(p, spin_tick)
                 let badge_w = std.text.str_width(badge)
                 let has_badge = sb_w > badge_w + 5u64
                 let badge_x = sb_w - 1u64 - badge_w
                 let left_end = if has_badge { badge_x - 1u64 } else { sb_w - 1u64 }
 
                 if left_end > 2u64 {
-                    let id_txt = "p${p.id} "
+                    let is_child = pane_has_parent_in_ws(frame.session.panes.view_of(), pane_index)
+                    let id_txt = if is_child { "└ p${p.id} " } else { "p${p.id} " }
                     let id_w = std.text.str_width(id_txt)
                     let name = pane_display_name(p)
                     let is_hi = is_p_active || p.status.state == .Blocked || (p.status.state == .Error && p.status.needs_attention)
@@ -338,6 +450,9 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
                 }
             }
         }
+    }
+    if has_below && main_h >= 3u64 && sb_w >= 3u64 {
+        terminal.put_grapheme(mut grid, sb_w - 2u64, main_h - 1u64, "▼", terminal.style_fg_bg(theme.accent, theme.sidebar_bg))
     }
 }
 
@@ -458,20 +573,29 @@ priv fn render_pane(
         let needs_attn = false
         let title_txt = "p${pane.pane_id}"
         let msg_txt = ""
+        let tag_txt = ""
         let badge_txt = "· idle"
         let has_meta = false
         let alive = true
+        let exit_code_opt: Option<u32> = .None
         if pane_meta_opt is .Some(pm) {
             has_meta = true
             mut_state = pm.status.state
             needs_attn = pm.status.needs_attention
             alive = pm.alive
+            exit_code_opt = pm.exit_code
             title_txt = pane_display_name(pm)
             msg_txt = pm.status.msg.clone()
-            badge_txt = compact_badge(pm.status, spin_tick)
+            badge_txt = pane_badge(pm, spin_tick)
+            if !pm.tags.is_empty() {
+                tag_txt = " [${pm.tags[0].key}=${pm.tags[0].value}]"
+            }
         }
         if !alive {
-            title_txt = "$title_txt (exited)"
+            title_txt = match exit_code_opt {
+                .Some(ec) => "$title_txt (exit $ec)"
+                .None => "$title_txt (exited)"
+            }
         }
         if pane_copy is .Some(cc) {
             let tag = if cc.selecting { "COPY SEL" } else { "COPY" }
@@ -539,6 +663,9 @@ priv fn render_pane(
         }
         if col < left_end {
             col = terminal.put_str_fit(mut grid, col, ry, left_end - col, title_txt, hdr_st, .Right)
+        }
+        if !tag_txt.is_empty() && col + std.text.str_width(tag_txt) + 1u64 <= left_end {
+            col = terminal.put_str_clipped(mut grid, col, ry, left_end - col, tag_txt, terminal.style_fg_bg(dim_fg, hdr_bg))
         }
         if !msg_txt.is_empty() && col + 4u64 <= left_end {
             let msg_st = terminal.style_full(dim_fg, hdr_bg, terminal.Attr { bits: ui.tokens.ATTR_DIM })
@@ -761,7 +888,9 @@ priv fn render_status_bar(
     let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
 
     // 1. Distinct mode pill
-    if router.rename_active {
+    if router.triage_active {
+        put_seg(mut grid, mut col, y, w, " TRIAGE ", terminal.style_full(theme.badge_ink_fg, theme.state_blocked, bold))
+    } else if router.rename_active {
         put_seg(mut grid, mut col, y, w, " RENAME ", terminal.style_full(theme.badge_ink_fg, theme.rename_badge_bg, bold))
     } else if router.copy_mode {
         let is_sel = copy_cursor is .Some(CopyCursor { selecting: true, .. })
@@ -814,7 +943,9 @@ priv fn render_status_bar(
 
     // 4. Progressive right-aligned keycap hints
     let pfx = std.text.ascii_lower_str(prefix_label(router.prefix_key))
-    let hints: Vec<(str, str)> = if router.rename_active {
+    let hints: Vec<(str, str)> = if router.triage_active {
+        [("j/k", "move"), ("Enter", "jump"), ("a", "ack"), ("Esc", "close")]
+    } else if router.rename_active {
         [("Enter", "confirm"), ("Esc", "cancel")]
     } else if router.copy_mode {
         [("hjkl", "move"), ("v/V", "sel"), ("y", "copy"), ("q", "exit"), ("/", "search"), ("0/$", "line")]
@@ -844,8 +975,75 @@ priv fn render_status_bar(
     render_status_hints(mut grid, col, y, w, hints.view_of(), theme)
 }
 
+priv fn render_triage_overlay(
+    frame: RenderFrame,
+    triage_idx: u64,
+    spin_tick: u64,
+    theme: ThemePalette,
+    mut grid: terminal.Grid,
+) {
+    if frame.cols < 24u16 || frame.rows < 7u16 { return }
+    let items = collect_attention_items(frame.session)
+    let w = std.num.min(frame.cols.to_u64() - 4u64, 78u64)
+    let max_body = std.num.min(frame.rows.to_u64() - 6u64, 12u64)
+    let body_rows = if items.is_empty() { 1u64 } else { std.num.min(items.len(), max_body) }
+    let h = body_rows + 4u64
+    let x0 = (frame.cols.to_u64() - w) / 2u64
+    let y0 = (frame.rows.to_u64() - 1u64 - h) / 2u64
+
+    let box_bg = theme.sidebar_bg
+    let hdr_bg = theme.sidebar_header_bg
+    let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
+    let box_r = terminal.rect(x0, y0, w, h)
+    terminal.clear_rect(mut grid, box_r, terminal.style_fg_bg(theme.fg, box_bg))
+    terminal.draw_box(mut grid, box_r, .Rounded, terminal.style_fg_bg(theme.accent, box_bg))
+
+    // Header row
+    let inner_w = w - 2u64
+    terminal.clear_rect(mut grid, terminal.rect(x0 + 1u64, y0 + 1u64, inner_w, 1u64), terminal.style_fg_bg(theme.fg, hdr_bg))
+    let _ = terminal.put_str_fit(mut grid, x0 + 1u64, y0 + 1u64, inner_w, " ◆ Attention Triage (${items.len()}) ", terminal.style_full(theme.fg, hdr_bg, bold), .Right)
+
+    // Body rows
+    if items.is_empty() {
+        let _ = terminal.put_str_fit(mut grid, x0 + 2u64, y0 + 2u64, inner_w - 2u64, "✓ No panes need attention — all clear", terminal.style_fg_bg(theme.state_done, box_bg), .Right)
+    } else {
+        let sel = std.num.min(triage_idx, items.len() - 1u64)
+        let scroll: u64 = if sel >= body_rows { sel + 1u64 - body_rows } else { 0u64 }
+        for ri in 0u64..body_rows {
+            let item_i = scroll + ri
+            if item_i >= items.len() { break }
+            let p = frame.session.panes[items[item_i]]
+            let is_sel = item_i == sel
+            let r_bg = if is_sel { theme.selection_bg } else { box_bg }
+            let r_fg = if is_sel { theme.selection_fg } else { theme.fg }
+            let r_dim = if is_sel { theme.selection_fg } else { theme.fg_dim }
+            let ry = y0 + 2u64 + ri
+            terminal.clear_rect(mut grid, terminal.rect(x0 + 1u64, ry, inner_w, 1u64), terminal.style_fg_bg(r_fg, r_bg))
+
+            let b_fg = if is_sel { theme.selection_fg } else { state_color(theme, p.status.state) }
+            let col = x0 + 2u64
+            let max_x = x0 + w - 2u64
+            col = terminal.put_str_clipped(mut grid, col, ry, max_x - col, "${pane_badge(p, spin_tick)}  ", terminal.style_full(b_fg, r_bg, bold))
+            let ws_name = for ws in frame.session.workspaces {
+                if ws.id == p.workspace_id { break ws.name.clone() }
+            } else {
+                "ws-${p.workspace_id}"
+            }
+            if col < max_x {
+                col = terminal.put_str_clipped(mut grid, col, ry, max_x - col, "$ws_name/p${p.id} ${pane_display_name(p)}", terminal.style_full(r_fg, r_bg, terminal.Attr { bits: if is_sel { ui.tokens.ATTR_BOLD } else { 0u16 } }))
+            }
+            if !p.status.msg.is_empty() && col + 4u64 < max_x {
+                let _ = terminal.put_str_fit(mut grid, col, ry, max_x - col, " — ${p.status.msg}", terminal.style_fg_bg(r_dim, r_bg), .Right)
+            }
+        }
+    }
+
+    let _ = terminal.put_str_fit(mut grid, x0 + 2u64, y0 + h - 2u64, inner_w - 2u64, "j/k navigate · Enter jump · a ack · Esc close", terminal.style_fg_bg(theme.fg_dim, box_bg), .Right)
+    terminal.hide_cursor(mut grid)
+}
+
 /// Composes a full `RenderFrame` (sidebar + split dividers + VT panes + cursor + status bar)
-/// into `grid` using `theme`.
+/// into `grid` using `theme`, with sidebar scroll offset and attention triage selection.
 pub fn render_frame_into_grid(
     frame: RenderFrame,
     router: KeyRouter,
@@ -854,6 +1052,8 @@ pub fn render_frame_into_grid(
     selection: Option<PaneSelection>,
     copy_cursor: Option<CopyCursor>,
     theme: ThemePalette,
+    sidebar_scroll: u64,
+    triage_idx: u64,
     mut grid: terminal.Grid,
 ) {
     if grid.cols != frame.cols.to_u64() || grid.rows != frame.rows.to_u64() {
@@ -862,7 +1062,7 @@ pub fn render_frame_into_grid(
     terminal.clear(mut grid)
     terminal.hide_cursor(mut grid)
 
-    render_sidebar(frame, theme, spin_tick, mut grid)
+    render_sidebar(frame, theme, spin_tick, sidebar_scroll, mut grid)
     render_dividers(frame, theme, mut grid)
 
     // Draw each visible pane
@@ -876,6 +1076,10 @@ pub fn render_frame_into_grid(
             .None => .None
         }
         render_pane(frame.panes[pi], meta_opt, is_active, is_zoomed, hidden_panes, spin_tick, selection, copy_cursor, theme, mut grid)
+    }
+
+    if router.triage_active {
+        render_triage_overlay(frame, triage_idx, spin_tick, theme, mut grid)
     }
 
     render_status_bar(frame, router, copy_cursor, flash_msg, spin_tick, theme, mut grid)

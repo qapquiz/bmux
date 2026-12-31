@@ -208,7 +208,7 @@ test "Kitty standalone modifier/lock presses preserve prefix mode and shifted lo
     assert r.handle_event(km_key(103u32, terminal.MOD_SHIFT), empty) == .ScrollPane { mode: "bottom", delta: 0i64 }
 }
 
-test "parse_key_spec encodes CLI key specs" {
+test "parse_key_spec encodes CLI key specs and Ctrl+b A drives Attention Triage overlay" {
     let t = vt.Terminal.new(20u64, 80u64)
 
     let .Some(ev_cc) = parse_key_spec("Ctrl+C") else { assert false; return }
@@ -233,4 +233,21 @@ test "parse_key_spec encodes CLI key specs" {
     assert (encode_pane_key(t, ev_bt).to_str() ?? "") == "\x1b[Z"
 
     assert parse_key_spec("not-a-real-key") is .None
+
+    // Ctrl+b A opens Attention Triage overlay; j/k/Tab move, a acks, Enter selects, Esc/q closes.
+    let r = KeyRouter.with_prefix(98u8)
+    let empty: [u8] = []
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(65u32, terminal.MOD_SHIFT), empty) == .OpenTriage
+    assert r.triage_active
+    assert r.handle_event(km_key(106u32, 0u8), empty) == .TriageMove(1i32)
+    assert r.handle_event(km_key(107u32, 0u8), empty) == .TriageMove(-1i32)
+    assert r.handle_event(km_key(97u32, 0u8), empty) == .TriageAck
+    assert r.handle_event(km_key(terminal.KEY_ENTER, 0u8), empty) == .TriageSelect
+    assert !r.triage_active
+
+    assert r.handle_event(km_key(98u32, terminal.MOD_CTRL), empty) == .Noop
+    assert r.handle_event(km_key(65u32, terminal.MOD_SHIFT), empty) == .OpenTriage
+    assert r.handle_event(km_key(terminal.KEY_ESCAPE, 0u8), empty) == .CloseTriage
+    assert !r.triage_active
 }
