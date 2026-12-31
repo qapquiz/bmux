@@ -24,6 +24,12 @@ pub fn WorkspaceMeta.compute_layout(ws: WorkspaceMeta, area: Rect) -> LayoutResu
     ws.layout.compute(area)
 }
 
+@derive(Eq, Show, std.Json)
+pub struct KeyValue {
+    pub key: str,
+    pub value: str,
+}
+
 @derive(Eq, Show)
 pub struct PaneMeta {
     pub id: u64,
@@ -33,6 +39,11 @@ pub struct PaneMeta {
     pub command: str,
     pub alive: bool,
     pub exit_code: Option<u32>,
+    pub name: str = "",
+    pub parent_pane_id: Option<u64> = .None,
+    pub tags: Vec<KeyValue> = [],
+    pub created_at_ms: u64 = 0u64,
+    pub last_output_ms: u64 = 0u64,
 }
 
 @derive(Eq, Show)
@@ -319,5 +330,83 @@ pub fn SessionModel.mark_pane_exited(mut m: SessionModel, pane_id: u64, exit_cod
     let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
     m.panes[p_idx].alive = false
     m.panes[p_idx].exit_code = exit_code
+    true
+}
+
+priv fn upsert_tag(mut tags: Vec<KeyValue>, key: str, value: str) {
+    let k = key.trim()
+    if k.is_empty() { return }
+    if (tags.find_index { kv => kv.key == k }) is .Some(i) {
+        tags[i].value = value.clone()
+        return
+    }
+    tags.push(KeyValue { key: k, value: value.clone() })
+}
+
+/// Initializes optional pane metadata (alias name, spawner lineage, tags, timestamps) right after creation.
+pub fn SessionModel.init_pane_meta(
+    mut m: SessionModel,
+    pane_id: u64,
+    name: str,
+    parent_pane_id: Option<u64>,
+    tags: [KeyValue],
+    now_ms: u64,
+) {
+    let .Some(p_idx) = m.find_pane_index(pane_id) else { return }
+    m.panes[p_idx].name = name.trim()
+    m.panes[p_idx].parent_pane_id = parent_pane_id
+    m.panes[p_idx].created_at_ms = now_ms
+    m.panes[p_idx].last_output_ms = now_ms
+    for kv in tags {
+        upsert_tag(mut m.panes[p_idx].tags, kv.key, kv.value)
+    }
+}
+
+/// Updates a pane's alias name and/or tags.
+pub fn SessionModel.update_pane_meta(
+    mut m: SessionModel,
+    pane_id: u64,
+    name_opt: Option<str>,
+    set_tags: [KeyValue],
+    remove_tags: [str],
+) -> bool {
+    let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
+    if name_opt is .Some(n) {
+        m.panes[p_idx].name = n.trim()
+    }
+    for rm in remove_tags {
+        let k = rm.trim()
+        m.panes[p_idx].tags.retain { kv => kv.key != k }
+    }
+    for kv in set_tags {
+        upsert_tag(mut m.panes[p_idx].tags, kv.key, kv.value)
+    }
+    true
+}
+
+pub fn SessionModel.touch_pane_output(mut m: SessionModel, pane_id: u64, now_ms: u64) {
+    if m.find_pane_index(pane_id) is .Some(p_idx) {
+        m.panes[p_idx].last_output_ms = now_ms
+    }
+}
+
+pub fn SessionModel.mark_pane_respawned(
+    mut m: SessionModel,
+    pane_id: u64,
+    command: str,
+    cwd: str,
+    now_ms: u64,
+) -> bool {
+    let .Some(p_idx) = m.find_pane_index(pane_id) else { return false }
+    m.panes[p_idx].alive = true
+    m.panes[p_idx].exit_code = .None
+    if !command.is_empty() {
+        m.panes[p_idx].command = command.clone()
+        m.panes[p_idx].title = command.clone()
+    }
+    if !cwd.is_empty() {
+        m.panes[p_idx].cwd = cwd.clone()
+    }
+    m.panes[p_idx].last_output_ms = now_ms
     true
 }

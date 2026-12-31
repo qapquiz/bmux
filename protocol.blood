@@ -24,6 +24,14 @@ pub struct PaneView {
     pub rows: u64,
     pub cols: u64,
     pub status: PaneStatusSummary,
+    pub name: str = "",
+    pub parent_pane_id: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub tags: Vec<KeyValue> = [],
+    pub created_at_ms: u64 = 0u64,
+    pub last_output_ms: u64 = 0u64,
+    pub idle_ms: u64 = 0u64,
+    pub status_age_ms: u64 = 0u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -195,6 +203,10 @@ pub enum IpcRequest {
         cwd: str,
         cols: u16,
         rows: u16,
+        pane_name: str = "",
+        parent_pane_id: Option<u64> = .None,
+        tags: Vec<KeyValue> = [],
+        env: Vec<KeyValue> = [],
     },
     RenameWorkspace {
         ws_id: u64,
@@ -219,6 +231,24 @@ pub enum IpcRequest {
         cwd: str,
         cols: u16,
         rows: u16,
+        pane_name: str = "",
+        parent_pane_id: Option<u64> = .None,
+        tags: Vec<KeyValue> = [],
+        env: Vec<KeyValue> = [],
+    },
+    UpdatePaneMeta {
+        pane_id: Option<u64>,
+        name: Option<str> = .None,
+        set_tags: Vec<KeyValue> = [],
+        remove_tags: Vec<str> = [],
+    },
+    RespawnPane {
+        pane_id: Option<u64>,
+        command: str = "",
+        cwd: str = "",
+    },
+    AckStatus {
+        pane_id: Option<u64>,
     },
     FocusPane {
         pane_id: u64,

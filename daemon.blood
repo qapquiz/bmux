@@ -149,6 +149,10 @@ priv struct Daemon {
     pub running: bool,
 }
 
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
 priv fn Daemon.find_live_pane(d: Daemon, pane_id: u64) -> Option<u64> {
     for i in 0u64..d.live_panes.len() {
         if d.live_panes[i].id == pane_id { return .Some(i) }
@@ -191,22 +195,33 @@ priv fn Daemon.ordered_pane_ids(d: Daemon) -> Vec<u64> {
 priv fn Daemon.spawn_live_pane(
     mut d: Daemon,
     pane_id: u64,
+    ws_id: u64,
+    parent_pane_id: Option<u64>,
     command: str,
     cwd: str,
     cols: u16,
     rows: u16,
+    extra_env: [KeyValue],
 ) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.os.EpollSys } {
     let eff_cols: u16 = if cols == 0u16 { 80u16 } else { cols }
     let eff_rows: u16 = if rows == 0u16 { 24u16 } else { rows }
-    let pane_str = "$pane_id"
-    let extras: [(str, str); 5] = [
+    let extras: Vec<(str, str)> = [
         ("BMUX_SOCKET", d.socket_path.clone()),
         ("BMUX_SESSION", d.session_name.clone()),
-        ("BMUX_PANE", pane_str),
+        ("BMUX_PANE", "$pane_id"),
+        ("BMUX_WORKSPACE", "$ws_id"),
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
     ]
-    let pty = PosixPty.spawn(command, cwd, eff_cols, eff_rows, extras) catch {
+    if parent_pane_id is .Some(pp) {
+        extras.push(("BMUX_PARENT_PANE", "$pp"))
+    }
+    for kv in extra_env {
+        if !kv.key.is_empty() {
+            extras.push((kv.key.clone(), kv.value.clone()))
+        }
+    }
+    let pty = PosixPty.spawn(command, d.default_shell, cwd, eff_cols, eff_rows, extras.view_of()) catch {
         std.os.Errno { code } => return .Err("failed to spawn PTY (errno $code)")
     }
     let master_fd = pty.master_fd
@@ -229,7 +244,8 @@ priv fn Daemon.kill_live_pane(mut d: Daemon, pane_id: u64) needs { BmuxSys, std.
     }
 }
 
-priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.sys.Process } {
+priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.sys.Process, std.sys.Clock } {
+    let ts_ms = now_ms()
     let ws_views: Vec<WorkspaceView> = []
     for ws in d.model.workspaces {
         ws_views.push(WorkspaceView {
@@ -248,6 +264,17 @@ priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.
         } else {
             (24u64, 80u64)
         }
+        let sum = d.status.summarize_pane(pm.id)
+        let idle_ms: u64 = if pm.last_output_ms > 0u64 && ts_ms >= pm.last_output_ms {
+            ts_ms - pm.last_output_ms
+        } else {
+            0u64
+        }
+        let status_age_ms: u64 = if sum.updated_at_ms > 0u64 && ts_ms >= sum.updated_at_ms {
+            ts_ms - sum.updated_at_ms
+        } else {
+            0u64
+        }
         pane_views.push(PaneView {
             id: pm.id,
             workspace_id: pm.workspace_id,
@@ -258,7 +285,14 @@ priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.
             exit_code: pm.exit_code,
             rows,
             cols,
-            status: d.status.summarize_pane(pm.id),
+            status: sum,
+            name: pm.name.clone(),
+            parent_pane_id: pm.parent_pane_id,
+            tags: pm.tags.clone(),
+            created_at_ms: pm.created_at_ms,
+            last_output_ms: pm.last_output_ms,
+            idle_ms,
+            status_age_ms,
         })
     }
 
@@ -642,7 +676,7 @@ priv fn Daemon.build_render_frame(
     rows: u16,
     sidebar_visible: bool,
     desired_sb_width: u16,
-) -> RenderFrame needs { std.sys.Process } {
+) -> RenderFrame needs { std.sys.Process, std.sys.Clock } {
     d.frame_seq += 1u64
     let seq = d.frame_seq
     let session = d.build_session_snapshot()
@@ -760,9 +794,11 @@ priv fn Daemon.handle_request(
                     let inner = pane_inner_rect(stage_rect)
                     (inner.w, inner.h)
                 }
-                let init_cmd = d.default_shell.clone()
-                let (_, pane_id) = d.model.create_workspace("main", init_cmd, "")
-                if d.spawn_live_pane(pane_id, init_cmd, "", init_w, init_h) is .Err(msg) {
+                let (ws_id, pane_id) = d.model.create_workspace("main", "", "")
+                let empty_tags: [KeyValue] = []
+                let empty_env: [KeyValue] = []
+                d.model.init_pane_meta(pane_id, "", .None, empty_tags, now_ms())
+                if d.spawn_live_pane(pane_id, ws_id, .None, "", "", init_w, init_h, empty_env) is .Err(msg) {
                     let _ = d.model.close_pane(pane_id)
                     d.queue_response(client_idx, .Error { message: msg })
                     return
@@ -806,10 +842,11 @@ priv fn Daemon.handle_request(
             }
             d.ack_if_detached(client_idx)
         }
-        .CreateWorkspace { name, command, cwd, cols, rows } => {
+        .CreateWorkspace { name, command, cwd, cols, rows, pane_name, parent_pane_id, tags, env } => {
             let eff_cwd = if !cwd.is_empty() { cwd.clone() } else if d.model.active_pane_id() is .Some(ap) { d.model.pane_cwd(ap) } else { "" }
             let (ws_id, pane_id) = d.model.create_workspace(name, command, eff_cwd)
-            match d.spawn_live_pane(pane_id, command, eff_cwd, cols, rows) {
+            d.model.init_pane_meta(pane_id, pane_name, parent_pane_id, tags.view_of(), now_ms())
+            match d.spawn_live_pane(pane_id, ws_id, parent_pane_id, command, eff_cwd, cols, rows, env.view_of()) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
                     d.reply_or_mark_dirty(client_idx, .WorkspaceCreated { ws_id, pane_id })
@@ -868,7 +905,7 @@ priv fn Daemon.handle_request(
                 d.reply_or_mark_dirty(client_idx, .Ok)
             }
         }
-        .SplitPane { target_pane, axis, command, cwd, cols, rows } => {
+        .SplitPane { target_pane, axis, command, cwd, cols, rows, pane_name, parent_pane_id, tags, env } => {
             let .Some(sp_axis) = parse_split_axis(axis) else {
                 d.queue_response(client_idx, .Error { message: "invalid split axis '$axis' (expected h or v)" })
                 return
@@ -880,7 +917,8 @@ priv fn Daemon.handle_request(
                 return
             }
             let ws_id = d.model.active_ws ?? 0u64
-            match d.spawn_live_pane(new_id, command, eff_cwd, cols, rows) {
+            d.model.init_pane_meta(new_id, pane_name, parent_pane_id, tags.view_of(), now_ms())
+            match d.spawn_live_pane(new_id, ws_id, parent_pane_id, command, eff_cwd, cols, rows, env.view_of()) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
                     d.reply_or_mark_dirty(client_idx, .PaneCreated { pane_id: new_id, ws_id })
@@ -890,6 +928,39 @@ priv fn Daemon.handle_request(
                     d.queue_response(client_idx, .Error { message: msg })
                 }
             }
+        }
+        .UpdatePaneMeta { pane_id, name, set_tags, remove_tags } => {
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+            let _ = d.model.update_pane_meta(pid, name, set_tags.view_of(), remove_tags.view_of())
+            d.reply_or_mark_dirty(client_idx, .Ok)
+        }
+        .RespawnPane { pane_id, command, cwd } => {
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+            let .Some(pidx) = d.model.find_pane_index(pid) else { return }
+            let ws_id = d.model.panes[pidx].workspace_id
+            let parent_id = d.model.panes[pidx].parent_pane_id
+            let eff_cmd = if !command.is_empty() { command.clone() } else { d.model.panes[pidx].command.clone() }
+            let eff_cwd = if !cwd.is_empty() { cwd.clone() } else { d.model.panes[pidx].cwd.clone() }
+            let (cur_cols, cur_rows): (u16, u16) = if d.find_live_pane(pid) is .Some(lidx) {
+                (d.live_panes[lidx].term.cols().to_u16(), d.live_panes[lidx].term.rows().to_u16())
+            } else {
+                (80u16, 24u16)
+            }
+            d.kill_live_pane(pid)
+            let empty_env: [KeyValue] = []
+            match d.spawn_live_pane(pid, ws_id, parent_id, eff_cmd, eff_cwd, cur_cols, cur_rows, empty_env) {
+                .Ok(()) => {
+                    let _ = d.model.mark_pane_respawned(pid, eff_cmd, eff_cwd, now_ms())
+                    d.sync_active_layout_sizes()
+                    d.reply_or_mark_dirty(client_idx, .Ok)
+                }
+                .Err(msg) => d.queue_response(client_idx, .Error { message: msg })
+            }
+        }
+        .AckStatus { pane_id } => {
+            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+            let _ = d.status.acknowledge(pid)
+            d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .FocusPane { pane_id } => {
             if d.model.focus_pane(pane_id) {
@@ -980,10 +1051,15 @@ priv fn Daemon.handle_request(
         .PaneInput(inp) => {
             match inp {
                 .Key { pane_id, code, mods, kind, key, us_key } => {
-                    let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
-                    if kind != terminal.KEY_RELEASE && d.live_panes[lidx].term.viewport_offset() > 0u64 {
-                        d.live_panes[lidx].term.scroll(.Bottom)
-                        d.urgent_dirty = true
+                    let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, true) else { return }
+                    if kind != terminal.KEY_RELEASE {
+                        if d.live_panes[lidx].term.viewport_offset() > 0u64 {
+                            d.live_panes[lidx].term.scroll(.Bottom)
+                            d.urgent_dirty = true
+                        }
+                        if d.status.acknowledge(pid) {
+                            d.urgent_dirty = true
+                        }
                     }
                     let us_opt: Option<u32> = if us_key == 0u32 { .None } else { .Some(us_key) }
                     if to_vt_key_event(code, mods, kind, key, us_opt) is .Some(vt_ev) {
@@ -1186,7 +1262,7 @@ priv fn Daemon.handle_request(
                 }
                 .Some(st)
             }
-            let _ = d.status.set_manual(pid, id, st_opt, kind, progress, app, title, msg)
+            let _ = d.status.set_manual(pid, id, st_opt, kind, progress, app, title, msg, now_ms())
             d.reply_or_mark_dirty(client_idx, .Ok)
             d.evaluate_waits()
         }
@@ -1227,15 +1303,23 @@ priv fn Daemon.broadcast_clipboard(mut d: Daemon, pane_id: u64, text: str) needs
     }
 }
 
-priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.sys.ProcSys, std.os.EpollSys } {
+priv fn Daemon.on_pane_exited(mut d: Daemon, pid: u64, code: u32) {
+    let _ = d.model.mark_pane_exited(pid, .Some(code))
+    let _ = d.status.clear_active_on_boundary(pid)
+    d.urgent_dirty = true
+}
+
+priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.sys.ProcSys, std.os.EpollSys, std.sys.Clock } {
     let .Some(idx) = d.find_live_pane(pane_id) else { return }
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let evs: Vec<vt.Event> = []
     let clips: Vec<str> = []
+    let ts_ms = now_ms()
     for _ in 0u64..32u64 {
         scratch.clear()
         if d.live_panes[idx].pty.read_some(mut scratch) == 0u64 { break }
         d.pty_dirty = true
+        d.model.touch_pane_output(pane_id, ts_ms)
         d.live_panes[idx].osc52.feed(scratch.view_of(), mut clips)
         d.live_panes[idx].term.feed(scratch.view_of())
         evs.clear()
@@ -1249,7 +1333,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
                 }
                 .PromptMark(.PromptStart) => { let _ = d.status.clear_active_on_boundary(pane_id) }
                 .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => {
-                    let _ = d.status.apply_vt_report(pane_id, state, fields.view_of())
+                    let _ = d.status.apply_vt_report(pane_id, state, fields.view_of(), ts_ms)
                 }
                 .OscExt(.KittyClipboard { clipboard, .. }) => {
                     if clipboard.kind == "write" && clipboard.payload is .Some(raw_b64) {
@@ -1272,9 +1356,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
         d.epoll_del(fd)
     }
     if d.live_panes[idx].pty.try_wait() is .Some(code) {
-        let _ = d.model.mark_pane_exited(pane_id, .Some(code))
-        let _ = d.status.clear_active_on_boundary(pane_id)
-        d.urgent_dirty = true
+        d.on_pane_exited(pane_id, code)
     }
 }
 
@@ -1283,9 +1365,7 @@ priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
         if !d.live_panes[i].pty.exited {
             let pid = d.live_panes[i].id
             if d.live_panes[i].pty.try_wait() is .Some(code) {
-                let _ = d.model.mark_pane_exited(pid, .Some(code))
-                let _ = d.status.clear_active_on_boundary(pid)
-                d.urgent_dirty = true
+                d.on_pane_exited(pid, code)
             }
         }
     }

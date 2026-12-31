@@ -62,9 +62,10 @@ priv fn build_merged_env(extras: [(str, str)]) -> Vec<str> needs { std.sys.Env }
     out
 }
 
-/// Spawns `command` (or interactive `$SHELL` if `command` is empty) attached to a fresh PTY.
+/// Spawns `command` (via `/bin/sh -c`) or an interactive shell (`default_shell`, falling back to `$SHELL` / `/bin/sh`) directly without an extra subshell wrapper.
 pub fn PosixPty.spawn(
     command: str,
+    default_shell: str,
     cwd: str,
     cols: u16,
     rows: u16,
@@ -94,7 +95,11 @@ pub fn PosixPty.spawn(
     let _ = try BmuxSys.ioctl_winsize(master, pty_tiocswinsz(), ws)
 
     // Pre-build argv and envp BEFORE fork so the child performs zero heap allocations.
-    let shell_bin = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let shell_bin = if !default_shell.is_empty() {
+        default_shell.clone()
+    } else {
+        std.sys.Env.var("SHELL") ?? "/bin/sh"
+    }
     let exec_path: str = if command.is_empty() { shell_bin.clone() } else { "/bin/sh" }
     let argv: Vec<str> = if command.is_empty() { [shell_bin] } else { ["/bin/sh", "-c", command.clone()] }
     let envp = build_merged_env(env_extras)
@@ -225,6 +230,7 @@ pub fn PosixPty.kill_and_close(mut p: PosixPty) needs { BmuxSys, std.sys.ProcSys
     }
     if !p.exited && p.child_pid > 0i32 {
         let _ = std.sys.ProcSys.kill(0i32 - p.child_pid, std.os.SIGHUP)
+        let _ = std.sys.ProcSys.kill(0i32 - p.child_pid, POSIX_SIGKILL)
         let _ = std.sys.ProcSys.kill(p.child_pid, POSIX_SIGKILL)
         let st = std.sys.SpawnStatus { value: 0i32 }
         let _ = try std.sys.ProcSys.wait(p.child_pid, mut st, 0i32)

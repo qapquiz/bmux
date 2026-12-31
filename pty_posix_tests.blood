@@ -8,7 +8,7 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
             ("BMUX_PANE", "42"),
         ]
         let cmd = "printf 'pane=%s\\n\\033]7501;state=working:progress=60:app=agent\\033\\\\' \"$$BMUX_PANE\""
-        let p = PosixPty.spawn(cmd, "", 80u16, 24u16, extras)?
+        let p = PosixPty.spawn(cmd, "", "", 80u16, 24u16, extras)?
         defer p.kill_and_close()
 
         let term = vt.Terminal.new(24u64, 80u64)
@@ -24,7 +24,7 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
                 term.drain_events(mut evs)
                 for i in 0u64..evs.len() {
                     if evs[i] is .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) {
-                        let _ = tracker.apply_vt_report(42u64, state, fields.view_of())
+                        let _ = tracker.apply_vt_report(42u64, state, fields.view_of(), 0u64)
                     }
                 }
             }

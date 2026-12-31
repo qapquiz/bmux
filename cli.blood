@@ -26,14 +26,14 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("Commands:")
     write_out_line("  attach [--no-sidebar]        (default when run with no command)")
     write_out_line("  bridge                       (raw stdio <-> daemon Unix socket IPC relay)")
-    write_out_line("  new [--name WS] [--cmd CMD] [--cwd DIR] [--cols N] [--rows N]")
-    write_out_line("  ls")
+    write_out_line("  new [--name WS] [--pane-name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...")
+    write_out_line("  ls [--tag K=V]... [--children-of PANE] [--state S1,S2]")
     write_out_line("  ws new|ls|focus|rename|close ...")
-    write_out_line("  pane new|split|ls|focus|resize|zoom|close ...")
-    write_out_line("  send [--pane ID] [--enter] <text>")
-    write_out_line("  read [--pane ID] [--lines N] [--scrollback]")
-    write_out_line("  status [--pane ID] | status set [--pane ID] --state S [--kind K] [--progress N] [--app A] [--msg M] [--id ID]")
-    write_out_line("  wait [--pane ID] [--state S]... [--timeout SEC]")
+    write_out_line("  pane new|split|ls|focus|resize|zoom|rename|tag|respawn|close ...")
+    write_out_line("  send [--pane ID|NAME] [--enter] <text>")
+    write_out_line("  read [--pane ID|NAME] [--lines N] [--scrollback]")
+    write_out_line("  status [--pane ID|NAME] | status set ... | status ack [--pane ID|NAME]")
+    write_out_line("  wait [--pane ID|NAME] [--state S]... [--timeout SEC]")
     write_out_line("  attention")
     write_out_line("  theme list")
     write_out_line("  kill-server")
@@ -43,6 +43,59 @@ priv fn print_usage() needs { std.sys.Stdio } {
 priv fn parse_u64_opt(s: str) -> Option<u64> {
     let v: Option<u64> = try std.num.parse_u64(s)
     v
+}
+
+priv fn parse_kv_arg(raw: str) -> Option<KeyValue> {
+    let eq = raw.find("=") catch { NotFound => return .None }
+    let k = raw[0u64..eq].trim()
+    if k.is_empty() { return .None }
+    let v = raw[eq + 1u64..raw.len()].clone()
+    .Some(KeyValue { key: k, value: v })
+}
+
+priv fn env_caller_pane() -> Option<u64> needs { std.sys.Env } {
+    if std.sys.Env.var("BMUX_PANE") is .Some(raw) { parse_u64_opt(raw) } else { .None }
+}
+
+/// Resolves a pane argument that may be either a numeric pane ID or a pane alias `name`.
+priv fn resolve_pane_ref(sock_path: str, raw: str) -> Result<u64, str> needs { std.os.Libc } {
+    if parse_u64_opt(raw) is .Some(pid) { return .Ok(pid) }
+    match ipc_call(sock_path, .ListSession) {
+        .Ok(.Session(snap)) => {
+            for p in snap.panes {
+                if p.name == raw { return .Ok(p.id) }
+            }
+            .Err("pane '$raw' not found")
+        }
+        .Ok(.Error { message }) => .Err(message)
+        .Err(msg) => .Err(msg)
+        _ => .Err("pane '$raw' not found")
+    }
+}
+
+priv fn resolve_pane_opt(sock_path: str, raw: str) -> Result<Option<u64>, str> needs { std.os.Libc } {
+    if raw.is_empty() { return .Ok(.None) }
+    match resolve_pane_ref(sock_path, raw) {
+        .Ok(id) => .Ok(.Some(id))
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Parses an optional `[--pane|-p ID|NAME | ID|NAME]` argument for single-pane commands.
+priv fn parse_opt_pane_arg(sock_path: str, args: [str], start: u64) -> Result<Option<u64>, str> needs { std.os.Libc } {
+    let raw = ""
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+            raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if raw.is_empty() && !a.starts_with("-") {
+            raw = a.clone()
+        }
+        i += 1u64
+    }
+    resolve_pane_opt(sock_path, raw)
 }
 
 priv fn format_state_badge(sum: PaneStatusSummary) -> str {
@@ -122,10 +175,31 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
                     if p.workspace_id != ws.id { continue }
                     let pstar = if snap.active_pane == .Some(p.id) { ">" } else { " " }
                     let badge = format_state_badge(p.status)
-                    let alive_txt = if p.alive { "" } else { " (exited)" }
+                    let alive_txt = if p.alive {
+                        ""
+                    } else if p.exit_code is .Some(ec) {
+                        " (exit $ec)"
+                    } else {
+                        " (exited)"
+                    }
                     let msg_txt = if p.status.msg.is_empty() { "" } else { " — ${p.status.msg}" }
-                    let app_txt = if p.status.app.is_empty() { p.title } else { p.status.app }
-                    write_out_line("      $pstar pane ${p.id} $badge $app_txt${alive_txt}${msg_txt}")
+                    let label_txt = if !p.name.is_empty() {
+                        p.name.clone()
+                    } else if !p.status.title.is_empty() {
+                        p.status.title.clone()
+                    } else if !p.status.app.is_empty() {
+                        p.status.app.clone()
+                    } else {
+                        p.title.clone()
+                    }
+                    let parent_txt = if p.parent_pane_id is .Some(pp) { " (<- p$pp)" } else { "" }
+                    let tag_txt = ""
+                    if !p.tags.is_empty() {
+                        let pairs: Vec<str> = []
+                        for kv in p.tags { pairs.push("${kv.key}=${kv.value}") }
+                        tag_txt = " {${std.text.join(pairs, ",")}}"
+                    }
+                    write_out_line("      $pstar pane ${p.id} $badge $label_txt${parent_txt}${tag_txt}${alive_txt}${msg_txt}")
                 }
             }
             0u8
@@ -267,7 +341,7 @@ pub fn run_cli(
     if cmd == "ping" { return run_ipc(sock_path, .Ping, as_json) }
     if cmd == "kill-server" { return run_ipc(sock_path, .KillServer, as_json) }
     if cmd == "new" { return run_ws_new(sock_path, sess_name, pos.view_of(), 1u64, as_json) }
-    if cmd == "ls" { return run_ipc(sock_path, .ListSession, as_json) }
+    if cmd == "ls" { return run_ls(sock_path, pos.view_of(), 1u64, as_json) }
     if cmd == "attention" { return run_ipc(sock_path, .FocusNextAttention, as_json) }
 
     if cmd == "theme" {
@@ -297,7 +371,7 @@ pub fn run_cli(
         if sub == "new" {
             return run_ws_new(sock_path, sess_name, pos.view_of(), 2u64, as_json)
         } else if sub == "ls" {
-            return run_ipc(sock_path, .ListSession, as_json)
+            return run_ls(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "focus" {
             if pos.len() < 3u64 { return fail_msg("ws focus requires <ws_id>", as_json) }
             let .Some(ws_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid ws_id", as_json) }
@@ -316,26 +390,45 @@ pub fn run_cli(
 
     if cmd == "pane" {
         if pos.len() < 2u64 {
-            return fail_msg("pane requires a subcommand: new|split|ls|focus|resize|zoom|close", as_json)
+            return fail_msg("pane requires a subcommand: new|split|ls|focus|resize|zoom|rename|tag|respawn|close", as_json)
         }
         let sub = pos[1].clone()
         if sub == "split" || sub == "new" {
             return run_pane_split(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "ls" {
-            return run_ipc(sock_path, .ListSession, as_json)
+            return run_ls(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "focus" {
-            if pos.len() < 3u64 { return fail_msg("pane focus requires <pane_id>", as_json) }
-            let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
+            if pos.len() < 3u64 { return fail_msg("pane focus requires <pane_id|name>", as_json) }
+            let pane_id = match resolve_pane_ref(sock_path, pos[2]) {
+                .Ok(id) => id
+                .Err(msg) => return fail_msg(msg, as_json)
+            }
             return run_ipc(sock_path, .FocusPane { pane_id }, as_json)
         } else if sub == "zoom" {
-            return run_pane_zoom(sock_path, pos.view_of(), 2u64, as_json)
+            let pane_id = match parse_opt_pane_arg(sock_path, pos.view_of(), 2u64) {
+                .Ok(id) => id
+                .Err(msg) => return fail_msg(msg, as_json)
+            }
+            return run_ipc(sock_path, .ToggleZoomPane { pane_id }, as_json)
+        } else if sub == "rename" {
+            return run_pane_rename(sock_path, pos.view_of(), 2u64, as_json)
+        } else if sub == "tag" {
+            return run_pane_tag(sock_path, pos.view_of(), 2u64, as_json)
+        } else if sub == "respawn" {
+            return run_pane_respawn(sock_path, pos.view_of(), 2u64, as_json)
         } else if sub == "close" {
-            if pos.len() < 3u64 { return fail_msg("pane close requires <pane_id>", as_json) }
-            let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
+            if pos.len() < 3u64 { return fail_msg("pane close requires <pane_id|name>", as_json) }
+            let pane_id = match resolve_pane_ref(sock_path, pos[2]) {
+                .Ok(id) => id
+                .Err(msg) => return fail_msg(msg, as_json)
+            }
             return run_ipc(sock_path, .ClosePane { pane_id }, as_json)
         } else if sub == "resize" {
-            if pos.len() < 5u64 { return fail_msg("pane resize requires <pane_id> <h|v> <delta_permille>", as_json) }
-            let .Some(pane_id) = parse_u64_opt(pos[2]) else { return fail_msg("invalid pane_id", as_json) }
+            if pos.len() < 5u64 { return fail_msg("pane resize requires <pane_id|name> <h|v> <delta_permille>", as_json) }
+            let pane_id = match resolve_pane_ref(sock_path, pos[2]) {
+                .Ok(id) => id
+                .Err(msg) => return fail_msg(msg, as_json)
+            }
             let delta_opt: Option<i32> = try std.num.parse_i32(pos[4])
             let .Some(delta) = delta_opt else { return fail_msg("invalid delta", as_json) }
             return run_ipc(sock_path, .ResizePane { pane_id, axis: pos[3].clone(), delta_permille: delta }, as_json)
@@ -349,11 +442,117 @@ pub fn run_cli(
         if pos.len() >= 2u64 && pos[1] == "set" {
             return run_status_set(sock_path, pos.view_of(), 2u64, as_json)
         }
-        return run_status_get(sock_path, pos.view_of(), 1u64, as_json)
+        let is_ack = pos.len() >= 2u64 && pos[1] == "ack"
+        let pane_id = match parse_opt_pane_arg(sock_path, pos.view_of(), if is_ack { 2u64 } else { 1u64 }) {
+            .Ok(id) => id
+            .Err(msg) => return fail_msg(msg, as_json)
+        }
+        return run_ipc(sock_path, if is_ack { .AckStatus { pane_id } } else { .GetStatus { pane_id } }, as_json)
     }
     if cmd == "wait" { return run_wait(sock_path, pos.view_of(), 1u64, as_json) }
 
     fail_msg("unknown command '$cmd' (run `bmux --help`)", as_json)
+}
+
+priv fn run_ls(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let want_tags: Vec<KeyValue> = []
+    let want_states: Vec<AgentState> = []
+    let children_of_raw = ""
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if a == "--tag" && has_next {
+            let .Some(kv) = parse_kv_arg(args[i + 1u64]) else {
+                return fail_msg("invalid --tag '${args[i + 1u64]}' (expected key=value)", as_json)
+            }
+            want_tags.push(move kv)
+            i += 1u64
+        } else if a == "--children-of" && has_next {
+            children_of_raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--state" && has_next {
+            for part in args[i + 1u64].split(",") {
+                let s = part.trim()
+                if s.is_empty() { continue }
+                let .Some(st) = AgentState.parse(s) else {
+                    return fail_msg("invalid --state '$s'", as_json)
+                }
+                want_states.push(st)
+            }
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let has_filter = !want_tags.is_empty() || !want_states.is_empty() || !children_of_raw.is_empty()
+    if !has_filter {
+        return run_ipc(sock_path, .ListSession, as_json)
+    }
+
+    let snap = match ipc_call(sock_path, .ListSession) {
+        .Ok(.Session(s)) => s
+        .Ok(other) => return print_response(other, as_json)
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+
+    let parent_filter: Option<u64> = if children_of_raw.is_empty() {
+        .None
+    } else if parse_u64_opt(children_of_raw) is .Some(pid) {
+        .Some(pid)
+    } else {
+        let found: Option<u64> = .None
+        for p in snap.panes {
+            if p.name == children_of_raw { found = .Some(p.id); break }
+        }
+        let .Some(pid) = found else {
+            return fail_msg("pane '$children_of_raw' not found", as_json)
+        }
+        .Some(pid)
+    }
+
+    let kept_panes: Vec<PaneView> = []
+    for p in snap.panes {
+        if parent_filter is .Some(pp) && p.parent_pane_id != .Some(pp) { continue }
+        if !want_states.is_empty() {
+            let st_ok = for ws_st in want_states {
+                if p.status.state == ws_st { break true }
+            } else {
+                false
+            }
+            if !st_ok { continue }
+        }
+        let tags_ok = for want in want_tags {
+            let matched = for kv in p.tags {
+                if kv.key == want.key && kv.value == want.value { break true }
+            } else {
+                false
+            }
+            if !matched { break false }
+        } else {
+            true
+        }
+        if !tags_ok { continue }
+        kept_panes.push(p.clone())
+    }
+
+    let kept_ws: Vec<WorkspaceView> = []
+    for ws in snap.workspaces {
+        let has_p = for p in kept_panes {
+            if p.workspace_id == ws.id { break true }
+        } else {
+            false
+        }
+        if has_p { kept_ws.push(ws.clone()) }
+    }
+    snap.panes = kept_panes
+    snap.workspaces = kept_ws
+    print_response(.Session(move snap), as_json)
 }
 
 priv fn run_ws_new(
@@ -367,10 +566,14 @@ priv fn run_ws_new(
         return fail_msg(msg, as_json)
     }
     let name = ""
+    let pane_name = ""
     let command = ""
     let cwd = ""
     let cols: u16 = 80u16
     let rows: u16 = 24u16
+    let parent_pane_id = env_caller_pane()
+    let tags: Vec<KeyValue> = []
+    let env: Vec<KeyValue> = []
     let i = start
     while i < args.len() {
         let a = args[i]
@@ -378,11 +581,26 @@ priv fn run_ws_new(
         if a == "--name" && has_next {
             name = args[i + 1u64].clone()
             i += 1u64
+        } else if a == "--pane-name" && has_next {
+            pane_name = args[i + 1u64].clone()
+            i += 1u64
         } else if (a == "--cmd" || a == "-c") && has_next {
             command = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--cwd" && has_next {
             cwd = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--tag" && has_next {
+            let .Some(kv) = parse_kv_arg(args[i + 1u64]) else {
+                return fail_msg("invalid --tag '${args[i + 1u64]}' (expected key=value)", as_json)
+            }
+            tags.push(move kv)
+            i += 1u64
+        } else if a == "--env" && has_next {
+            let .Some(kv) = parse_kv_arg(args[i + 1u64]) else {
+                return fail_msg("invalid --env '${args[i + 1u64]}' (expected KEY=VAL)", as_json)
+            }
+            env.push(move kv)
             i += 1u64
         } else if a == "--cols" && has_next {
             cols = std.num.parse_u16(args[i + 1u64]) ?? 80u16
@@ -395,7 +613,7 @@ priv fn run_ws_new(
         }
         i += 1u64
     }
-    run_ipc(sock_path, .CreateWorkspace { name, command, cwd, cols, rows }, as_json)
+    run_ipc(sock_path, .CreateWorkspace { name, command, cwd, cols, rows, pane_name, parent_pane_id, tags, env }, as_json)
 }
 
 priv fn run_pane_split(
@@ -403,19 +621,23 @@ priv fn run_pane_split(
     args: [str],
     start: u64,
     as_json: bool,
-) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let target_pane: Option<u64> = .None
+) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env } {
+    let target_pane_raw = ""
     let axis = "h"
     let command = ""
     let cwd = ""
+    let pane_name = ""
     let cols: u16 = 80u16
     let rows: u16 = 24u16
+    let parent_pane_id = env_caller_pane()
+    let tags: Vec<KeyValue> = []
+    let env: Vec<KeyValue> = []
     let i = start
     while i < args.len() {
         let a = args[i]
         let has_next = i + 1u64 < args.len()
         if (a == "--pane" || a == "-p") && has_next {
-            target_pane = parse_u64_opt(args[i + 1u64])
+            target_pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if (a == "--axis" || a == "-a") && has_next {
             axis = args[i + 1u64].clone()
@@ -430,39 +652,144 @@ priv fn run_pane_split(
         } else if a == "--cwd" && has_next {
             cwd = args[i + 1u64].clone()
             i += 1u64
+        } else if (a == "--name" || a == "--pane-name") && has_next {
+            pane_name = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--tag" && has_next {
+            let .Some(kv) = parse_kv_arg(args[i + 1u64]) else {
+                return fail_msg("invalid --tag '${args[i + 1u64]}' (expected key=value)", as_json)
+            }
+            tags.push(move kv)
+            i += 1u64
+        } else if a == "--env" && has_next {
+            let .Some(kv) = parse_kv_arg(args[i + 1u64]) else {
+                return fail_msg("invalid --env '${args[i + 1u64]}' (expected KEY=VAL)", as_json)
+            }
+            env.push(move kv)
+            i += 1u64
         } else if a == "--cols" && has_next {
             cols = std.num.parse_u16(args[i + 1u64]) ?? 80u16
             i += 1u64
         } else if a == "--rows" && has_next {
             rows = std.num.parse_u16(args[i + 1u64]) ?? 24u16
             i += 1u64
-        } else if target_pane is .None && parse_u64_opt(a) is .Some(pid) {
-            target_pane = .Some(pid)
+        } else if target_pane_raw.is_empty() && !a.starts_with("-") {
+            target_pane_raw = a.clone()
         }
         i += 1u64
     }
-    run_ipc(sock_path, .SplitPane { target_pane, axis, command, cwd, cols, rows }, as_json)
+    let target_pane = match resolve_pane_opt(sock_path, target_pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    run_ipc(sock_path, .SplitPane { target_pane, axis, command, cwd, cols, rows, pane_name, parent_pane_id, tags, env }, as_json)
 }
 
-priv fn run_pane_zoom(
+priv fn run_pane_rename(
     sock_path: str,
     args: [str],
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_id: Option<u64> = .None
+    let pane_raw = ""
+    let pos_items: Vec<str> = []
     let i = start
     while i < args.len() {
         let a = args[i]
         if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
-            pane_id = parse_u64_opt(args[i + 1u64])
+            pane_raw = args[i + 1u64].clone()
             i += 1u64
-        } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
-            pane_id = .Some(pid)
+        } else {
+            pos_items.push(a.clone())
         }
         i += 1u64
     }
-    run_ipc(sock_path, .ToggleZoomPane { pane_id }, as_json)
+    let new_name = ""
+    if pane_raw.is_empty() && pos_items.len() >= 2u64 {
+        pane_raw = pos_items[0].clone()
+        new_name = pos_items[1].clone()
+    } else if pos_items.len() >= 1u64 {
+        new_name = pos_items[0].clone()
+    } else {
+        return fail_msg("pane rename requires [--pane ID|NAME] <new_name>", as_json)
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    run_ipc(sock_path, .UpdatePaneMeta { pane_id, name: .Some(new_name), set_tags: [], remove_tags: [] }, as_json)
+}
+
+priv fn run_pane_tag(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let pane_raw = ""
+    let set_tags: Vec<KeyValue> = []
+    let remove_tags: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
+            pane_raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if (a == "--rm" || a == "--remove" || a == "--del") && has_next {
+            remove_tags.push(args[i + 1u64].clone())
+            i += 1u64
+        } else if parse_kv_arg(a) is .Some(kv) {
+            set_tags.push(move kv)
+        } else if pane_raw.is_empty() && !a.starts_with("-") {
+            pane_raw = a.clone()
+        } else {
+            return fail_msg("invalid tag argument '$a' (expected key=value or --rm key)", as_json)
+        }
+        i += 1u64
+    }
+    if set_tags.is_empty() && remove_tags.is_empty() {
+        return fail_msg("pane tag requires at least one key=value or --rm key", as_json)
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    run_ipc(sock_path, .UpdatePaneMeta { pane_id, name: .None, set_tags, remove_tags }, as_json)
+}
+
+priv fn run_pane_respawn(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let pane_raw = ""
+    let command = ""
+    let cwd = ""
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
+            pane_raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if (a == "--cmd" || a == "-c") && has_next {
+            command = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--cwd" && has_next {
+            cwd = args[i + 1u64].clone()
+            i += 1u64
+        } else if pane_raw.is_empty() && !a.starts_with("-") {
+            pane_raw = a.clone()
+        }
+        i += 1u64
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    run_ipc(sock_path, .RespawnPane { pane_id, command, cwd }, as_json)
 }
 
 priv fn run_send(
@@ -471,14 +798,14 @@ priv fn run_send(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_id: Option<u64> = .None
+    let pane_raw = ""
     let enter = false
     let parts: Vec<str> = []
     let i = start
     while i < args.len() {
         let a = args[i]
         if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
-            pane_id = parse_u64_opt(args[i + 1u64])
+            pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--enter" || a == "-e" {
             enter = true
@@ -486,6 +813,10 @@ priv fn run_send(
             parts.push(a.clone())
         }
         i += 1u64
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
     }
     run_ipc(sock_path, .SendInput { pane_id, data: std.text.join(parts, " "), enter }, as_json)
 }
@@ -496,7 +827,7 @@ priv fn run_read(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_id: Option<u64> = .None
+    let pane_raw = ""
     let lines: u64 = 0u64
     let scrollback = false
     let i = start
@@ -504,40 +835,23 @@ priv fn run_read(
         let a = args[i]
         let has_next = i + 1u64 < args.len()
         if (a == "--pane" || a == "-p") && has_next {
-            pane_id = parse_u64_opt(args[i + 1u64])
+            pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if (a == "--lines" || a == "-n") && has_next {
             lines = std.num.parse_u64(args[i + 1u64]) ?? 0u64
             i += 1u64
         } else if a == "--scrollback" {
             scrollback = true
-        } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
-            pane_id = .Some(pid)
+        } else if pane_raw.is_empty() && !a.starts_with("-") {
+            pane_raw = a.clone()
         }
         i += 1u64
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
     }
     run_ipc(sock_path, .ReadPane { pane_id, lines, scrollback }, as_json)
-}
-
-priv fn run_status_get(
-    sock_path: str,
-    args: [str],
-    start: u64,
-    as_json: bool,
-) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_id: Option<u64> = .None
-    let i = start
-    while i < args.len() {
-        let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
-            pane_id = parse_u64_opt(args[i + 1u64])
-            i += 1u64
-        } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
-            pane_id = .Some(pid)
-        }
-        i += 1u64
-    }
-    run_ipc(sock_path, .GetStatus { pane_id }, as_json)
 }
 
 priv fn run_status_set(
@@ -546,7 +860,8 @@ priv fn run_status_set(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env } {
-    let pane_id: Option<u64> = if std.sys.Env.var("BMUX_PANE") is .Some(raw) { parse_u64_opt(raw) } else { .None }
+    let pane_id: Option<u64> = env_caller_pane()
+    let pane_raw = ""
     let id = ""
     let state = ""
     let kind = ""
@@ -560,7 +875,7 @@ priv fn run_status_set(
         let a = args[i]
         let has_next = i + 1u64 < args.len()
         if (a == "--pane" || a == "-p") && has_next {
-            pane_id = parse_u64_opt(args[i + 1u64])
+            pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--id" && has_next {
             id = args[i + 1u64].clone()
@@ -588,6 +903,12 @@ priv fn run_status_set(
         }
         i += 1u64
     }
+    if !pane_raw.is_empty() {
+        match resolve_pane_ref(sock_path, pane_raw) {
+            .Ok(pid) => pane_id = .Some(pid)
+            .Err(err) => return fail_msg(err, as_json)
+        }
+    }
     if state.is_empty() {
         return fail_msg("status set requires --state <idle|working|blocked|done|error|clear>", as_json)
     }
@@ -600,7 +921,7 @@ priv fn run_wait(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_id: Option<u64> = .None
+    let pane_raw = ""
     let states: Vec<str> = []
     let timeout_ms: u64 = 0u64
 
@@ -609,7 +930,7 @@ priv fn run_wait(
         let a = args[i]
         let has_next = i + 1u64 < args.len()
         if (a == "--pane" || a == "-p") && has_next {
-            pane_id = parse_u64_opt(args[i + 1u64])
+            pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--state" && has_next {
             for part in args[i + 1u64].split(",") {
@@ -625,10 +946,14 @@ priv fn run_wait(
         } else if a == "--timeout-ms" && has_next {
             timeout_ms = std.num.parse_u64(args[i + 1u64]) ?? 0u64
             i += 1u64
-        } else if pane_id is .None && parse_u64_opt(a) is .Some(pid) {
-            pane_id = .Some(pid)
+        } else if pane_raw.is_empty() && !a.starts_with("-") {
+            pane_raw = a.clone()
         }
         i += 1u64
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
     }
     run_ipc(sock_path, .WaitStatus { pane_id, states, timeout_ms }, as_json)
 }

@@ -72,6 +72,7 @@ pub struct StatusRecord {
     pub msg: str,
     pub seq: u64,
     pub acknowledged: bool,
+    pub updated_at_ms: u64 = 0u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -85,6 +86,8 @@ pub struct PaneStatusSummary {
     pub msg: str,
     pub needs_attention: bool,
     pub record_count: u64,
+    pub seq: u64 = 0u64,
+    pub updated_at_ms: u64 = 0u64,
 }
 
 @derive(Eq, Show)
@@ -179,17 +182,18 @@ priv fn clear_records_by_id(mut records: Vec<StatusRecord>, id: str) {
     records.retain { r => r.id != id && !r.id.starts_with(prefix) }
 }
 
-/// Applies a parsed OSC 7501 `vt.ProgramStatus` report to `pane_id`.
+/// Applies a parsed OSC 7501 `vt.ProgramStatus` report to `pane_id` at timestamp `now_ms`.
 /// Returns `true` if the pane's status changed.
 pub fn StatusTracker.apply_vt_report(
     mut t: StatusTracker,
     pane_id: u64,
     state: vt.ProgramState,
     fields: [vt.KittyKv],
+    now_ms: u64,
 ) -> bool {
     let id = kv_value(fields, "id")
     let .Some(agent_state) = map_vt_state(state) else {
-        return t.set_manual(pane_id, id, .None, "", .None, "", "", "")
+        return t.set_manual(pane_id, id, .None, "", .None, "", "", "", now_ms)
     }
     let kind = if agent_state == .Blocked { kv_value(fields, "kind") } else { "" }
     let progress: Option<u8> = if agent_state == .Working || agent_state == .Blocked {
@@ -206,10 +210,11 @@ pub fn StatusTracker.apply_vt_report(
         kv_value(fields, "app"),
         decode_b64_text(kv_value(fields, "title")),
         decode_b64_text(kv_value(fields, "msg")),
+        now_ms,
     )
 }
 
-/// CLI fallback (`bmux status set`) to set or clear a pane's status directly.
+/// CLI fallback (`bmux status set`) to set or clear a pane's status directly at timestamp `now_ms`.
 pub fn StatusTracker.set_manual(
     mut t: StatusTracker,
     pane_id: u64,
@@ -220,6 +225,7 @@ pub fn StatusTracker.set_manual(
     app: str,
     title: str,
     msg: str,
+    now_ms: u64,
 ) -> bool {
     match state_opt {
         .None => {
@@ -250,6 +256,7 @@ pub fn StatusTracker.set_manual(
                     msg: msg.clone(),
                     seq,
                     acknowledged: false,
+                    updated_at_ms: now_ms,
                 },
             )
             true
@@ -330,6 +337,8 @@ pub fn StatusTracker.summarize_pane(t: StatusTracker, pane_id: u64) -> PaneStatu
         msg: win.msg,
         needs_attention: any_attention,
         record_count: count,
+        seq: win.seq,
+        updated_at_ms: win.updated_at_ms,
     }
 }
 
