@@ -67,15 +67,9 @@ priv struct LivePane {
 
 priv struct PendingWait {
     pub pane_ids: Vec<u64>,
-    pub all_panes: bool,
-    pub states: Vec<AgentState>,
-    pub after_seq: u64,
-    pub on_exit: bool,
-    pub idle_ms: u64,
+    pub cond: WaitCondition,
     pub match_text: str,
-    pub on_prompt: bool,
     pub initial_prompt_seqs: Vec<(u64, u64)>,
-    pub deadline_ns: u64,
 }
 
 priv struct EventSub {
@@ -447,127 +441,193 @@ priv fn pane_abs_row_text(term: vt.Terminal, abs_row: u64) -> str {
     }
 }
 
-priv fn Daemon.check_pane_wait(d: Daemon, pid: u64, w: PendingWait, ts_ms: u64) -> Option<(str, Option<u32>, str)> {
-    if !w.states.is_empty() {
-        let sum = d.status.summarize_pane(pid)
-        if state_matches(sum.state, w.states.view_of()) && (w.after_seq == 0u64 || sum.seq > w.after_seq) {
-            return .Some(("state", .None, ""))
-        }
+/// Snapshot of one watched pane's wait-relevant state at evaluation time.
+@derive(Eq, Show)
+pub struct WaitPaneState {
+    pub pane_id: u64,
+    pub exists: bool,
+    pub status: PaneStatusSummary,
+    pub alive: bool,
+    pub exit_code: Option<u32>,
+    pub last_output_ms: u64,
+    pub matched_line: Option<str>,
+    pub prompt_seq: u64,
+    pub initial_prompt_seq: u64,
+}
+
+/// Pure wait condition parameters shared by `PendingWait` and `eval_wait_group`.
+@derive(Eq, Show)
+pub struct WaitCondition {
+    pub all_panes: bool,
+    pub states: Vec<AgentState>,
+    pub after_seq: u64,
+    pub on_exit: bool,
+    pub idle_ms: u64,
+    pub on_prompt: bool,
+    pub deadline_ns: u64,
+}
+
+priv fn eval_wait_pane(p: WaitPaneState, cond: WaitCondition, ts_ms: u64) -> Option<(str, Option<u32>, str)> {
+    if !cond.states.is_empty()
+        && state_matches(p.status.state, cond.states.view_of())
+        && (cond.after_seq == 0u64 || p.status.seq > cond.after_seq)
+    {
+        return .Some(("state", .None, ""))
     }
-    if w.on_exit {
-        if d.model.find_pane_index(pid) is .Some(pidx) && !d.model.panes[pidx].alive {
-            return .Some(("exit", d.model.panes[pidx].exit_code, ""))
-        }
+    if cond.on_exit && !p.alive {
+        return .Some(("exit", p.exit_code, ""))
     }
-    if w.idle_ms > 0u64 {
-        if d.model.find_pane_index(pid) is .Some(pidx) && ts_ms >= d.model.panes[pidx].last_output_ms + w.idle_ms {
-            return .Some(("idle", .None, ""))
-        }
+    if cond.idle_ms > 0u64 && ts_ms >= p.last_output_ms.saturating_add(cond.idle_ms) {
+        return .Some(("idle", .None, ""))
     }
-    if !w.match_text.is_empty() {
-        if d.find_live_pane(pid) is .Some(lidx) {
-            let matches = vt.search_find_all_icase(d.live_panes[lidx].term.primary, w.match_text)
-            if !matches.is_empty() {
-                let last_row = matches[matches.len() - 1u64].abs_row
-                return .Some(("match", .None, pane_abs_row_text(d.live_panes[lidx].term, last_row)))
-            }
-        }
+    if p.matched_line is .Some(ln) {
+        return .Some(("match", .None, ln.clone()))
     }
-    if w.on_prompt {
-        if d.find_live_pane(pid) is .Some(lidx) {
-            let init_seq = for (p, seq) in w.initial_prompt_seqs {
-                if p == pid { break seq }
-            } else {
-                0u64
-            }
-            if d.live_panes[lidx].prompt_seq > init_seq {
-                return .Some(("prompt", .None, ""))
-            }
-        }
+    if cond.on_prompt && p.prompt_seq > p.initial_prompt_seq {
+        return .Some(("prompt", .None, ""))
     }
     .None
 }
 
+/// Pure multi-pane wait evaluator (`--any`, `--all`, `--after-seq`, `--exit`, `--idle`, `--match`, `--prompt`, timeout).
+pub fn eval_wait_group(panes: [WaitPaneState], cond: WaitCondition, now_ns: u64) -> Option<IpcResponse> {
+    let ts_ms = now_ns / 1_000_000u64
+    let alive_indices: Vec<u64> = []
+    let first_missing: Option<u64> = .None
+    for i in 0u64..panes.len() {
+        if panes[i].exists {
+            alive_indices.push(i)
+        } else if first_missing is .None {
+            first_missing = .Some(panes[i].pane_id)
+        }
+    }
+    if alive_indices.is_empty() {
+        let msg = if panes.len() == 1u64 {
+            "pane ${panes[0].pane_id} no longer exists"
+        } else {
+            "watched panes no longer exist"
+        }
+        return .Some(.Error { message: msg })
+    }
+    if cond.all_panes {
+        if first_missing is .Some(mpid) {
+            return .Some(.Error { message: "pane $mpid no longer exists" })
+        }
+        let last_idx: u64 = 0u64
+        let last_reason = ""
+        let last_ec: Option<u32> = .None
+        let last_line = ""
+        let matched_ids: Vec<u64> = []
+        let all_ok = for i in 0u64..panes.len() {
+            let .Some((r, ec, ln)) = eval_wait_pane(panes[i], cond, ts_ms) else { break false }
+            last_idx = i
+            last_reason = r
+            last_ec = ec
+            last_line = ln
+            matched_ids.push(panes[i].pane_id)
+        } else {
+            true
+        }
+        if all_ok {
+            return .Some(.WaitResult {
+                pane_id: panes[last_idx].pane_id,
+                matched: true,
+                timed_out: false,
+                summary: panes[last_idx].status.clone(),
+                reason: last_reason,
+                exit_code: last_ec,
+                matched_panes: matched_ids,
+                matched_line: last_line,
+            })
+        }
+    } else {
+        for idx in alive_indices {
+            if eval_wait_pane(panes[idx], cond, ts_ms) is .Some((r, ec, ln)) {
+                return .Some(.WaitResult {
+                    pane_id: panes[idx].pane_id,
+                    matched: true,
+                    timed_out: false,
+                    summary: panes[idx].status.clone(),
+                    reason: r,
+                    exit_code: ec,
+                    matched_panes: [panes[idx].pane_id],
+                    matched_line: ln,
+                })
+            }
+        }
+    }
+
+    if cond.deadline_ns > 0u64 && now_ns >= cond.deadline_ns {
+        let first = panes[alive_indices[0]]
+        return .Some(.WaitResult {
+            pane_id: first.pane_id,
+            matched: false,
+            timed_out: true,
+            summary: first.status.clone(),
+            reason: "timeout",
+            exit_code: .None,
+            matched_panes: [],
+            matched_line: "",
+        })
+    }
+    .None
+}
+
+priv fn Daemon.snapshot_wait_pane(d: Daemon, pid: u64, w: PendingWait) -> WaitPaneState {
+    let .Some(pidx) = d.model.find_pane_index(pid) else {
+        return WaitPaneState {
+            pane_id: pid,
+            exists: false,
+            status: d.status.summarize_pane(pid),
+            alive: false,
+            exit_code: .None,
+            last_output_ms: 0u64,
+            matched_line: .None,
+            prompt_seq: 0u64,
+            initial_prompt_seq: 0u64,
+        }
+    }
+    let matched_line: Option<str> = .None
+    let pseq: u64 = 0u64
+    if d.find_live_pane(pid) is .Some(lidx) {
+        pseq = d.live_panes[lidx].prompt_seq
+        if !w.match_text.is_empty() {
+            let matches = vt.search_find_all_icase(d.live_panes[lidx].term.primary, w.match_text)
+            if !matches.is_empty() {
+                let last_row = matches[matches.len() - 1u64].abs_row
+                matched_line = .Some(pane_abs_row_text(d.live_panes[lidx].term, last_row))
+            }
+        }
+    }
+    let init_seq = for (p, seq) in w.initial_prompt_seqs {
+        if p == pid { break seq }
+    } else {
+        0u64
+    }
+    WaitPaneState {
+        pane_id: pid,
+        exists: true,
+        status: d.status.summarize_pane(pid),
+        alive: d.model.panes[pidx].alive,
+        exit_code: d.model.panes[pidx].exit_code,
+        last_output_ms: d.model.panes[pidx].last_output_ms,
+        matched_line,
+        prompt_seq: pseq,
+        initial_prompt_seq: init_seq,
+    }
+}
+
 priv fn Daemon.evaluate_waits(mut d: Daemon) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
     let now_ns = std.sys.Clock.now()
-    let ts_ms = now_ns / 1_000_000u64
     for ci in 0u64..d.clients.len() {
         if d.clients[ci].closed { continue }
         let resolved: Option<IpcResponse> = .None
         if d.clients[ci].wait_req is .Some(w) {
-            let alive_targets: Vec<u64> = []
+            let snaps: Vec<WaitPaneState> = Vec.with_capacity<WaitPaneState>(w.pane_ids.len())
             for pid in w.pane_ids {
-                if d.model.find_pane_index(pid) is .Some(_) {
-                    alive_targets.push(pid)
-                }
+                snaps.push(d.snapshot_wait_pane(pid, w))
             }
-            if alive_targets.is_empty() {
-                let msg = if w.pane_ids.len() == 1u64 {
-                    "pane ${w.pane_ids[0]} no longer exists"
-                } else {
-                    "watched panes no longer exist"
-                }
-                resolved = .Some(.Error { message: msg })
-            } else if w.all_panes {
-                let all_ok = true
-                let last_pid = alive_targets[0]
-                let last_reason = ""
-                let last_ec: Option<u32> = .None
-                let last_line = ""
-                for pid in alive_targets {
-                    if d.check_pane_wait(pid, w, ts_ms) is .Some((r, ec, ln)) {
-                        last_pid = pid
-                        last_reason = r
-                        last_ec = ec
-                        last_line = ln
-                    } else {
-                        all_ok = false
-                        break
-                    }
-                }
-                if all_ok {
-                    resolved = .Some(.WaitResult {
-                        pane_id: last_pid,
-                        matched: true,
-                        timed_out: false,
-                        summary: d.status.summarize_pane(last_pid),
-                        reason: last_reason,
-                        exit_code: last_ec,
-                        matched_panes: alive_targets.clone(),
-                        matched_line: last_line,
-                    })
-                }
-            } else {
-                for pid in alive_targets {
-                    if d.check_pane_wait(pid, w, ts_ms) is .Some((r, ec, ln)) {
-                        resolved = .Some(.WaitResult {
-                            pane_id: pid,
-                            matched: true,
-                            timed_out: false,
-                            summary: d.status.summarize_pane(pid),
-                            reason: r,
-                            exit_code: ec,
-                            matched_panes: [pid],
-                            matched_line: ln,
-                        })
-                        break
-                    }
-                }
-            }
-
-            if resolved is .None && w.deadline_ns > 0u64 && now_ns >= w.deadline_ns {
-                let first_pid = alive_targets[0]
-                resolved = .Some(.WaitResult {
-                    pane_id: first_pid,
-                    matched: false,
-                    timed_out: true,
-                    summary: d.status.summarize_pane(first_pid),
-                    reason: "timeout",
-                    exit_code: .None,
-                    matched_panes: [],
-                    matched_line: "",
-                })
-            }
+            resolved = eval_wait_group(snaps.view_of(), w.cond, now_ns)
         }
         if resolved is .Some(resp) {
             d.clients[ci].wait_req = .None
@@ -1645,15 +1705,17 @@ priv fn Daemon.handle_request(
             }
             d.clients[client_idx].wait_req = .Some(PendingWait {
                 pane_ids: watched,
-                all_panes,
-                states: parsed_states,
-                after_seq,
-                on_exit,
-                idle_ms,
+                cond: WaitCondition {
+                    all_panes,
+                    states: parsed_states,
+                    after_seq,
+                    on_exit,
+                    idle_ms,
+                    on_prompt,
+                    deadline_ns,
+                },
                 match_text: match_text.clone(),
-                on_prompt,
                 initial_prompt_seqs: init_prompts,
-                deadline_ns,
             })
             d.evaluate_waits()
         }

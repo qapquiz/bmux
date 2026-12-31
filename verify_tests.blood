@@ -1859,7 +1859,301 @@ test "verify: FrameCoalescer backpressure, 16ms pacing, wakeup accuracy, and emi
 }
 
 // ============================================================================
-// 9. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
+// 9. Multi-Pane & Race-Free Wait Evaluator (explore + symmetry fold + conform + liveness)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WaitSlotAbs {
+    pub exists: bool = true,
+    /// `0` = Working, `1` = Done
+    pub state: u8 = 0u8,
+    /// Status sequence (`1` = initial/stale, `2` = fresh update)
+    pub seq: u8 = 1u8,
+    pub alive: bool = true,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WaitAbs {
+    pub all_panes: bool = false,
+    pub after_seq: u8 = 0u8,
+    pub on_exit: bool = false,
+    pub p1: WaitSlotAbs = WaitSlotAbs {},
+    pub p2: WaitSlotAbs = WaitSlotAbs {},
+    pub timed_out: bool = false,
+    /// `0` = Pending, `1` = Matched, `2` = Error, `3` = TimedOut
+    pub outcome: u8 = 0u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WaitAct {
+    SetDone(u8),   // 1 or 2 (bumps seq to 2)
+    ExitPane(u8),  // 1 or 2 (sets alive = false)
+    ClosePane(u8), // 1 or 2 (sets exists = false)
+    HitDeadline,
+}
+
+priv fn wait_slot_matches(slot: WaitSlotAbs, after_seq: u8, on_exit: bool) -> bool {
+    if !slot.exists { return false }
+    if slot.state == 1u8 && (after_seq == 0u8 || slot.seq > after_seq) {
+        return true
+    }
+    on_exit && !slot.alive
+}
+
+priv fn wait_expected_outcome(s: WaitAbs) -> u8 {
+    if !s.p1.exists && !s.p2.exists { return 2u8 }
+    if s.all_panes {
+        if !s.p1.exists || !s.p2.exists { return 2u8 }
+        if wait_slot_matches(s.p1, s.after_seq, s.on_exit) && wait_slot_matches(s.p2, s.after_seq, s.on_exit) {
+            return 1u8
+        }
+    } else {
+        if wait_slot_matches(s.p1, s.after_seq, s.on_exit) || wait_slot_matches(s.p2, s.after_seq, s.on_exit) {
+            return 1u8
+        }
+    }
+    if s.timed_out { 3u8 } else { 0u8 }
+}
+
+priv fn wait_slot_key(s: WaitSlotAbs) -> u8 {
+    (if s.exists { 8u8 } else { 0u8 })
+        | (s.state << 2u8)
+        | ((s.seq & 1u8) << 1u8)
+        | (if s.alive { 1u8 } else { 0u8 })
+}
+
+@derive(Copy)
+priv struct WaitSpec {
+    pub init_all_panes: bool,
+    pub init_after_seq: u8,
+    pub init_on_exit: bool,
+}
+
+impl verify.Named<WaitAct> for WaitSpec {
+    fn action_name(_m: Self, a: WaitAct) -> str {
+        match a {
+            .SetDone(1u8) => "done_p1"
+            .SetDone(_) => "done_p2"
+            .ExitPane(1u8) => "exit_p1"
+            .ExitPane(_) => "exit_p2"
+            .ClosePane(1u8) => "close_p1"
+            .ClosePane(_) => "close_p2"
+            .HitDeadline => "timeout"
+        }
+    }
+}
+
+/// Symmetry reduction: swapping watched panes `(p1, p2)` is a sound symmetry of `eval_wait_group`.
+impl verify.Symmetric<WaitAbs> for WaitSpec {
+    fn canonical(_m: Self, s: WaitAbs) -> WaitAbs {
+        if wait_slot_key(s.p1) <= wait_slot_key(s.p2) {
+            s
+        } else {
+            WaitAbs { p1: s.p2, p2: s.p1, ..s }
+        }
+    }
+}
+
+impl verify.Model<WaitAbs, WaitAct> for WaitSpec {
+    fn init(m: Self, mut out: Vec<WaitAbs>) {
+        // Start with pane 1 already `.Done` at `seq = 1` when testing `--after-seq 1` (stale state!),
+        // and pane 2 `.Working` at `seq = 1`.
+        let p1 = WaitSlotAbs {
+            exists: true,
+            state: if m.init_after_seq == 1u8 { 1u8 } else { 0u8 },
+            seq: 1u8,
+            alive: true,
+        }
+        let p2 = WaitSlotAbs { exists: true, state: 0u8, seq: 1u8, alive: true }
+        let base = WaitAbs {
+            all_panes: m.init_all_panes,
+            after_seq: m.init_after_seq,
+            on_exit: m.init_on_exit,
+            p1,
+            p2,
+            timed_out: false,
+            outcome: 0u8,
+        }
+        base.outcome = wait_expected_outcome(base)
+        out.push(base)
+    }
+
+    fn actions(_m: Self, s: WaitAbs, mut out: Vec<WaitAct>) {
+        if s.outcome != 0u8 {
+            // Once resolved, stay resolved (absorbs self-stutter via HitDeadline).
+            out.push(.HitDeadline)
+            return
+        }
+        if s.p1.exists {
+            out.push(.SetDone(1u8))
+            out.push(.ExitPane(1u8))
+            out.push(.ClosePane(1u8))
+        }
+        if s.p2.exists {
+            out.push(.SetDone(2u8))
+            out.push(.ExitPane(2u8))
+            out.push(.ClosePane(2u8))
+        }
+        out.push(.HitDeadline)
+    }
+
+    fn step(_m: Self, s: WaitAbs, a: WaitAct) -> Option<WaitAbs> {
+        if s.outcome != 0u8 { return .Some(s) }
+        let next = s
+        match a {
+            .SetDone(1u8) => { next.p1.state = 1u8; next.p1.seq = 2u8 }
+            .SetDone(_) => { next.p2.state = 1u8; next.p2.seq = 2u8 }
+            .ExitPane(1u8) => next.p1.alive = false
+            .ExitPane(_) => next.p2.alive = false
+            .ClosePane(1u8) => { next.p1.exists = false; next.p1.alive = false }
+            .ClosePane(_) => { next.p2.exists = false; next.p2.alive = false }
+            .HitDeadline => next.timed_out = true
+        }
+        next.outcome = wait_expected_outcome(next)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WaitAbs, mut broken: Vec<verify.FailureId>) {
+        // `--all` must NEVER report Matched when either pane is missing or unmatched.
+        if s.all_panes && s.outcome == 1u8 {
+            if !s.p1.exists || !s.p2.exists
+                || !wait_slot_matches(s.p1, s.after_seq, s.on_exit)
+                || !wait_slot_matches(s.p2, s.after_seq, s.on_exit)
+            {
+                broken.push(verify.FailureId.invariant("wait", .Custom("all_matched_incomplete")))
+            }
+        }
+        // `--all` must error immediately if either watched pane is closed.
+        if s.all_panes && (!s.p1.exists || !s.p2.exists) && s.outcome != 2u8 {
+            broken.push(verify.FailureId.invariant("wait", .Custom("all_missed_closed_pane")))
+        }
+        // `--after-seq 1` without `--exit` must NEVER match while both panes have `seq <= 1`.
+        if s.after_seq == 1u8 && !s.on_exit && s.p1.seq <= 1u8 && s.p2.seq <= 1u8 && s.outcome == 1u8 {
+            broken.push(verify.FailureId.invariant("wait", .Custom("matched_stale_seq")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum WaitPred { Resolved }
+
+@derive(Copy, Eq, Hash)
+priv enum WaitLaw { Deadline }
+
+impl verify.Temporal<WaitAbs, WaitAct, WaitPred, WaitLaw> for WaitSpec {
+    fn holds(_m: Self, _p: WaitPred, s: WaitAbs) -> bool { s.outcome != 0u8 }
+    fn law(_m: Self, a: WaitAct) -> Option<WaitLaw> {
+        if a == .HitDeadline { .Some(.Deadline) } else { .None }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<WaitPred>>, mut fair: Vec<verify.Fairness<WaitLaw>>) {
+        props.push(.Eventually { pred: .Resolved })
+        fair.push(.Weak { law: .Deadline })
+    }
+}
+
+priv fn make_wait_pane_snap(pid: u64, slot: WaitSlotAbs) -> WaitPaneState {
+    let sum = StatusTracker.new().summarize_pane(pid)
+    sum.state = if slot.state == 1u8 { .Done } else { .Working }
+    sum.seq = slot.seq.to_u64()
+    WaitPaneState {
+        pane_id: pid,
+        exists: slot.exists,
+        status: sum,
+        alive: slot.alive,
+        exit_code: if slot.alive { .None } else { .Some(0u32) },
+        last_output_ms: 0u64,
+        matched_line: .None,
+        prompt_seq: 0u64,
+        initial_prompt_seq: 0u64,
+    }
+}
+
+@derive(Copy)
+priv struct WaitSut {
+    pub spec: WaitSpec,
+    pub state: WaitAbs = WaitAbs {},
+    pub buggy_all_drop_closed: bool = false,
+}
+
+priv fn WaitSut.eval_real(sut: WaitSut) -> u8 {
+    let s = sut.state
+    let snaps: Vec<WaitPaneState> = [make_wait_pane_snap(1u64, s.p1), make_wait_pane_snap(2u64, s.p2)]
+    // Mutant simulating the old bug where `--all` filtered out closed panes and matched only survivors.
+    if sut.buggy_all_drop_closed && s.all_panes {
+        let filtered: Vec<WaitPaneState> = []
+        for p in snaps {
+            if p.exists { filtered.push(p.clone()) }
+        }
+        if !filtered.is_empty() {
+            snaps = filtered
+        }
+    }
+    let cond = WaitCondition {
+        all_panes: s.all_panes,
+        states: [.Done],
+        after_seq: s.after_seq.to_u64(),
+        on_exit: s.on_exit,
+        idle_ms: 0u64,
+        on_prompt: false,
+        deadline_ns: 1000u64,
+    }
+    let now_ns = if s.timed_out { 1000u64 } else { 500u64 }
+    match eval_wait_group(snaps.view_of(), cond, now_ns) {
+        .None => 0u8
+        .Some(.WaitResult { matched: true, .. }) => 1u8
+        .Some(.Error { .. }) => 2u8
+        .Some(.WaitResult { timed_out: true, .. }) => 3u8
+        _ => 255u8
+    }
+}
+
+impl verify.Sut<WaitAbs, WaitAct> for WaitSut {
+    fn reset(mut sut: Self) {
+        let inits: Vec<WaitAbs> = []
+        verify.Model.init(sut.spec, mut inits)
+        sut.state = inits[0]
+        sut.state.outcome = sut.eval_real()
+    }
+
+    fn apply(mut sut: Self, a: WaitAct) fails { verify.Refused } {
+        if sut.state.outcome != 0u8 { return }
+        match a {
+            .SetDone(1u8) => { sut.state.p1.state = 1u8; sut.state.p1.seq = 2u8 }
+            .SetDone(_) => { sut.state.p2.state = 1u8; sut.state.p2.seq = 2u8 }
+            .ExitPane(1u8) => sut.state.p1.alive = false
+            .ExitPane(_) => sut.state.p2.alive = false
+            .ClosePane(1u8) => { sut.state.p1.exists = false; sut.state.p1.alive = false }
+            .ClosePane(_) => { sut.state.p2.exists = false; sut.state.p2.alive = false }
+            .HitDeadline => sut.state.timed_out = true
+        }
+        sut.state.outcome = sut.eval_real()
+    }
+
+    fn observe(sut: Self) -> WaitAbs { sut.state }
+}
+
+test "verify: multi-pane wait evaluator (--any/--all/--after-seq/--exit) symmetry, conformance, and liveness" {
+    let configs: [WaitSpec; 4] = [
+        WaitSpec { init_all_panes: false, init_after_seq: 0u8, init_on_exit: false },
+        WaitSpec { init_all_panes: true, init_after_seq: 0u8, init_on_exit: false },
+        WaitSpec { init_all_panes: false, init_after_seq: 1u8, init_on_exit: false },
+        WaitSpec { init_all_panes: true, init_after_seq: 1u8, init_on_exit: true },
+    ]
+    for cfg in configs {
+        let sp = verify.spec<WaitSpec, WaitAbs, WaitAct>(cfg)
+        let g = sp.explore(verify.ExploreOptions { name: "bmux.wait" })
+        let sut = WaitSut { spec: cfg }
+        sp.conform(g, mut sut, verify.ConformOptions { name: "bmux.wait.conform" })
+        sp.liveness(g, verify.LivenessOptions { name: "bmux.wait.live" })
+
+        // Symmetry reduction: swapping (p1, p2) folds symmetric states soundly.
+        let folded = sp.fold().try_explore(verify.ExploreOptions { name: "bmux.wait.fold" })
+        assert folded.verdict is .Proved { stats: .Graph { folded: n, .. } } && n > 0u64
+    }
+}
+
+// ============================================================================
+// 10. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
 // ============================================================================
 
 test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" {
@@ -2010,7 +2304,7 @@ test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane
 }
 
 // ============================================================================
-// 10. Differential & Property Verification (verify.compare + verify.property)
+// 11. Differential & Property Verification (verify.compare + verify.property)
 // ============================================================================
 
 @derive(Eq, Show)
@@ -2128,7 +2422,7 @@ test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped r
 }
 
 // ============================================================================
-// 11. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
+// 12. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
 // ============================================================================
 
 /// Mutant of `SessionSpec` that forgets to clear `zoomed_pane` when closing a sibling leaves 1 pane.
@@ -2180,7 +2474,7 @@ impl verify.Temporal<u8, AttnAct, AttnPred, AttnLaw> for StarvingAttnSpec {
     }
 }
 
-test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, and pacer specs catch planted bugs" {
+test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, pacer, and wait specs catch planted bugs" {
     let m1 = verify.spec<BuggySessionZoomSpec, SessionAbs, SessionAct>(BuggySessionZoomSpec {})
     let e1 = m1.try_explore(verify.ExploreOptions { name: "mutant.zoom" })
 
@@ -2201,11 +2495,18 @@ test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, and 
     let bad_pacer = PacerSut { buggy_urgent_sleep: true }
     let c5 = m5.try_conform(e5.space, mut bad_pacer, verify.ConformOptions { name: "mutant.pacer.conform" })
 
+    let w_cfg = WaitSpec { init_all_panes: true, init_after_seq: 0u8, init_on_exit: false }
+    let m6 = verify.spec<WaitSpec, WaitAbs, WaitAct>(w_cfg)
+    let e6 = m6.try_explore(verify.ExploreOptions { name: "mutant.wait" })
+    let bad_wait = WaitSut { spec: w_cfg, buggy_all_drop_closed: true }
+    let c6 = m6.try_conform(e6.space, mut bad_wait, verify.ConformOptions { name: "mutant.wait.conform" })
+
     verify.assert_all_break([
         verify.breaks("stale_zoom_on_single_pane", e1.verdict, verify.BreakOptions { kind: .Some(.Custom("invalid_ws1_zoom")) }),
         verify.breaks("attention_rotation_starvation", l2, verify.BreakOptions { kind: .Some(.Liveness) }),
         verify.breaks("kitty_shift_cancels_prefix", c3, verify.BreakOptions { kind: .Some(.ConformDrift) }),
         verify.breaks("paste_leaks_in_triage", c4, verify.BreakOptions { kind: .Some(.ConformRefused) }),
         verify.breaks("pacer_sleeps_when_urgent_ready", c5, verify.BreakOptions { kind: .Some(.ConformRefused) }),
+        verify.breaks("wait_all_ignores_closed_pane", c6, verify.BreakOptions { kind: .Some(.ConformDrift) }),
     ])
 }
