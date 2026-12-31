@@ -30,10 +30,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  ls [--tag K=V]... [--children-of PANE] [--state S1,S2]")
     write_out_line("  ws new|ls|focus|rename|close ...")
     write_out_line("  pane new|split|ls|focus|resize|zoom|rename|tag|respawn|close ...")
-    write_out_line("  send [--pane ID|NAME] [--enter] <text>")
-    write_out_line("  read [--pane ID|NAME] [--lines N] [--scrollback]")
+    write_out_line("  send [--pane ID|NAME] [--enter] [--paste] [--stdin] [--key KEY]... [--force] [text]")
+    write_out_line("  read [--pane ID|NAME] [--lines N] [--scrollback] [--since-line N] [--trim] [--last-command]")
+    write_out_line("  search [--pane ID|NAME] [--limit N] <query>")
     write_out_line("  status [--pane ID|NAME] | status set ... | status ack [--pane ID|NAME]")
-    write_out_line("  wait [--pane ID|NAME] [--state S]... [--timeout SEC]")
+    write_out_line("  wait [--pane ID|NAME]... [--panes ID1,ID2] [--ws WS] [--any|--all] [--state S] [--after-seq N|--change] [--exit] [--idle SEC] [--match TEXT] [--prompt] [--timeout SEC]")
+    write_out_line("  events [--pane ID|NAME] [--ws WS] [--type T1,T2] [--count N]")
     write_out_line("  attention")
     write_out_line("  theme list")
     write_out_line("  kill-server")
@@ -55,6 +57,13 @@ priv fn parse_kv_arg(raw: str) -> Option<KeyValue> {
 
 priv fn env_caller_pane() -> Option<u64> needs { std.sys.Env } {
     if std.sys.Env.var("BMUX_PANE") is .Some(raw) { parse_u64_opt(raw) } else { .None }
+}
+
+priv fn push_csv(mut dst: Vec<str>, raw: str) {
+    for part in raw.split(",") {
+        let s = part.trim()
+        if !s.is_empty() { dst.push(s) }
+    }
 }
 
 /// Resolves a pane argument that may be either a numeric pane ID or a pane alias `name`.
@@ -96,6 +105,26 @@ priv fn parse_opt_pane_arg(sock_path: str, args: [str], start: u64) -> Result<Op
         i += 1u64
     }
     resolve_pane_opt(sock_path, raw)
+}
+
+priv fn read_stdin_text() -> Result<str, str> needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { .. } => return .Err("failed reading stdin")
+        }
+        if n == 0u64 { break }
+        out.push_bytes(chunk.view_of())
+        if out.len() > MAX_IPC_FRAME_BYTES {
+            return .Err("stdin input exceeded size limit")
+        }
+    }
+    let txt = std.text.from_utf8_slice(out.view_of()) catch {
+        Malformed => return .Err("stdin is not valid UTF-8")
+    }
+    .Ok(move txt)
 }
 
 priv fn format_state_badge(sum: PaneStatusSummary) -> str {
@@ -162,6 +191,10 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             write_out_line("frame ${f.seq} (${f.cols}x${f.rows}, ${f.panes.len()} panes)")
             0u8
         }
+        .Event(ev) => {
+            write_out_line("#${ev.seq} ${ev.kind}")
+            0u8
+        }
         .Session(snap) => {
             write_out_line("session: ${snap.session_name} (pid ${snap.pid})")
             for ws in snap.workspaces {
@@ -208,6 +241,19 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             for line in lines { write_out_line(line) }
             0u8
         }
+        .SearchMatches { pane_id, total, matches, .. } => {
+            if matches.is_empty() {
+                write_out_line("no matches in pane $pane_id")
+            } else {
+                for m in matches {
+                    write_out_line("L${m.abs_row}: ${m.text}")
+                }
+                if total > matches.len() {
+                    write_out_line("... (${matches.len()} of $total matches shown)")
+                }
+            }
+            0u8
+        }
         .Yanked { text, .. } => {
             write_out_line(text)
             0u8
@@ -221,13 +267,22 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             }
             0u8
         }
-        .WaitResult { pane_id, matched, timed_out, summary } => {
+        .WaitResult { pane_id, matched, timed_out, summary, reason, exit_code, matched_line, .. } => {
             let badge = format_state_badge(summary)
             if timed_out {
                 std.sys.Stdio.eprintln("bmux: wait timed out on pane $pane_id $badge")
                 124u8
             } else if matched {
-                write_out_line("pane $pane_id reached $badge")
+                let why = if reason == "exit" {
+                    if exit_code is .Some(ec) { "exited ($ec)" } else { "exited" }
+                } else if reason == "match" && !matched_line.is_empty() {
+                    "matched: $matched_line"
+                } else if !reason.is_empty() && reason != "state" {
+                    "reached $reason $badge"
+                } else {
+                    "reached $badge"
+                }
+                write_out_line("pane $pane_id $why")
                 0u8
             } else {
                 1u8
@@ -343,6 +398,8 @@ pub fn run_cli(
     if cmd == "new" { return run_ws_new(sock_path, sess_name, pos.view_of(), 1u64, as_json) }
     if cmd == "ls" { return run_ls(sock_path, pos.view_of(), 1u64, as_json) }
     if cmd == "attention" { return run_ipc(sock_path, .FocusNextAttention, as_json) }
+    if cmd == "search" { return run_search(sock_path, pos.view_of(), 1u64, as_json) }
+    if cmd == "events" { return run_events(sock_path, pos.view_of(), 1u64, as_json) }
 
     if cmd == "theme" {
         let sub = if pos.len() >= 2u64 { pos[1].clone() } else { "list" }
@@ -797,18 +854,32 @@ priv fn run_send(
     args: [str],
     start: u64,
     as_json: bool,
-) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env } {
     let pane_raw = ""
     let enter = false
+    let paste = false
+    let use_stdin = false
+    let force = false
+    let keys: Vec<str> = []
     let parts: Vec<str> = []
     let i = start
     while i < args.len() {
         let a = args[i]
-        if (a == "--pane" || a == "-p") && i + 1u64 < args.len() {
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
             pane_raw = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--enter" || a == "-e" {
             enter = true
+        } else if a == "--paste" {
+            paste = true
+        } else if a == "--stdin" {
+            use_stdin = true
+        } else if a == "--force" {
+            force = true
+        } else if (a == "--key" || a == "-k") && has_next {
+            keys.push(args[i + 1u64].clone())
+            i += 1u64
         } else {
             parts.push(a.clone())
         }
@@ -818,7 +889,23 @@ priv fn run_send(
         .Ok(id) => id
         .Err(msg) => return fail_msg(msg, as_json)
     }
-    run_ipc(sock_path, .SendInput { pane_id, data: std.text.join(parts, " "), enter }, as_json)
+    let data = if use_stdin {
+        match read_stdin_text() {
+            .Ok(s) => s
+            .Err(msg) => return fail_msg(msg, as_json)
+        }
+    } else {
+        std.text.join(parts, " ")
+    }
+    run_ipc(sock_path, .SendInput {
+        pane_id,
+        data,
+        enter,
+        paste,
+        keys,
+        caller_pane: env_caller_pane(),
+        force,
+    }, as_json)
 }
 
 priv fn run_read(
@@ -830,6 +917,9 @@ priv fn run_read(
     let pane_raw = ""
     let lines: u64 = 0u64
     let scrollback = false
+    let since_line: Option<u64> = .None
+    let trim = false
+    let last_command = false
     let i = start
     while i < args.len() {
         let a = args[i]
@@ -842,6 +932,13 @@ priv fn run_read(
             i += 1u64
         } else if a == "--scrollback" {
             scrollback = true
+        } else if a == "--since-line" && has_next {
+            since_line = parse_u64_opt(args[i + 1u64])
+            i += 1u64
+        } else if a == "--trim" {
+            trim = true
+        } else if a == "--last-command" {
+            last_command = true
         } else if pane_raw.is_empty() && !a.starts_with("-") {
             pane_raw = a.clone()
         }
@@ -851,7 +948,42 @@ priv fn run_read(
         .Ok(id) => id
         .Err(msg) => return fail_msg(msg, as_json)
     }
-    run_ipc(sock_path, .ReadPane { pane_id, lines, scrollback }, as_json)
+    run_ipc(sock_path, .ReadPane { pane_id, lines, scrollback, since_line, trim, last_command }, as_json)
+}
+
+priv fn run_search(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let pane_raw = ""
+    let limit: u64 = 100u64
+    let parts: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
+            pane_raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if (a == "--limit" || a == "-n") && has_next {
+            limit = std.num.parse_u64(args[i + 1u64]) ?? 100u64
+            i += 1u64
+        } else {
+            parts.push(a.clone())
+        }
+        i += 1u64
+    }
+    let query = std.text.join(parts, " ")
+    if query.is_empty() {
+        return fail_msg("search requires <query>", as_json)
+    }
+    let pane_id = match resolve_pane_opt(sock_path, pane_raw) {
+        .Ok(id) => id
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    run_ipc(sock_path, .SearchPaneMatches { pane_id, query, limit }, as_json)
 }
 
 priv fn run_status_set(
@@ -921,23 +1053,56 @@ priv fn run_wait(
     start: u64,
     as_json: bool,
 ) -> u8 needs { std.os.Libc, std.sys.Stdio } {
-    let pane_raw = ""
+    let pane_refs: Vec<str> = []
+    let workspace_id: Option<u64> = .None
+    let any_pane = false
+    let all_panes = false
     let states: Vec<str> = []
     let timeout_ms: u64 = 0u64
+    let after_seq: u64 = 0u64
+    let want_change = false
+    let on_exit = false
+    let idle_ms: u64 = 0u64
+    let match_text = ""
+    let on_prompt = false
 
     let i = start
     while i < args.len() {
         let a = args[i]
         let has_next = i + 1u64 < args.len()
-        if (a == "--pane" || a == "-p") && has_next {
-            pane_raw = args[i + 1u64].clone()
+        if (a == "--pane" || a == "-p" || a == "--panes") && has_next {
+            push_csv(mut pane_refs, args[i + 1u64])
             i += 1u64
+        } else if (a == "--ws" || a == "--workspace") && has_next {
+            workspace_id = parse_u64_opt(args[i + 1u64])
+            i += 1u64
+        } else if a == "--any" {
+            any_pane = true
+        } else if a == "--all" {
+            all_panes = true
         } else if a == "--state" && has_next {
-            for part in args[i + 1u64].split(",") {
-                let s = part.trim()
-                if !s.is_empty() { states.push(s) }
+            push_csv(mut states, args[i + 1u64])
+            i += 1u64
+        } else if a == "--after-seq" && has_next {
+            after_seq = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 1u64
+        } else if a == "--change" {
+            want_change = true
+        } else if a == "--exit" {
+            on_exit = true
+        } else if a == "--idle" && has_next {
+            if parse_u64_opt(args[i + 1u64]) is .Some(secs) {
+                idle_ms = secs * 1000u64
             }
             i += 1u64
+        } else if a == "--idle-ms" && has_next {
+            idle_ms = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 1u64
+        } else if a == "--match" && has_next {
+            match_text = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--prompt" {
+            on_prompt = true
         } else if a == "--timeout" && has_next {
             if parse_u64_opt(args[i + 1u64]) is .Some(secs) {
                 timeout_ms = secs * 1000u64
@@ -946,8 +1111,83 @@ priv fn run_wait(
         } else if a == "--timeout-ms" && has_next {
             timeout_ms = std.num.parse_u64(args[i + 1u64]) ?? 0u64
             i += 1u64
-        } else if pane_raw.is_empty() && !a.starts_with("-") {
-            pane_raw = a.clone()
+        } else if !a.starts_with("-") {
+            pane_refs.push(a.clone())
+        }
+        i += 1u64
+    }
+
+    let pane_ids: Vec<u64> = []
+    for raw in pane_refs {
+        match resolve_pane_ref(sock_path, raw) {
+            .Ok(pid) => pane_ids.push(pid)
+            .Err(msg) => return fail_msg(msg, as_json)
+        }
+    }
+    let single_pane: Option<u64> = if pane_ids.len() == 1u64 && !any_pane && !all_panes {
+        .Some(pane_ids[0])
+    } else {
+        .None
+    }
+    let multi_panes: Vec<u64> = if pane_ids.len() > 1u64 || ((any_pane || all_panes) && !pane_ids.is_empty()) {
+        pane_ids
+    } else {
+        []
+    }
+
+    // `--change` captures the current highest seq on watched pane(s) so stale state doesn't immediately resolve.
+    if want_change && after_seq == 0u64 {
+        if ipc_call(sock_path, .GetStatus { pane_id: single_pane }) is .Ok(.StatusList { panes, .. }) {
+            let max_s: u64 = 0u64
+            for item in panes {
+                if item.summary.seq > max_s { max_s = item.summary.seq }
+            }
+            after_seq = max_s
+        }
+    }
+
+    run_ipc(sock_path, .WaitStatus {
+        pane_id: single_pane,
+        states,
+        timeout_ms,
+        pane_ids: multi_panes,
+        workspace_id,
+        any_pane,
+        all_panes,
+        after_seq,
+        on_exit,
+        idle_ms,
+        match_text,
+        on_prompt,
+    }, as_json)
+}
+
+priv fn run_events(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let pane_raw = ""
+    let workspace_id: Option<u64> = .None
+    let types: Vec<str> = []
+    let max_count: u64 = 0u64
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if (a == "--pane" || a == "-p") && has_next {
+            pane_raw = args[i + 1u64].clone()
+            i += 1u64
+        } else if (a == "--ws" || a == "--workspace") && has_next {
+            workspace_id = parse_u64_opt(args[i + 1u64])
+            i += 1u64
+        } else if a == "--type" && has_next {
+            push_csv(mut types, args[i + 1u64])
+            i += 1u64
+        } else if (a == "--count" || a == "-n") && has_next {
+            max_count = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 1u64
         }
         i += 1u64
     }
@@ -955,5 +1195,8 @@ priv fn run_wait(
         .Ok(id) => id
         .Err(msg) => return fail_msg(msg, as_json)
     }
-    run_ipc(sock_path, .WaitStatus { pane_id, states, timeout_ms }, as_json)
+    match run_event_stream(sock_path, .SubscribeEvents { pane_id, workspace_id, types }, as_json, max_count) {
+        .Ok(()) => 0u8
+        .Err(msg) => fail_msg(msg, as_json)
+    }
 }

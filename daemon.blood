@@ -62,12 +62,26 @@ priv struct LivePane {
     pub pty: PosixPty,
     pub term: vt.Terminal,
     pub osc52: Osc52Scanner,
+    pub prompt_seq: u64 = 0u64,
 }
 
 priv struct PendingWait {
-    pub pane_id: u64,
+    pub pane_ids: Vec<u64>,
+    pub all_panes: bool,
     pub states: Vec<AgentState>,
+    pub after_seq: u64,
+    pub on_exit: bool,
+    pub idle_ms: u64,
+    pub match_text: str,
+    pub on_prompt: bool,
+    pub initial_prompt_seqs: Vec<(u64, u64)>,
     pub deadline_ns: u64,
+}
+
+priv struct EventSub {
+    pub pane_id: Option<u64>,
+    pub workspace_id: Option<u64>,
+    pub types: Vec<str>,
 }
 
 /// Minimum interval between non-urgent PTY-driven `RenderFrame` emissions (~60 Hz).
@@ -120,6 +134,7 @@ priv struct ClientConn {
     pub close_after_flush: bool,
     pub closed: bool,
     pub wait_req: Option<PendingWait>,
+    pub event_sub: Option<EventSub>,
     pub attached: bool,
     pub native_layout: bool,
     pub view_cols: u16,
@@ -144,6 +159,7 @@ priv struct Daemon {
     pub clients: Vec<ClientConn>,
     pub next_client_id: u64,
     pub frame_seq: u64,
+    pub event_seq: u64,
     pub pty_dirty: bool,
     pub urgent_dirty: bool,
     pub running: bool,
@@ -228,7 +244,7 @@ priv fn Daemon.spawn_live_pane(
     let term = vt.Terminal.new(eff_rows.to_u64(), eff_cols.to_u64())
     term.set_color_scheme(d.color_scheme)
     d.epoll_add(master_fd, std.os.EPOLLIN | std.os.EPOLLHUP | std.os.EPOLLERR, make_pty_tag(pane_id))
-    d.live_panes.push(LivePane { id: pane_id, pty, term, osc52: Osc52Scanner.new() })
+    d.live_panes.push(LivePane { id: pane_id, pty, term, osc52: Osc52Scanner.new(), prompt_seq: 0u64 })
     .Ok(())
 }
 
@@ -313,6 +329,64 @@ priv fn Daemon.build_session_snapshot(d: Daemon) -> SessionSnapshot needs { std.
     }
 }
 
+priv fn event_sub_matches(sub: EventSub, ev: DaemonEvent) -> bool {
+    if sub.pane_id is .Some(want_p) && ev.pane_id != .Some(want_p) { return false }
+    if sub.workspace_id is .Some(want_w) && ev.workspace_id != .Some(want_w) { return false }
+    if !sub.types.is_empty() {
+        let ok = for t in sub.types {
+            if t == ev.kind { break true }
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn Daemon.pane_ws_id(d: Daemon, pane_id: u64) -> Option<u64> {
+    if d.model.find_pane_index(pane_id) is .Some(pi) {
+        .Some(d.model.panes[pi].workspace_id)
+    } else {
+        .None
+    }
+}
+
+priv fn Daemon.emit_event(
+    mut d: Daemon,
+    kind: str,
+    pane_id: Option<u64>,
+    workspace_id: Option<u64>,
+    exit_code: Option<u32>,
+    status: Option<PaneStatusSummary>,
+    detail: str,
+) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+    let any_sub = for c in d.clients {
+        if !c.closed && c.event_sub is .Some(_) { break true }
+    } else {
+        false
+    }
+    if !any_sub { return }
+
+    d.event_seq += 1u64
+    let ev = DaemonEvent {
+        seq: d.event_seq,
+        ts_ms: now_ms(),
+        kind: kind.clone(),
+        pane_id,
+        workspace_id,
+        exit_code,
+        status: status.clone(),
+        detail: detail.clone(),
+    }
+    for ci in 0u64..d.clients.len() {
+        if d.clients[ci].closed { continue }
+        if d.clients[ci].event_sub is .Some(sub) && event_sub_matches(sub, ev) {
+            d.queue_response(ci, .Event(ev.clone()))
+            d.flush_client(ci)
+        }
+    }
+}
+
 priv fn Daemon.queue_response(mut d: Daemon, client_idx: u64, resp: IpcResponse) needs { std.os.EpollSys } {
     let frame = encode_frame(resp)
     d.clients[client_idx].out_buf.push_bytes(frame.view_of())
@@ -359,20 +433,137 @@ priv fn state_matches(target: AgentState, wanted: [AgentState]) -> bool {
     false
 }
 
+priv fn pane_abs_row_text(term: vt.Terminal, abs_row: u64) -> str {
+    let sb = term.scrollback_len()
+    if abs_row < sb {
+        term.scrollback_row_text(abs_row)
+    } else if abs_row < sb + term.rows() {
+        term.row_text(abs_row - sb)
+    } else {
+        ""
+    }
+}
+
+priv fn Daemon.check_pane_wait(d: Daemon, pid: u64, w: PendingWait, ts_ms: u64) -> Option<(str, Option<u32>, str)> {
+    if !w.states.is_empty() {
+        let sum = d.status.summarize_pane(pid)
+        if state_matches(sum.state, w.states.view_of()) && (w.after_seq == 0u64 || sum.seq > w.after_seq) {
+            return .Some(("state", .None, ""))
+        }
+    }
+    if w.on_exit {
+        if d.model.find_pane_index(pid) is .Some(pidx) && !d.model.panes[pidx].alive {
+            return .Some(("exit", d.model.panes[pidx].exit_code, ""))
+        }
+    }
+    if w.idle_ms > 0u64 {
+        if d.model.find_pane_index(pid) is .Some(pidx) && ts_ms >= d.model.panes[pidx].last_output_ms + w.idle_ms {
+            return .Some(("idle", .None, ""))
+        }
+    }
+    if !w.match_text.is_empty() {
+        if d.find_live_pane(pid) is .Some(lidx) {
+            let matches = vt.search_find_all_icase(d.live_panes[lidx].term.primary, w.match_text)
+            if !matches.is_empty() {
+                let last_row = matches[matches.len() - 1u64].abs_row
+                return .Some(("match", .None, pane_abs_row_text(d.live_panes[lidx].term, last_row)))
+            }
+        }
+    }
+    if w.on_prompt {
+        if d.find_live_pane(pid) is .Some(lidx) {
+            let init_seq = for (p, seq) in w.initial_prompt_seqs {
+                if p == pid { break seq }
+            } else {
+                0u64
+            }
+            if d.live_panes[lidx].prompt_seq > init_seq {
+                return .Some(("prompt", .None, ""))
+            }
+        }
+    }
+    .None
+}
+
 priv fn Daemon.evaluate_waits(mut d: Daemon) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
     let now_ns = std.sys.Clock.now()
+    let ts_ms = now_ns / 1_000_000u64
     for ci in 0u64..d.clients.len() {
         if d.clients[ci].closed { continue }
         let resolved: Option<IpcResponse> = .None
         if d.clients[ci].wait_req is .Some(w) {
-            let pid = w.pane_id
-            let sum = d.status.summarize_pane(pid)
-            if d.model.find_pane_index(pid) is .None {
-                resolved = .Some(.Error { message: "pane $pid no longer exists" })
-            } else if state_matches(sum.state, w.states.view_of()) {
-                resolved = .Some(.WaitResult { pane_id: pid, matched: true, timed_out: false, summary: sum })
-            } else if w.deadline_ns > 0u64 && now_ns >= w.deadline_ns {
-                resolved = .Some(.WaitResult { pane_id: pid, matched: false, timed_out: true, summary: sum })
+            let alive_targets: Vec<u64> = []
+            for pid in w.pane_ids {
+                if d.model.find_pane_index(pid) is .Some(_) {
+                    alive_targets.push(pid)
+                }
+            }
+            if alive_targets.is_empty() {
+                let msg = if w.pane_ids.len() == 1u64 {
+                    "pane ${w.pane_ids[0]} no longer exists"
+                } else {
+                    "watched panes no longer exist"
+                }
+                resolved = .Some(.Error { message: msg })
+            } else if w.all_panes {
+                let all_ok = true
+                let last_pid = alive_targets[0]
+                let last_reason = ""
+                let last_ec: Option<u32> = .None
+                let last_line = ""
+                for pid in alive_targets {
+                    if d.check_pane_wait(pid, w, ts_ms) is .Some((r, ec, ln)) {
+                        last_pid = pid
+                        last_reason = r
+                        last_ec = ec
+                        last_line = ln
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                }
+                if all_ok {
+                    resolved = .Some(.WaitResult {
+                        pane_id: last_pid,
+                        matched: true,
+                        timed_out: false,
+                        summary: d.status.summarize_pane(last_pid),
+                        reason: last_reason,
+                        exit_code: last_ec,
+                        matched_panes: alive_targets.clone(),
+                        matched_line: last_line,
+                    })
+                }
+            } else {
+                for pid in alive_targets {
+                    if d.check_pane_wait(pid, w, ts_ms) is .Some((r, ec, ln)) {
+                        resolved = .Some(.WaitResult {
+                            pane_id: pid,
+                            matched: true,
+                            timed_out: false,
+                            summary: d.status.summarize_pane(pid),
+                            reason: r,
+                            exit_code: ec,
+                            matched_panes: [pid],
+                            matched_line: ln,
+                        })
+                        break
+                    }
+                }
+            }
+
+            if resolved is .None && w.deadline_ns > 0u64 && now_ns >= w.deadline_ns {
+                let first_pid = alive_targets[0]
+                resolved = .Some(.WaitResult {
+                    pane_id: first_pid,
+                    matched: false,
+                    timed_out: true,
+                    summary: d.status.summarize_pane(first_pid),
+                    reason: "timeout",
+                    exit_code: .None,
+                    matched_panes: [],
+                    matched_line: "",
+                })
             }
         }
         if resolved is .Some(resp) {
@@ -446,11 +637,16 @@ priv fn Daemon.apply_client_viewport(
     (eff_c, eff_r, eff_sb_w)
 }
 
-priv fn Daemon.finish_focus(mut d: Daemon, client_idx: u64) needs { BmuxSys, std.os.EpollSys } {
+priv fn Daemon.ack_pane(mut d: Daemon, pid: u64) -> bool needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+    if !d.status.acknowledge(pid) { return false }
+    d.emit_event("status_changed", .Some(pid), d.pane_ws_id(pid), .None, .Some(d.status.summarize_pane(pid)), "ack")
+    true
+}
+
+priv fn Daemon.finish_focus(mut d: Daemon, client_idx: u64) needs { BmuxSys, std.os.EpollSys, std.sys.Clock, std.os.Libc } {
     let ap = d.model.active_pane_id()
-    if ap is .Some(pid) {
-        let _ = d.status.acknowledge(pid)
-    }
+    if ap is .Some(pid) { let _ = d.ack_pane(pid) }
+    d.emit_event("focus_changed", ap, d.model.active_ws, .None, .None, "")
     d.sync_active_layout_sizes()
     d.reply_or_mark_dirty(client_idx, .Focused { ws_id: d.model.active_ws, pane_id: ap })
 }
@@ -803,6 +999,8 @@ priv fn Daemon.handle_request(
                     d.queue_response(client_idx, .Error { message: msg })
                     return
                 }
+                d.emit_event("ws_created", .Some(pane_id), .Some(ws_id), .None, .None, "main")
+                d.emit_event("pane_created", .Some(pane_id), .Some(ws_id), .None, .None, "")
             }
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
@@ -849,6 +1047,8 @@ priv fn Daemon.handle_request(
             match d.spawn_live_pane(pane_id, ws_id, parent_pane_id, command, eff_cwd, cols, rows, env.view_of()) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
+                    d.emit_event("ws_created", .Some(pane_id), .Some(ws_id), .None, .None, name)
+                    d.emit_event("pane_created", .Some(pane_id), .Some(ws_id), .None, .None, pane_name)
                     d.reply_or_mark_dirty(client_idx, .WorkspaceCreated { ws_id, pane_id })
                 }
                 .Err(msg) => {
@@ -859,6 +1059,7 @@ priv fn Daemon.handle_request(
         }
         .RenameWorkspace { ws_id, name } => {
             if d.model.rename_workspace(ws_id, name) {
+                d.emit_event("ws_renamed", .None, .Some(ws_id), .None, .None, name)
                 d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found or empty name" })
@@ -900,7 +1101,11 @@ priv fn Daemon.handle_request(
             if removed.is_empty() {
                 d.queue_response(client_idx, .Error { message: "workspace $ws_id not found" })
             } else {
-                for pid in removed { d.kill_live_pane(pid) }
+                for pid in removed {
+                    d.kill_live_pane(pid)
+                    d.emit_event("pane_closed", .Some(pid), .Some(ws_id), .None, .None, "")
+                }
+                d.emit_event("ws_closed", .None, .Some(ws_id), .None, .None, "")
                 d.sync_active_layout_sizes()
                 d.reply_or_mark_dirty(client_idx, .Ok)
             }
@@ -921,6 +1126,7 @@ priv fn Daemon.handle_request(
             match d.spawn_live_pane(new_id, ws_id, parent_pane_id, command, eff_cwd, cols, rows, env.view_of()) {
                 .Ok(()) => {
                     d.sync_active_layout_sizes()
+                    d.emit_event("pane_created", .Some(new_id), .Some(ws_id), .None, .None, pane_name)
                     d.reply_or_mark_dirty(client_idx, .PaneCreated { pane_id: new_id, ws_id })
                 }
                 .Err(msg) => {
@@ -932,6 +1138,7 @@ priv fn Daemon.handle_request(
         .UpdatePaneMeta { pane_id, name, set_tags, remove_tags } => {
             let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
             let _ = d.model.update_pane_meta(pid, name, set_tags.view_of(), remove_tags.view_of())
+            d.emit_event("pane_updated", .Some(pid), d.pane_ws_id(pid), .None, .None, "")
             d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .RespawnPane { pane_id, command, cwd } => {
@@ -952,6 +1159,7 @@ priv fn Daemon.handle_request(
                 .Ok(()) => {
                     let _ = d.model.mark_pane_respawned(pid, eff_cmd, eff_cwd, now_ms())
                     d.sync_active_layout_sizes()
+                    d.emit_event("pane_respawned", .Some(pid), .Some(ws_id), .None, .None, eff_cmd)
                     d.reply_or_mark_dirty(client_idx, .Ok)
                 }
                 .Err(msg) => d.queue_response(client_idx, .Error { message: msg })
@@ -959,7 +1167,7 @@ priv fn Daemon.handle_request(
         }
         .AckStatus { pane_id } => {
             let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
-            let _ = d.status.acknowledge(pid)
+            let _ = d.ack_pane(pid)
             d.reply_or_mark_dirty(client_idx, .Ok)
         }
         .FocusPane { pane_id } => {
@@ -1025,23 +1233,58 @@ priv fn Daemon.handle_request(
             d.reply_or_mark_dirty(client_idx, .Zoomed { ws_id, pane_id: pid, zoomed })
         }
         .ClosePane { pane_id } => {
+            let ws_id = d.pane_ws_id(pane_id)
             if d.model.close_pane(pane_id) {
                 d.kill_live_pane(pane_id)
                 d.sync_active_layout_sizes()
+                d.emit_event("pane_closed", .Some(pane_id), ws_id, .None, .None, "")
                 d.reply_or_mark_dirty(client_idx, .Ok)
             } else {
                 d.queue_response(client_idx, .Error { message: "pane $pane_id not found" })
             }
         }
-        .SendInput { pane_id, data, enter } => {
-            let .Some((_, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
+        .SendInput { pane_id, data, enter, paste, keys, caller_pane, force } => {
+            let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
+            // Safety guardrail: prevent a sibling agent pane from sending input into a Blocked permission/auth prompt without --force.
+            if caller_pane is .Some(cp) && cp != pid && !force {
+                let sum = d.status.summarize_pane(pid)
+                if sum.state == .Blocked && (sum.kind == "permission" || sum.kind == "auth" || sum.kind.is_empty()) {
+                    let why = if sum.kind.is_empty() { "blocked" } else { sum.kind.clone() }
+                    d.queue_response(client_idx, .Error {
+                        message: "pane $pid is blocked ($why) — inspect with 'bmux read --pane $pid' and ask the user, or pass --force",
+                    })
+                    return
+                }
+            }
+            // Validate all requested --key specs before writing any bytes to the PTY.
+            let parsed_keys: Vec<vt.KeyEvent> = []
+            for ks in keys {
+                let .Some(ke) = parse_key_spec(ks) else {
+                    d.queue_response(client_idx, .Error { message: "unknown key '$ks'" })
+                    return
+                }
+                parsed_keys.push(move ke)
+            }
             if d.live_panes[lidx].term.viewport_offset() > 0u64 {
                 d.live_panes[lidx].term.scroll(.Bottom)
                 d.urgent_dirty = true
             }
             if !data.is_empty() {
-                let bytes = std.bytes.of_str(data)
-                let _ = d.live_panes[lidx].pty.write_bytes(bytes.view_of())
+                if paste {
+                    let encoded = d.live_panes[lidx].term.encode_paste(data)
+                    if encoded.len() > 0u64 {
+                        let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                    }
+                } else {
+                    let bytes = std.bytes.of_str(data)
+                    let _ = d.live_panes[lidx].pty.write_bytes(bytes.view_of())
+                }
+            }
+            for ke in parsed_keys {
+                let encoded = encode_pane_key(d.live_panes[lidx].term, ke)
+                if encoded.len() > 0u64 {
+                    let _ = d.live_panes[lidx].pty.write_bytes(encoded.view_of())
+                }
             }
             if enter {
                 let _ = d.live_panes[lidx].pty.write_bytes(b"\r")
@@ -1057,7 +1300,7 @@ priv fn Daemon.handle_request(
                             d.live_panes[lidx].term.scroll(.Bottom)
                             d.urgent_dirty = true
                         }
-                        if d.status.acknowledge(pid) {
+                        if d.ack_pane(pid) {
                             d.urgent_dirty = true
                         }
                     }
@@ -1136,22 +1379,66 @@ priv fn Daemon.handle_request(
                 }
             }
         }
-        .ReadPane { pane_id, lines, scrollback } => {
+        .ReadPane { pane_id, lines, scrollback, since_line, trim, last_command } => {
             let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
             let rows = d.live_panes[lidx].term.rows()
             let cols = d.live_panes[lidx].term.cols()
             let sb_len = d.live_panes[lidx].term.scrollback_len()
+            let evicted = d.live_panes[lidx].term.primary.evicted_rows
             let cur = d.live_panes[lidx].term.cursor()
-            let sb: u64 = if scrollback { sb_len } else { 0u64 }
-            let total = sb + rows
-            let start: u64 = if lines > 0u64 && lines < total { total - lines } else { 0u64 }
-            let out_lines: Vec<str> = []
-            for idx in start..total {
-                if idx < sb {
-                    out_lines.push(d.live_panes[lidx].term.scrollback_row_text(idx))
-                } else {
-                    out_lines.push(d.live_panes[lidx].term.row_text(idx - sb))
+            let total_buf = sb_len + rows
+
+            let rel_start: u64 = if scrollback { 0u64 } else { sb_len }
+            let rel_end: u64 = total_buf
+            let truncated = false
+
+            if last_command {
+                // Find the latest OSC 133 command output boundary (C -> next A/D) in primary marks.
+                let marks = d.live_panes[lidx].term.primary.marks
+                let mlen = marks.len()
+                rel_start = sb_len
+                let mi = mlen
+                while mi > 0u64 {
+                    mi -= 1u64
+                    if marks.get(mi) is .Some(mk) && mk.phase is .Output { exit_code: .None } {
+                        rel_start = std.num.min(mk.abs_row, total_buf)
+                        for nj in (mi + 1u64)..mlen {
+                            if marks.get(nj) is .Some(nmk) && nmk.phase is .Prompt {
+                                if nmk.abs_row >= rel_start { rel_end = std.num.min(nmk.abs_row, total_buf) }
+                                break
+                            }
+                        }
+                        break
+                    }
                 }
+            } else if since_line is .Some(want_abs) {
+                if want_abs < evicted {
+                    truncated = true
+                    rel_start = 0u64
+                } else {
+                    rel_start = std.num.min(want_abs - evicted, total_buf)
+                }
+            }
+            if lines > 0u64 && rel_end > rel_start && (rel_end - rel_start) > lines {
+                rel_start = rel_end - lines
+            }
+
+            let out_lines: Vec<str> = []
+            for idx in rel_start..rel_end {
+                out_lines.push(pane_abs_row_text(d.live_panes[lidx].term, idx))
+            }
+            if trim {
+                while !out_lines.is_empty() && out_lines[out_lines.len() - 1u64].trim().is_empty() {
+                    let _ = out_lines.try_pop()
+                }
+            }
+
+            let start_line = evicted + rel_start
+            let next_line = start_line + out_lines.len()
+            let (alive, exit_code): (bool, Option<u32>) = if d.model.find_pane_index(pid) is .Some(pi) {
+                (d.model.panes[pi].alive, d.model.panes[pi].exit_code)
+            } else {
+                (true, .None)
             }
             d.queue_response(client_idx, .PaneText {
                 pane_id: pid,
@@ -1161,6 +1448,12 @@ priv fn Daemon.handle_request(
                 cursor_row: cur.row,
                 cursor_col: cur.col,
                 lines: out_lines,
+                start_line,
+                next_line,
+                truncated,
+                alive,
+                exit_code,
+                status: .Some(d.status.summarize_pane(pid)),
             })
         }
         .ScrollPane { pane_id, mode, delta } => {
@@ -1198,6 +1491,30 @@ priv fn Daemon.handle_request(
                 }
             }
             d.reply_or_mark_dirty(client_idx, .Ok)
+        }
+        .SearchPaneMatches { pane_id, query, limit } => {
+            let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
+            let evicted = d.live_panes[lidx].term.primary.evicted_rows
+            let raw_matches = if query.is_empty() { [] } else { vt.search_find_all_icase(d.live_panes[lidx].term.primary, query) }
+            let total = raw_matches.len()
+            let eff_limit = if limit == 0u64 { 100u64 } else { limit }
+            let start_i: u64 = if total > eff_limit { total - eff_limit } else { 0u64 }
+            let out: Vec<WireSearchMatch> = []
+            for mi in start_i..total {
+                let m = raw_matches[mi]
+                out.push(WireSearchMatch {
+                    abs_row: evicted + m.abs_row,
+                    start_col: m.start_col,
+                    end_col: m.end_col,
+                    text: pane_abs_row_text(d.live_panes[lidx].term, m.abs_row),
+                })
+            }
+            d.queue_response(client_idx, .SearchMatches {
+                pane_id: pid,
+                query: query.clone(),
+                total,
+                matches: out,
+            })
         }
         .YankPane { pane_id } => {
             let .Some((pid, lidx)) = d.resolve_live_pane(client_idx, pane_id, false) else { return }
@@ -1262,12 +1579,45 @@ priv fn Daemon.handle_request(
                 }
                 .Some(st)
             }
-            let _ = d.status.set_manual(pid, id, st_opt, kind, progress, app, title, msg, now_ms())
+            let changed = d.status.set_manual(pid, id, st_opt, kind, progress, app, title, msg, now_ms())
+            if changed {
+                let ws_id = d.pane_ws_id(pid)
+                d.emit_event("status_changed", .Some(pid), ws_id, .None, .Some(d.status.summarize_pane(pid)), state)
+            }
             d.reply_or_mark_dirty(client_idx, .Ok)
             d.evaluate_waits()
         }
-        .WaitStatus { pane_id, states, timeout_ms } => {
-            let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+        .WaitStatus { pane_id, states, timeout_ms, pane_ids, workspace_id, any_pane, all_panes, after_seq, on_exit, idle_ms, match_text, on_prompt } => {
+            let watched: Vec<u64> = []
+            if !pane_ids.is_empty() {
+                for pid in pane_ids {
+                    if d.model.find_pane_index(pid) is .None {
+                        d.queue_response(client_idx, .Error { message: "pane $pid not found" })
+                        return
+                    }
+                    if !watched.contains(pid) { watched.push(pid) }
+                }
+            } else if workspace_id is .Some(wid) {
+                let .Some(widx) = d.model.find_ws_index(wid) else {
+                    d.queue_response(client_idx, .Error { message: "workspace $wid not found" })
+                    return
+                }
+                watched = d.model.workspaces[widx].layout.pane_ids()
+                if watched.is_empty() {
+                    d.queue_response(client_idx, .Error { message: "workspace $wid has no panes" })
+                    return
+                }
+            } else if any_pane || all_panes {
+                watched = d.ordered_pane_ids()
+                if watched.is_empty() {
+                    d.queue_response(client_idx, .Error { message: "no panes in session" })
+                    return
+                }
+            } else {
+                let .Some(pid) = d.resolve_pane_or_reply(client_idx, pane_id, false) else { return }
+                watched.push(pid)
+            }
+
             let parsed_states: Vec<AgentState> = []
             for s in states {
                 let .Some(st) = AgentState.parse(s) else {
@@ -1276,20 +1626,36 @@ priv fn Daemon.handle_request(
                 }
                 parsed_states.push(st)
             }
-            if parsed_states.is_empty() {
+            if parsed_states.is_empty() && !on_exit && idle_ms == 0u64 && match_text.is_empty() && !on_prompt {
                 parsed_states = [.Blocked, .Done, .Error]
             }
-            let sum = d.status.summarize_pane(pid)
-            if state_matches(sum.state, parsed_states.view_of()) {
-                d.queue_response(client_idx, .WaitResult { pane_id: pid, matched: true, timed_out: false, summary: sum })
-                return
+
+            let init_prompts: Vec<(u64, u64)> = []
+            for pid in watched {
+                let pseq = if d.find_live_pane(pid) is .Some(lidx) { d.live_panes[lidx].prompt_seq } else { 0u64 }
+                init_prompts.push((pid, pseq))
             }
             let deadline_ns: u64 = if timeout_ms > 0u64 {
                 std.sys.Clock.now() + timeout_ms * 1_000_000u64
             } else {
                 0u64
             }
-            d.clients[client_idx].wait_req = .Some(PendingWait { pane_id: pid, states: parsed_states, deadline_ns })
+            d.clients[client_idx].wait_req = .Some(PendingWait {
+                pane_ids: watched,
+                all_panes,
+                states: parsed_states,
+                after_seq,
+                on_exit,
+                idle_ms,
+                match_text: match_text.clone(),
+                on_prompt,
+                initial_prompt_seqs: init_prompts,
+                deadline_ns,
+            })
+            d.evaluate_waits()
+        }
+        .SubscribeEvents { pane_id, workspace_id, types } => {
+            d.clients[client_idx].event_sub = .Some(EventSub { pane_id, workspace_id, types: types.clone() })
         }
     }
 }
@@ -1303,14 +1669,19 @@ priv fn Daemon.broadcast_clipboard(mut d: Daemon, pane_id: u64, text: str) needs
     }
 }
 
-priv fn Daemon.on_pane_exited(mut d: Daemon, pid: u64, code: u32) {
+priv fn Daemon.on_pane_exited(mut d: Daemon, pid: u64, code: u32) needs { std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+    let ws_id = d.pane_ws_id(pid)
     let _ = d.model.mark_pane_exited(pid, .Some(code))
-    let _ = d.status.clear_active_on_boundary(pid)
+    if d.status.clear_active_on_boundary(pid) {
+        d.emit_event("status_changed", .Some(pid), ws_id, .None, .Some(d.status.summarize_pane(pid)), "exit")
+    }
+    d.emit_event("pane_exited", .Some(pid), ws_id, .Some(code), .Some(d.status.summarize_pane(pid)), "")
     d.urgent_dirty = true
 }
 
 priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.sys.ProcSys, std.os.EpollSys, std.sys.Clock } {
     let .Some(idx) = d.find_live_pane(pane_id) else { return }
+    let ws_id = d.pane_ws_id(pane_id)
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let evs: Vec<vt.Event> = []
     let clips: Vec<str> = []
@@ -1327,13 +1698,26 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
         for ei in 0u64..evs.len() {
             match evs[ei] {
                 .Reply(rep) => { let _ = d.live_panes[idx].pty.write_bytes(rep.view_of()) }
+                .Bell => { d.emit_event("bell", .Some(pane_id), ws_id, .None, .None, "") }
                 .Title(t) => { let _ = d.model.set_pane_title(pane_id, t) }
                 .Cwd(c) | .OscExt(.Iterm2(.CurrentDir(c))) => {
                     if parse_osc_cwd(c) is .Some(dir) { let _ = d.model.set_pane_cwd(pane_id, dir) }
                 }
-                .PromptMark(.PromptStart) => { let _ = d.status.clear_active_on_boundary(pane_id) }
+                .PromptMark(.PromptStart) => {
+                    d.live_panes[idx].prompt_seq += 1u64
+                    if d.status.clear_active_on_boundary(pane_id) {
+                        d.emit_event("status_changed", .Some(pane_id), ws_id, .None, .Some(d.status.summarize_pane(pane_id)), "prompt")
+                    }
+                }
+                .PromptMark(.CommandEnd { exit_code }) => {
+                    d.live_panes[idx].prompt_seq += 1u64
+                    let ec_u32: Option<u32> = if exit_code is .Some(c) && c >= 0i32 { .Some(c.to_u32()) } else { .None }
+                    d.emit_event("command_finished", .Some(pane_id), ws_id, ec_u32, .None, "")
+                }
                 .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => {
-                    let _ = d.status.apply_vt_report(pane_id, state, fields.view_of(), ts_ms)
+                    if d.status.apply_vt_report(pane_id, state, fields.view_of(), ts_ms) {
+                        d.emit_event("status_changed", .Some(pane_id), ws_id, .None, .Some(d.status.summarize_pane(pane_id)), "osc7501")
+                    }
                 }
                 .OscExt(.KittyClipboard { clipboard, .. }) => {
                     if clipboard.kind == "write" && clipboard.payload is .Some(raw_b64) {
@@ -1360,7 +1744,7 @@ priv fn Daemon.drain_pty(mut d: Daemon, pane_id: u64) needs { std.os.Libc, std.s
     }
 }
 
-priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys } {
+priv fn Daemon.poll_exited_panes(mut d: Daemon) needs { std.sys.ProcSys, std.sys.Clock, std.os.EpollSys, std.os.Libc } {
     for i in 0u64..d.live_panes.len() {
         if !d.live_panes[i].pty.exited {
             let pid = d.live_panes[i].id
@@ -1407,6 +1791,7 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             close_after_flush: false,
             closed: false,
             wait_req: .None,
+            event_sub: .None,
             attached: false,
             native_layout: false,
             view_cols: 80u16,
@@ -1578,6 +1963,7 @@ pub fn run_daemon(
         clients: [],
         next_client_id: 1u64,
         frame_seq: 0u64,
+        event_seq: 0u64,
         pty_dirty: false,
         urgent_dirty: false,
         running: true,

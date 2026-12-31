@@ -63,6 +63,67 @@ pub fn ipc_call(socket_path: str, req: IpcRequest) -> Result<IpcResponse, str> n
     .Err("unreachable")
 }
 
+/// Streams `IpcResponse.Event` messages from the daemon until `max_count` events are received
+/// (`0` = stream indefinitely) or the daemon closes the connection.
+pub fn run_event_stream(
+    socket_path: str,
+    req: IpcRequest,
+    as_json: bool,
+    max_count: u64,
+) -> Result<(), str> needs { std.os.Libc, std.sys.Stdio } {
+    let fd = std.os.unix_connect(socket_path) catch {
+        std.os.Errno { code } => return .Err("cannot connect to bmux daemon at $socket_path (errno $code)")
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer std.os.close_quiet(std.os.from_raw(raw_fd))
+
+    let frame = encode_frame(req)
+    std.os.write_raw_all(raw_fd, frame.view_of()) catch {
+        std.os.Errno { code } => return .Err("failed writing subscribe request (errno $code)")
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let seen: u64 = 0u64
+    while true {
+        while take_line_frame(mut in_buf) is .Some(line) {
+            if line.is_empty() { continue }
+            let resp = std.json.decode_bytes<IpcResponse>(line.view_of()) catch {
+                std.json.Bad { .. } => continue
+            }
+            match resp {
+                .Event(ev) => {
+                    let out_line = if as_json {
+                        std.json.encode(ev)
+                    } else {
+                        let p_txt = if ev.pane_id is .Some(pid) { " pane=$pid" } else { "" }
+                        let w_txt = if ev.workspace_id is .Some(wid) { " ws=$wid" } else { "" }
+                        let ec_txt = if ev.exit_code is .Some(ec) { " exit=$ec" } else { "" }
+                        let st_txt = if ev.status is .Some(s) { " [${s.state.as_str()}]" } else { "" }
+                        let d_txt = if ev.detail.is_empty() { "" } else { " ${ev.detail}" }
+                        "#${ev.seq} ${ev.kind}$p_txt$w_txt$ec_txt$st_txt$d_txt"
+                    }
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$out_line\n").view_of())
+                    seen += 1u64
+                    if max_count > 0u64 && seen >= max_count { return .Ok(()) }
+                }
+                .Error { message } => return .Err(message)
+                _ => ()
+            }
+        }
+        let n = std.os.Libc.read(raw_fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Ok(())
+            }
+        }
+        if n <= 0i64 { return .Ok(()) }
+        in_buf.push_bytes(scratch[0u64..n.to_u64()])
+        if in_buf.len() > MAX_IPC_FRAME_BYTES { in_buf.clear() }
+    }
+    .Ok(())
+}
+
 priv fn daemon_is_alive(socket_path: str) -> bool needs { std.os.Libc } {
     ipc_call(socket_path, .Ping) is .Ok(.Pong { .. })
 }

@@ -171,3 +171,77 @@ test "WireLayoutNode, SetPaneSizes, and SetSplitRatio round-trip through JSON" {
     }
     assert std.json.decode<WireRow>(std.json.encode(linked_row))? == linked_row
 }
+
+test "Orchestration v2 and fleet metadata IPC messages round-trip through JSON" {
+    let wreq = IpcRequest.WaitStatus {
+        pane_id: .None,
+        states: ["done", "error"],
+        timeout_ms: 5000u64,
+        pane_ids: [2u64, 3u64],
+        workspace_id: .Some(1u64),
+        any_pane: true,
+        all_panes: false,
+        after_seq: 7u64,
+        on_exit: true,
+        idle_ms: 1500u64,
+        match_text: "PASS",
+        on_prompt: true,
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(wreq))? == wreq
+
+    let sreq = IpcRequest.SendInput {
+        pane_id: .Some(2u64),
+        data: "line1\nline2",
+        enter: true,
+        paste: true,
+        keys: ["Ctrl+C", "Esc"],
+        caller_pane: .Some(1u64),
+        force: true,
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(sreq))? == sreq
+
+    let rreq = IpcRequest.ReadPane {
+        pane_id: .Some(2u64),
+        lines: 50u64,
+        scrollback: true,
+        since_line: .Some(120u64),
+        trim: true,
+        last_command: false,
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(rreq))? == rreq
+
+    let sub = IpcRequest.SubscribeEvents {
+        pane_id: .Some(2u64),
+        workspace_id: .None,
+        types: ["status_changed", "pane_exited"],
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(sub))? == sub
+
+    let ev = IpcResponse.Event(DaemonEvent {
+        seq: 4u64,
+        ts_ms: 12345u64,
+        kind: "pane_exited",
+        pane_id: .Some(2u64),
+        workspace_id: .Some(1u64),
+        exit_code: .Some(0u32),
+        status: .None,
+        detail: "",
+    })
+    assert std.json.decode<IpcResponse>(std.json.encode(ev))? == ev
+
+    let sm = IpcResponse.SearchMatches {
+        pane_id: 2u64,
+        query: "error",
+        total: 1u64,
+        matches: [WireSearchMatch { abs_row: 42u64, start_col: 0u64, end_col: 5u64, text: "error: boom" }],
+    }
+    assert std.json.decode<IpcResponse>(std.json.encode(sm))? == sm
+
+    let meta = IpcRequest.UpdatePaneMeta {
+        pane_id: .Some(2u64),
+        name: .Some("worker-1"),
+        set_tags: [KeyValue { key: "role", value: "worker" }],
+        remove_tags: ["old"],
+    }
+    assert std.json.decode<IpcRequest>(std.json.encode(meta))? == meta
+}

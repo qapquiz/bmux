@@ -35,6 +35,26 @@ pub struct PaneView {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct WireSearchMatch {
+    pub abs_row: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub text: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaemonEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub kind: str,
+    pub pane_id: Option<u64> = .None,
+    pub workspace_id: Option<u64> = .None,
+    pub exit_code: Option<u32> = .None,
+    pub status: Option<PaneStatusSummary> = .None,
+    pub detail: str = "",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct SessionSnapshot {
     pub session_name: str,
     pub pid: u32,
@@ -276,12 +296,19 @@ pub enum IpcRequest {
         pane_id: Option<u64>,
         data: str,
         enter: bool,
+        paste: bool = false,
+        keys: Vec<str> = [],
+        caller_pane: Option<u64> = .None,
+        force: bool = false,
     },
     PaneInput(PaneInputEvent),
     ReadPane {
         pane_id: Option<u64>,
         lines: u64,
         scrollback: bool,
+        since_line: Option<u64> = .None,
+        trim: bool = false,
+        last_command: bool = false,
     },
     ScrollPane {
         pane_id: Option<u64>,
@@ -291,6 +318,11 @@ pub enum IpcRequest {
     SearchPane {
         pane_id: Option<u64>,
         query: str,
+    },
+    SearchPaneMatches {
+        pane_id: Option<u64>,
+        query: str,
+        limit: u64 = 100u64,
     },
     YankPane {
         pane_id: Option<u64>,
@@ -321,6 +353,20 @@ pub enum IpcRequest {
         pane_id: Option<u64>,
         states: Vec<str>,
         timeout_ms: u64,
+        pane_ids: Vec<u64> = [],
+        workspace_id: Option<u64> = .None,
+        any_pane: bool = false,
+        all_panes: bool = false,
+        after_seq: u64 = 0u64,
+        on_exit: bool = false,
+        idle_ms: u64 = 0u64,
+        match_text: str = "",
+        on_prompt: bool = false,
+    },
+    SubscribeEvents {
+        pane_id: Option<u64> = .None,
+        workspace_id: Option<u64> = .None,
+        types: Vec<str> = [],
     },
 }
 
@@ -337,6 +383,7 @@ pub enum IpcResponse {
     },
     Session(SessionSnapshot),
     Frame(RenderFrame),
+    Event(DaemonEvent),
     WorkspaceCreated {
         ws_id: u64,
         pane_id: u64,
@@ -362,6 +409,18 @@ pub enum IpcResponse {
         cursor_row: u64,
         cursor_col: u64,
         lines: Vec<str>,
+        start_line: u64 = 0u64,
+        next_line: u64 = 0u64,
+        truncated: bool = false,
+        alive: bool = true,
+        exit_code: Option<u32> = .None,
+        status: Option<PaneStatusSummary> = .None,
+    },
+    SearchMatches {
+        pane_id: u64,
+        query: str,
+        total: u64,
+        matches: Vec<WireSearchMatch>,
     },
     Yanked {
         pane_id: u64,
@@ -376,6 +435,10 @@ pub enum IpcResponse {
         matched: bool,
         timed_out: bool,
         summary: PaneStatusSummary,
+        reason: str = "",
+        exit_code: Option<u32> = .None,
+        matched_panes: Vec<u64> = [],
+        matched_line: str = "",
     },
 }
 

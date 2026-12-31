@@ -181,6 +181,111 @@ pub fn encode_pane_key(term: vt.Terminal, ev: vt.KeyEvent) -> std.bytes.Bytes {
     term.encode_key(ev, .Both)
 }
 
+/// Parses a human-readable CLI key specification (e.g. `"Ctrl+C"`, `"C-d"`, `"^c"`, `"Esc"`,
+/// `"Enter"`, `"Shift+Tab"`, `"Ctrl+Enter"`, `"Up"`, `"PgDn"`, `"F5"`, `"Alt+x"`) into a `vt.KeyEvent`.
+pub fn parse_key_spec(raw: str) -> Option<vt.KeyEvent> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+
+    let mods = vt.KeyMods {}
+    let rest = s.clone()
+
+    // Caret shorthand: "^c" -> Ctrl+c
+    if rest.starts_with("^") && rest.len() == 2u64 {
+        mods.ctrl = true
+        rest = rest[1u64..2u64].clone()
+    } else {
+        let prefixes: [(str, u8); 11] = [
+            ("ctrl+", 1u8), ("ctrl-", 1u8), ("c-", 1u8),
+            ("alt+", 2u8), ("alt-", 2u8), ("m-", 2u8),
+            ("shift+", 3u8), ("shift-", 3u8), ("s-", 3u8),
+            ("super+", 4u8), ("super-", 4u8),
+        ]
+        while true {
+            let lower = std.text.ascii_lower_str(rest)
+            let peeled = for (pfx, tag) in prefixes {
+                if lower.starts_with(pfx) && rest.len() > pfx.len() {
+                    if tag == 1u8 { mods.ctrl = true }
+                    else if tag == 2u8 { mods.alt = true }
+                    else if tag == 3u8 { mods.shift = true }
+                    else { mods.super_key = true }
+                    rest = rest[pfx.len()..rest.len()].clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !peeled { break }
+        }
+    }
+
+    if rest.is_empty() { return .None }
+    let key_lower = std.text.ascii_lower_str(rest)
+
+    let special: Option<vt.Key> = match key_lower {
+        "enter" | "return" | "cr" => .Some(.Enter)
+        "tab" => .Some(.Tab)
+        "btab" | "backtab" => { mods.shift = true; .Some(.Tab) }
+        "esc" | "escape" => .Some(.Escape)
+        "bs" | "bspace" | "backspace" => .Some(.Backspace)
+        "del" | "delete" | "dc" => .Some(.Delete)
+        "ins" | "insert" | "ic" => .Some(.Insert)
+        "up" => .Some(.Up)
+        "down" => .Some(.Down)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "home" => .Some(.Home)
+        "end" => .Some(.End)
+        "pgup" | "pageup" | "page_up" | "ppage" => .Some(.PageUp)
+        "pgdn" | "pagedown" | "page_down" | "npage" => .Some(.PageDown)
+        _ => {
+            if key_lower.starts_with("f") && key_lower.len() >= 2u64 && key_lower.len() <= 3u64 {
+                let num_opt: Option<u64> = try std.num.parse_u64(key_lower[1u64..key_lower.len()])
+                if num_opt is .Some(n) && n >= 1u64 && n <= 35u64 { .Some(.F(n.to_u8())) } else { .None }
+            } else {
+                .None
+            }
+        }
+    }
+
+    if special is .Some(sk) {
+        return .Some(vt.KeyEvent { key: sk, mods, action: .Press, text: "", shifted_key: .None, base_layout_key: .None })
+    }
+
+    // Single UTF-8 scalar character (including named "space")
+    if key_lower == "space" { rest = " " }
+    let dec = std.text.decode_char(rest, 0u64)
+    if dec.len == 0u64 || dec.len != rest.len() { return .None }
+    let cp = dec.c
+    let base_cp: u32 = if (mods.ctrl || mods.alt || mods.super_key) && cp >= 65u32 && cp <= 90u32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+    let shifted: Option<u32> = if mods.shift && base_cp >= 97u32 && base_cp <= 122u32 {
+        .Some(base_cp - 32u32)
+    } else {
+        .None
+    }
+    let txt = if !mods.ctrl && !mods.alt && !mods.super_key && cp >= 32u32 {
+        if mods.shift && cp >= 97u32 && cp <= 122u32 {
+            std.text.from_scalar(cp - 32u32)
+        } else {
+            rest.clone()
+        }
+    } else {
+        ""
+    }
+    .Some(vt.KeyEvent {
+        key: .Char(base_cp),
+        mods,
+        action: .Press,
+        text: txt,
+        shifted_key: shifted,
+        base_layout_key: .None,
+    })
+}
+
 priv fn is_prefix_key(prefix_key: u8, code: u32, mods: u8) -> bool {
     let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
     let has_alt = (mods & terminal.MOD_ALT) != 0u8

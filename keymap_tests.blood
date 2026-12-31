@@ -207,3 +207,30 @@ test "Kitty standalone modifier/lock presses preserve prefix mode and shifted lo
     assert r.handle_event(km_key(118u32, terminal.MOD_SHIFT), empty) == .CopyToggleSelect { line_mode: true }
     assert r.handle_event(km_key(103u32, terminal.MOD_SHIFT), empty) == .ScrollPane { mode: "bottom", delta: 0i64 }
 }
+
+test "parse_key_spec encodes CLI key specs" {
+    let t = vt.Terminal.new(20u64, 80u64)
+
+    let .Some(ev_cc) = parse_key_spec("Ctrl+C") else { assert false; return }
+    assert (encode_pane_key(t, ev_cc).to_str() ?? "") == "\x03"
+
+    let .Some(ev_cd) = parse_key_spec("C-d") else { assert false; return }
+    assert (encode_pane_key(t, ev_cd).to_str() ?? "") == "\x04"
+
+    let .Some(ev_caret) = parse_key_spec("^z") else { assert false; return }
+    assert (encode_pane_key(t, ev_caret).to_str() ?? "") == "\x1a"
+
+    let .Some(ev_esc) = parse_key_spec("Esc") else { assert false; return }
+    assert (encode_pane_key(t, ev_esc).to_str() ?? "") == "\x1b"
+
+    let .Some(ev_ce) = parse_key_spec("Ctrl+Enter") else { assert false; return }
+    assert (encode_pane_key(t, ev_ce).to_str() ?? "") == "\n"
+
+    let .Some(ev_up) = parse_key_spec("Up") else { assert false; return }
+    assert (encode_pane_key(t, ev_up).to_str() ?? "") == "\x1b[A"
+
+    let .Some(ev_bt) = parse_key_spec("Shift+Tab") else { assert false; return }
+    assert (encode_pane_key(t, ev_bt).to_str() ?? "") == "\x1b[Z"
+
+    assert parse_key_spec("not-a-real-key") is .None
+}
