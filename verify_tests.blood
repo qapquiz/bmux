@@ -725,6 +725,7 @@ priv struct KeyModeAbs {
     pub selecting: bool,
     pub search: bool,
     pub rename: bool,
+    pub triage: bool,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -732,6 +733,7 @@ priv enum KeyAct {
     PrefixKey,
     EnterCopy,
     OpenRename,
+    OpenTriage,
     OpenSearch,
     VisualChar,
     VisualLineShifted,
@@ -741,16 +743,21 @@ priv enum KeyAct {
     Escape,
     Enter,
     CharA,
+    Paste,
     KittyShift,
     KittyCtrl,
     KittyCapsLock,
 }
 
 priv fn key_act_event(a: KeyAct) -> terminal.Event {
+    if a == .Paste {
+        return terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 2u32 } }
+    }
     let (code, mods): (u32, u8) = match a {
         .PrefixKey => (98u32, terminal.MOD_CTRL)
         .EnterCopy => (91u32, 0u8)
         .OpenRename => (44u32, 0u8)
+        .OpenTriage => (97u32, terminal.MOD_SHIFT)
         .OpenSearch => (47u32, 0u8)
         .VisualChar => (118u32, 0u8)
         .VisualLineShifted => (118u32, terminal.MOD_SHIFT)
@@ -760,6 +767,7 @@ priv fn key_act_event(a: KeyAct) -> terminal.Event {
         .Escape => (terminal.KEY_ESCAPE, 0u8)
         .Enter => (terminal.KEY_ENTER, 0u8)
         .CharA => (97u32, 0u8)
+        .Paste => (0u32, 0u8)
         .KittyShift => (57441u32, terminal.MOD_SHIFT)
         .KittyCtrl => (57442u32, terminal.MOD_CTRL)
         .KittyCapsLock => (57358u32, 0u8)
@@ -774,6 +782,7 @@ priv fn key_mode_of(r: KeyRouter) -> KeyModeAbs {
         selecting: r.copy_selecting,
         search: r.search_active,
         rename: r.rename_active,
+        triage: r.triage_active,
     }
 }
 
@@ -784,6 +793,7 @@ priv fn router_from_abs(s: KeyModeAbs) -> KeyRouter {
     r.copy_selecting = s.selecting
     r.search_active = s.search
     r.rename_active = s.rename
+    r.triage_active = s.triage
     r
 }
 
@@ -796,6 +806,7 @@ impl verify.Named<KeyAct> for KeyRouterSpec {
             .PrefixKey => "ctrl_b"
             .EnterCopy => "bracket"
             .OpenRename => "comma"
+            .OpenTriage => "shift_a"
             .OpenSearch => "slash"
             .VisualChar => "v"
             .VisualLineShifted => "shift_v"
@@ -805,6 +816,7 @@ impl verify.Named<KeyAct> for KeyRouterSpec {
             .Escape => "esc"
             .Enter => "enter"
             .CharA => "a"
+            .Paste => "paste"
             .KittyShift => "kitty_shift"
             .KittyCtrl => "kitty_ctrl"
             .KittyCapsLock => "kitty_capslock"
@@ -814,13 +826,14 @@ impl verify.Named<KeyAct> for KeyRouterSpec {
 
 impl verify.Model<KeyModeAbs, KeyAct> for KeyRouterSpec {
     fn init(_m: Self, mut out: Vec<KeyModeAbs>) {
-        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: false })
+        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: false, triage: false })
     }
 
     fn actions(_m: Self, _s: KeyModeAbs, mut out: Vec<KeyAct>) {
         out.push(.PrefixKey)
         out.push(.EnterCopy)
         out.push(.OpenRename)
+        out.push(.OpenTriage)
         out.push(.OpenSearch)
         out.push(.VisualChar)
         out.push(.VisualLineShifted)
@@ -830,6 +843,7 @@ impl verify.Model<KeyModeAbs, KeyAct> for KeyRouterSpec {
         out.push(.Escape)
         out.push(.Enter)
         out.push(.CharA)
+        out.push(.Paste)
         out.push(.KittyShift)
         out.push(.KittyCtrl)
         out.push(.KittyCapsLock)
@@ -837,12 +851,14 @@ impl verify.Model<KeyModeAbs, KeyAct> for KeyRouterSpec {
 
     fn step(_m: Self, s: KeyModeAbs, a: KeyAct) -> Option<KeyModeAbs> {
         let r = router_from_abs(s)
-        let empty: [u8] = []
-        let _ = r.handle_event(key_act_event(a), empty)
+        let _ = r.handle_event(key_act_event(a), b"hi")
         .Some(key_mode_of(r))
     }
 
     fn check(_m: Self, s: KeyModeAbs, mut broken: Vec<verify.FailureId>) {
+        if s.triage && (s.prefix || s.copy || s.rename || s.search || s.selecting) {
+            broken.push(verify.FailureId.invariant("keymap", .Custom("triage_mode_overlap")))
+        }
         if s.rename && (s.copy || s.prefix) {
             broken.push(verify.FailureId.invariant("keymap", .Custom("rename_mode_overlap")))
         }
@@ -860,6 +876,8 @@ impl verify.Model<KeyModeAbs, KeyAct> for KeyRouterSpec {
 
 priv struct KeyRouterSut {
     pub router: KeyRouter,
+    pub buggy_kitty_shift: bool = false,
+    pub buggy_triage_paste: bool = false,
 }
 
 impl verify.Sut<KeyModeAbs, KeyAct> for KeyRouterSut {
@@ -868,16 +886,45 @@ impl verify.Sut<KeyModeAbs, KeyAct> for KeyRouterSut {
     }
     fn apply(mut sut: Self, a: KeyAct) fails { verify.Refused } {
         let prev = key_mode_of(sut.router)
-        let empty: [u8] = []
-        let cmd = sut.router.handle_event(key_act_event(a), empty)
+        if sut.buggy_kitty_shift && prev.prefix && a == .KittyShift {
+            // Planted bug: standalone Shift press clears prefix_active (as before the fix).
+            sut.router.prefix_active = false
+            return
+        }
+        let cmd = if sut.buggy_triage_paste && prev.triage && a == .Paste {
+            // Planted bug: leaks paste into background PTY while triage overlay is open.
+            KeyCommand.ForwardPaste("hi")
+        } else {
+            sut.router.handle_event(key_act_event(a), b"hi")
+        }
         // Standalone Kitty modifier/lock keys must be pure no-ops in every reachable state.
         if (a == .KittyShift || a == .KittyCtrl || a == .KittyCapsLock)
             && (cmd != .Noop || key_mode_of(sut.router) != prev)
         {
             fail verify.Refused {}
         }
-        // In prefix mode, shifted lowercase `t` must always trigger CycleTheme.
+        // Modal isolation: paste must never leak to background PTY during copy/triage/rename overlays.
+        if a == .Paste {
+            let in_modal = prev.copy || prev.triage || prev.rename
+            if in_modal && cmd != .Noop {
+                fail verify.Refused {}
+            }
+            if !in_modal && cmd != .ForwardPaste("hi") {
+                fail verify.Refused {}
+            }
+        }
+        // In prefix mode, shifted lowercase `t` / `a` must trigger CycleTheme / OpenTriage.
         if prev.prefix && a == .CycleThemeShifted && cmd != .CycleTheme {
+            fail verify.Refused {}
+        }
+        if prev.prefix && a == .OpenTriage && cmd != .OpenTriage {
+            fail verify.Refused {}
+        }
+        // In triage overlay, `a` acknowledges and `Enter` selects.
+        if prev.triage && a == .CharA && cmd != .TriageAck {
+            fail verify.Refused {}
+        }
+        if prev.triage && a == .Enter && cmd != .TriageSelect {
             fail verify.Refused {}
         }
     }
@@ -905,29 +952,29 @@ impl verify.Named<KeyEscapeAct> for KeyEscapeSpec {
 
 impl verify.Model<KeyModeAbs, KeyEscapeAct> for KeyEscapeSpec {
     fn init(_m: Self, mut out: Vec<KeyModeAbs>) {
-        // Seed all 6 reachable modal states (normal, prefix, rename, copy, copy+sel, copy+search, copy+sel+search).
-        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: false })
-        out.push(KeyModeAbs { prefix: true, copy: false, selecting: false, search: false, rename: false })
-        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: true })
-        out.push(KeyModeAbs { prefix: false, copy: true, selecting: false, search: false, rename: false })
-        out.push(KeyModeAbs { prefix: false, copy: true, selecting: true, search: false, rename: false })
-        out.push(KeyModeAbs { prefix: false, copy: true, selecting: false, search: true, rename: false })
-        out.push(KeyModeAbs { prefix: false, copy: true, selecting: true, search: true, rename: false })
+        // Seed all 8 reachable modal states (normal, prefix, rename, triage, copy, copy+sel, copy+search, copy+sel+search).
+        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: false, triage: false })
+        out.push(KeyModeAbs { prefix: true, copy: false, selecting: false, search: false, rename: false, triage: false })
+        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: true, triage: false })
+        out.push(KeyModeAbs { prefix: false, copy: false, selecting: false, search: false, rename: false, triage: true })
+        out.push(KeyModeAbs { prefix: false, copy: true, selecting: false, search: false, rename: false, triage: false })
+        out.push(KeyModeAbs { prefix: false, copy: true, selecting: true, search: false, rename: false, triage: false })
+        out.push(KeyModeAbs { prefix: false, copy: true, selecting: false, search: true, rename: false, triage: false })
+        out.push(KeyModeAbs { prefix: false, copy: true, selecting: true, search: true, rename: false, triage: false })
     }
     fn actions(_m: Self, _s: KeyModeAbs, mut out: Vec<KeyEscapeAct>) {
         out.push(.Esc)
     }
     fn step(_m: Self, s: KeyModeAbs, _a: KeyEscapeAct) -> Option<KeyModeAbs> {
         let r = router_from_abs(s)
-        let empty: [u8] = []
-        let _ = r.handle_event(key_act_event(.Escape), empty)
+        let _ = r.handle_event(key_act_event(.Escape), b"")
         .Some(key_mode_of(r))
     }
 }
 
 impl verify.Temporal<KeyModeAbs, KeyEscapeAct, KeyEscapePred, KeyEscapeLaw> for KeyEscapeSpec {
     fn holds(_m: Self, _p: KeyEscapePred, s: KeyModeAbs) -> bool {
-        !s.prefix && !s.copy && !s.selecting && !s.search && !s.rename
+        !s.prefix && !s.copy && !s.selecting && !s.search && !s.rename && !s.triage
     }
     fn properties(_m: Self, mut props: Vec<verify.Property<KeyEscapePred>>, mut _fair: Vec<verify.Fairness<KeyEscapeLaw>>) {
         props.push(.Eventually { pred: .Normal })
@@ -1592,7 +1639,276 @@ test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, 
 }
 
 // ============================================================================
-// 8. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
+// 8. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
+// ============================================================================
+
+test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "rows_fit_height")
+    rt.expect(.Always, "scroll_bounds_accurate")
+    rt.expect(.Always, "active_pane_visible_after_autoscroll")
+    rt.expect(.Always, "mouse_hit_matches_sidebar_row")
+    rt.expect(.Sometimes, "sidebar_has_overflow_below")
+    rt.expect(.Sometimes, "sidebar_has_overflow_above")
+    rt.expect(.Sometimes, "autoscroll_moved_down")
+    rt.expect(.Sometimes, "autoscroll_moved_up")
+    rt.expect(.Reachable, "hit_workspace_row")
+    rt.expect(.Reachable, "hit_pane_title_row")
+    rt.expect(.Reachable, "hit_pane_msg_row")
+    rt.expect(.Reachable, "hit_pane_progress_row")
+
+    let proof = verify.simulate_with(
+        "bmux.sidebar.sim",
+        verify.CampaignOptions { seed: 4201u64, trials: 160u64, max_steps: 1u64, name: "bmux.sidebar.sim" },
+        mut rt,
+        { mut t: std.Tape, mut tr: verify.ReachTracker =>
+            let n_ws = t.uint_span(1u64, 3u64)
+            let workspaces: Vec<WorkspaceView> = []
+            let panes: Vec<PaneView> = []
+            let next_pid: u64 = 1u64
+            let empty_tracker = StatusTracker.new()
+            for wi in 0u64..n_ws {
+                let ws_id = wi + 1u64
+                let n_p = t.uint_span(1u64, 4u64)
+                let pids: Vec<u64> = []
+                for _ in 0u64..n_p {
+                    let pid = next_pid
+                    next_pid += 1u64
+                    pids.push(pid)
+                    let sum = empty_tracker.summarize_pane(pid)
+                    if t.bool() { sum.msg = "running tests" }
+                    if t.bool() { sum.progress = .Some(t.uint_span(0u64, 120u64).to_u8()) }
+                    panes.push(PaneView {
+                        id: pid,
+                        workspace_id: ws_id,
+                        title: "p$pid",
+                        command: "sh",
+                        cwd: "/",
+                        alive: true,
+                        exit_code: .None,
+                        rows: 24u64,
+                        cols: 80u64,
+                        status: sum,
+                    })
+                }
+                workspaces.push(WorkspaceView {
+                    id: ws_id,
+                    name: "ws$ws_id",
+                    active_pane: .Some(pids[0]),
+                    pane_ids: move pids,
+                })
+            }
+
+            let active_idx = t.pick(panes.len())
+            let active_pid = panes[active_idx].id
+            let active_ws = panes[active_idx].workspace_id
+            let term_rows = t.uint_span(3u64, 18u64).to_u16()
+            let main_h = (term_rows - 1u16).to_u64()
+            let frame = RenderFrame {
+                seq: 1u64,
+                cols: 100u16,
+                rows: term_rows,
+                sidebar_visible: true,
+                sidebar_width: 26u16,
+                session: SessionSnapshot {
+                    session_name: "sim",
+                    pid: 1u32,
+                    active_ws: .Some(active_ws),
+                    active_pane: .Some(active_pid),
+                    attention_pane: .None,
+                    outer_osc7501: "",
+                    workspaces,
+                    panes,
+                },
+                dividers: [],
+                panes: [],
+            }
+
+            let max_sc = sidebar_max_scroll(frame, main_h)
+            let _ = tr.maximize("sidebar_max_scroll", max_sc.to_i64())
+            let raw_scroll = t.uint_span(0u64, max_sc + 4u64)
+            let (rows, has_above, has_below) = build_sidebar_rows_scrolled(frame, main_h, raw_scroll)
+            let _ = tr.always("rows_fit_height", rows.len() <= main_h)
+            let eff_sc = std.num.min(raw_scroll, max_sc)
+            let bounds_ok = if main_h <= 2u64 {
+                !has_above && has_below
+            } else {
+                has_above == (eff_sc > 0u64) && has_below == (eff_sc < max_sc)
+            }
+            let _ = tr.always("scroll_bounds_accurate", bounds_ok)
+            let _ = tr.sometimes("sidebar_has_overflow_below", has_below)
+            let _ = tr.sometimes("sidebar_has_overflow_above", has_above)
+
+            // Auto-scroll must make the active pane's title row visible whenever main_h >= 3.
+            let adj_sc = sidebar_scroll_for_active(frame, main_h, raw_scroll)
+            let _ = tr.sometimes("autoscroll_moved_down", adj_sc > eff_sc)
+            let _ = tr.sometimes("autoscroll_moved_up", adj_sc < eff_sc)
+            let (adj_rows, _, _) = build_sidebar_rows_scrolled(frame, main_h, adj_sc)
+            let active_visible = for r in adj_rows {
+                if r is .PaneTitle(pi) && frame.session.panes[pi].id == active_pid { break true }
+            } else {
+                false
+            }
+            if main_h >= 3u64 {
+                let _ = tr.always("active_pane_visible_after_autoscroll", active_visible)
+            }
+
+            // Clicking every rendered row in MouseRouter must agree 100% with build_sidebar_rows_scrolled.
+            let mr = MouseRouter.new()
+            for r in 0u64..main_h {
+                let act = mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 4u32, r.to_u32(), 0u8, false, 1_000_000_000u64, raw_scroll)
+                let expected: MouseAction = if r < rows.len() {
+                    match rows[r] {
+                        .Workspace(wi) => {
+                            tr.reachable("hit_workspace_row")
+                            .FocusWorkspace(frame.session.workspaces[wi].id)
+                        }
+                        .PaneTitle(pi) => {
+                            tr.reachable("hit_pane_title_row")
+                            .FocusPane(frame.session.panes[pi].id)
+                        }
+                        .PaneMsg(pi) => {
+                            tr.reachable("hit_pane_msg_row")
+                            .FocusPane(frame.session.panes[pi].id)
+                        }
+                        .PaneProgress(pi, _) => {
+                            tr.reachable("hit_pane_progress_row")
+                            .FocusPane(frame.session.panes[pi].id)
+                        }
+                        _ => .Noop
+                    }
+                } else {
+                    .Noop
+                }
+                let _ = tr.always("mouse_hit_matches_sidebar_row", act == expected)
+            }
+            verify.Check.Pass
+        },
+    )
+    proof.assert_ok()
+    rt.assert_all()
+}
+
+// ============================================================================
+// 9. Differential & Property Verification (verify.compare + verify.property)
+// ============================================================================
+
+@derive(Eq, Show)
+priv struct KeyPairInput {
+    pub canonical: str,
+    pub alias: str,
+}
+
+test "verify: parse_key_spec canonical and alias forms match differentially (verify.compare) and never trap" {
+    verify.compare<KeyPairInput, Option<vt.KeyEvent>>(
+        verify.TrialOptions { seed: 5101u64, trials: 160u64, name: "bmux.parse_key.compare" },
+        { mut t: std.Tape =>
+            let kind = t.pick(5u64)
+            if kind == 0u64 {
+                // Caret shorthand "^x" == "Ctrl+x" == "C-X"
+                let ch_idx = t.uint_span(97u64, 122u64).to_u32()
+                let lo = std.text.from_scalar(ch_idx)
+                let hi = std.text.from_scalar(ch_idx - 32u32)
+                let alias = if t.bool() { "^$lo" } else { "  C-$hi  " }
+                KeyPairInput { canonical: "Ctrl+$lo", alias }
+            } else if kind == 1u64 {
+                // Backtab alias "btab" / "backtab" == "Shift+Tab"
+                KeyPairInput { canonical: "Shift+Tab", alias: if t.bool() { "btab" } else { "backtab" } }
+            } else if kind == 2u64 {
+                // Multi-modifier alias "C-M-S-x" == "Ctrl+Alt+Shift+x" (and swapped modifier order!)
+                let ch = std.text.from_scalar(t.uint_span(97u64, 122u64).to_u32())
+                let alias = if t.bool() { "C-M-S-$ch" } else { "Shift-Alt-Ctrl-$ch" }
+                KeyPairInput { canonical: "Ctrl+Alt+Shift+$ch", alias }
+            } else if kind == 3u64 {
+                // Named special key aliases
+                let pairs: [(str, str); 6] = [
+                    ("Enter", "cr"),
+                    ("Escape", "esc"),
+                    ("Backspace", "bspace"),
+                    ("PageUp", "ppage"),
+                    ("PageDown", "npage"),
+                    ("Delete", "dc"),
+                ]
+                let (c, a) = pairs[t.pick(6u64)]
+                if t.bool() {
+                    KeyPairInput { canonical: "Ctrl+$c", alias: "C-$a" }
+                } else {
+                    KeyPairInput { canonical: c.clone(), alias: a.clone() }
+                }
+            } else {
+                // Function keys F1..F35 case-insensitivity
+                let fnum = t.uint_span(1u64, 35u64)
+                KeyPairInput { canonical: "F$fnum", alias: "  f$fnum " }
+            }
+        },
+        { inp: KeyPairInput => parse_key_spec(inp.canonical) },
+        { inp: KeyPairInput => parse_key_spec(inp.alias) },
+    )
+
+    // Fuzz: arbitrary ASCII/UTF-8 never traps in parse_key_spec or encode_pane_key.
+    verify.property(verify.TrialOptions { seed: 5102u64, trials: 160u64, name: "bmux.parse_key.fuzz" }) { mut t =>
+        let raw = if t.bool() { t.ascii(16u64) } else { t.utf8(12u64) }
+        if parse_key_spec(raw) is .Some(ev) {
+            let term = vt.Terminal.new(80u64, 24u64)
+            let _ = encode_pane_key(term, ev)
+        }
+        true
+    }
+}
+
+priv fn collect_wire_split_ids(n: WireLayoutNode, mut out: Vec<(u64, u16)>) {
+    match n {
+        .Leaf { .. } => ()
+        .Split { node_id, ratio_permille, first, second, .. } => {
+            out.push((node_id, ratio_permille))
+            collect_wire_split_ids(first, mut out)
+            collect_wire_split_ids(second, mut out)
+        }
+    }
+}
+
+test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped ratios and disjoint area coverage" {
+    verify.property(verify.TrialOptions { seed: 5301u64, trials: 120u64, name: "bmux.layout.ratio" }) { mut t =>
+        let tree = LayoutTree.single(1u64)
+        let n_splits = t.uint_span(1u64, 5u64)
+        for pid in 2u64..=(n_splits + 1u64) {
+            let leaves = tree.pane_ids()
+            let target = leaves[t.pick(leaves.len())]
+            let axis: SplitAxis = if t.bool() { .Horizontal } else { .Vertical }
+            if !tree.split(target, pid, axis) { return false }
+        }
+        let .Some(wire) = tree.to_wire() else { return false }
+        let splits: Vec<(u64, u16)> = []
+        collect_wire_split_ids(wire, mut splits)
+        if splits.len() != n_splits { return false }
+
+        for (nid, _) in splits {
+            let raw_ratio = t.uint_span(0u64, 1500u64).to_u16()
+            if !tree.set_split_ratio(nid, raw_ratio) { return false }
+        }
+
+        // Verify all ratios are clamped to 100..=900 and area coverage stays exact & disjoint.
+        let .Some(wire2) = tree.to_wire() else { return false }
+        let splits2: Vec<(u64, u16)> = []
+        collect_wire_split_ids(wire2, mut splits2)
+        for (_, ratio) in splits2 {
+            if ratio < 100u16 || ratio > 900u16 { return false }
+        }
+
+        let area = Rect.new(0u16, 0u16, t.uint_span(20u64, 160u64).to_u16(), t.uint_span(11u64, 60u64).to_u16())
+        let ws = WorkspaceMeta {
+            id: 1u64,
+            name: "r",
+            active_pane: .Some(1u64),
+            zoomed_pane: .None,
+            layout: move tree,
+        }
+        check_layout_geometry(ws, area)
+    }
+}
+
+// ============================================================================
+// 10. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
 // ============================================================================
 
 /// Mutant of `SessionSpec` that forgets to clear `zoomed_pane` when closing a sibling leaves 1 pane.
@@ -1644,26 +1960,7 @@ impl verify.Temporal<u8, AttnAct, AttnPred, AttnLaw> for StarvingAttnSpec {
     }
 }
 
-/// Mutant SUT simulating the old Kitty Shift bug (standalone Shift cancels `prefix_active`).
-priv struct BuggyKittyShiftSut {
-    pub router: KeyRouter,
-}
-
-impl verify.Sut<KeyModeAbs, KeyAct> for BuggyKittyShiftSut {
-    fn reset(mut sut: Self) { sut.router = KeyRouter.with_prefix(98u8) }
-    fn apply(mut sut: Self, a: KeyAct) fails { verify.Refused } {
-        if sut.router.prefix_active && a == .KittyShift {
-            // Planted bug: standalone Shift press clears prefix_active (as before the fix).
-            sut.router.prefix_active = false
-            return
-        }
-        let empty: [u8] = []
-        let _ = sut.router.handle_event(key_act_event(a), empty)
-    }
-    fn observe(sut: Self) -> KeyModeAbs { key_mode_of(sut.router) }
-}
-
-test "verify: fail-first mutation gates prove zoom, liveness, and Kitty specs catch planted bugs" {
+test "verify: fail-first mutation gates prove zoom, liveness, Kitty, and paste specs catch planted bugs" {
     let m1 = verify.spec<BuggySessionZoomSpec, SessionAbs, SessionAct>(BuggySessionZoomSpec {})
     let e1 = m1.try_explore(verify.ExploreOptions { name: "mutant.zoom" })
 
@@ -1673,12 +1970,16 @@ test "verify: fail-first mutation gates prove zoom, liveness, and Kitty specs ca
 
     let m3 = verify.spec<KeyRouterSpec, KeyModeAbs, KeyAct>(KeyRouterSpec {})
     let e3 = m3.try_explore(verify.ExploreOptions { name: "mutant.kitty" })
-    let bad_sut = BuggyKittyShiftSut { router: KeyRouter.with_prefix(98u8) }
-    let c3 = m3.try_conform(e3.space, mut bad_sut, verify.ConformOptions { name: "mutant.kitty.conform" })
+    let bad_kitty = KeyRouterSut { router: KeyRouter.with_prefix(98u8), buggy_kitty_shift: true }
+    let c3 = m3.try_conform(e3.space, mut bad_kitty, verify.ConformOptions { name: "mutant.kitty.conform" })
+
+    let bad_paste = KeyRouterSut { router: KeyRouter.with_prefix(98u8), buggy_triage_paste: true }
+    let c4 = m3.try_conform(e3.space, mut bad_paste, verify.ConformOptions { name: "mutant.paste.conform" })
 
     verify.assert_all_break([
         verify.breaks("stale_zoom_on_single_pane", e1.verdict, verify.BreakOptions { kind: .Some(.Custom("invalid_ws1_zoom")) }),
         verify.breaks("attention_rotation_starvation", l2, verify.BreakOptions { kind: .Some(.Liveness) }),
         verify.breaks("kitty_shift_cancels_prefix", c3, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("paste_leaks_in_triage", c4, verify.BreakOptions { kind: .Some(.ConformRefused) }),
     ])
 }

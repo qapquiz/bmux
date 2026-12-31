@@ -256,6 +256,9 @@ pub fn build_sidebar_rows_scrolled(frame: RenderFrame, main_h: u64, scroll: u64)
 
     let body = build_sidebar_body_rows(frame)
     let body_cap = main_h - 2u64
+    if body_cap == 0u64 {
+        return (rows, false, !body.is_empty())
+    }
     let max_sc = if body.len() > body_cap { body.len() - body_cap } else { 0u64 }
     let eff_sc = std.num.min(scroll, max_sc)
     let end = std.num.min(eff_sc + body_cap, body.len())

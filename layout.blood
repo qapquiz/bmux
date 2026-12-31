@@ -291,12 +291,33 @@ pub fn LayoutTree.to_wire(t: LayoutTree) -> Option<WireLayoutNode> {
     layout_node_to_wire(t, r)
 }
 
-priv fn split_span(total: u16, ratio_permille: u16) -> (u16, u16, bool) {
+priv fn LayoutTree.min_span(t: LayoutTree, idx: u64, axis: SplitAxis) -> u16 {
+    match t.nodes[idx] {
+        .Split { axis: sp_axis, first, second, .. } => {
+            let m1 = t.min_span(first, axis)
+            let m2 = t.min_span(second, axis)
+            if sp_axis == axis {
+                m1.saturating_add(1u16).saturating_add(m2)
+            } else {
+                std.num.max(m1, m2)
+            }
+        }
+        _ => 1u16
+    }
+}
+
+priv fn split_span_min(total: u16, ratio_permille: u16, min1: u16, min2: u16) -> (u16, u16, bool) {
     if total <= 1u16 { return (total, 0u16, false) }
     if total == 2u16 { return (1u16, 1u16, false) }
     let avail: u64 = (total - 1u16).to_u64()
     let raw_first: u64 = (avail * ratio_permille.to_u64()) / 1000u64
-    let first: u64 = std.num.clamp(raw_first, 1u64, avail - 1u64)
+    let lo = min1.to_u64()
+    let hi_need = min2.to_u64()
+    let first: u64 = if lo + hi_need <= avail {
+        std.num.clamp(raw_first, lo, avail - hi_need)
+    } else {
+        std.num.clamp(raw_first, 1u64, avail - 1u64)
+    }
     (first.to_u16(), (avail - first).to_u16(), true)
 }
 
@@ -313,7 +334,9 @@ pub fn LayoutTree.compute(t: LayoutTree, area: Rect) -> LayoutResult {
             .Leaf { pane_id } => panes.push(PanePlacement { pane_id, rect })
             .Split { axis, ratio_permille, first, second } => {
                 let horiz = axis == .Horizontal
-                let (s1, s2, has_div) = split_span(if horiz { rect.w } else { rect.h }, ratio_permille)
+                let min1 = t.min_span(first, axis)
+                let min2 = t.min_span(second, axis)
+                let (s1, s2, has_div) = split_span_min(if horiz { rect.w } else { rect.h }, ratio_permille, min1, min2)
                 let gap: u16 = if has_div { 1u16 } else { 0u16 }
                 if has_div {
                     dividers.push(if horiz {

@@ -348,7 +348,7 @@ priv fn KeyRouter.reset_copy(mut r: KeyRouter, active: bool) {
 pub fn KeyRouter.handle_event(mut r: KeyRouter, ev: terminal.Event, rx_bytes: [u8]) -> KeyCommand {
     match ev {
         .Paste { span } => {
-            if r.copy_mode { return .Noop }
+            if r.copy_mode || r.triage_active || r.rename_active { return .Noop }
             r.prefix_active = false
             let start = std.num.min(span.off.to_u64(), rx_bytes.len())
             let take = std.num.min(span.len.to_u64(), rx_bytes.len() - start)
