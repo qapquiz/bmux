@@ -117,8 +117,11 @@ pub fn FrameCoalescer.on_emitted(mut f: FrameCoalescer, now_ns: u64) {
 
 /// Returns the `epoll_wait` timeout (ms) needed to flush a deferred PTY-burst frame on time.
 pub fn FrameCoalescer.next_wait_ms(f: FrameCoalescer, now_ns: u64, out_buf_len: u64, default_ms: i32) -> i32 {
-    if !f.dirty || f.urgent || out_buf_len > 0u64 || f.last_sent_ns == 0u64 {
+    if !f.dirty || out_buf_len > 0u64 {
         return default_ms
+    }
+    if f.urgent || f.last_sent_ns == 0u64 {
+        return 0i32
     }
     let due = f.last_sent_ns + FRAME_COALESCE_NS
     if now_ns >= due { return 0i32 }

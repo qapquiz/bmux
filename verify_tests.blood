@@ -1639,7 +1639,227 @@ test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, 
 }
 
 // ============================================================================
-// 8. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
+// 8. FrameCoalescer Backpressure, Pacing & Wakeup Liveness (explore + conform + liveness)
+// ============================================================================
+
+/// Abstract state of `FrameCoalescer` paired with socket write-buffer occupancy (`in_flight`).
+/// `elapsed_ms`: 255 = never emitted (`last_sent_ns == 0`), else clamped in `0..=16`.
+@derive(Copy, Eq, Hash, Show)
+priv struct PacerAbs {
+    pub dirty: bool,
+    pub urgent: bool,
+    pub in_flight: bool,
+    pub elapsed_ms: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PacerAct {
+    MarkPtyDirty,
+    MarkUrgent,
+    Tick5ms,
+    FlushOutBuf,
+    TryEmit,
+}
+
+priv fn pacer_can_emit(s: PacerAbs) -> bool {
+    if !s.dirty || s.in_flight { return false }
+    s.urgent || s.elapsed_ms == 255u8 || s.elapsed_ms >= 16u8
+}
+
+@derive(Copy)
+priv struct PacerSpec {
+    pub allow_dirty: bool = true,
+}
+
+impl verify.Named<PacerAct> for PacerSpec {
+    fn action_name(_m: Self, a: PacerAct) -> str {
+        match a {
+            .MarkPtyDirty => "mark_pty_dirty"
+            .MarkUrgent => "mark_urgent"
+            .Tick5ms => "tick_5ms"
+            .FlushOutBuf => "flush_out_buf"
+            .TryEmit => "try_emit"
+        }
+    }
+}
+
+impl verify.Model<PacerAbs, PacerAct> for PacerSpec {
+    fn init(m: Self, mut out: Vec<PacerAbs>) {
+        if m.allow_dirty {
+            out.push(PacerAbs { dirty: false, urgent: false, in_flight: false, elapsed_ms: 255u8 })
+        } else {
+            // Seed every possible dirty starting configuration for liveness (`dirty ~> clean`).
+            out.push(PacerAbs { dirty: true, urgent: false, in_flight: true, elapsed_ms: 0u8 })
+            out.push(PacerAbs { dirty: true, urgent: true, in_flight: true, elapsed_ms: 5u8 })
+            out.push(PacerAbs { dirty: true, urgent: false, in_flight: false, elapsed_ms: 0u8 })
+            out.push(PacerAbs { dirty: true, urgent: false, in_flight: false, elapsed_ms: 255u8 })
+        }
+    }
+
+    fn actions(m: Self, s: PacerAbs, mut out: Vec<PacerAct>) {
+        if m.allow_dirty {
+            out.push(.MarkPtyDirty)
+            out.push(.MarkUrgent)
+        }
+        out.push(.Tick5ms)
+        if s.in_flight { out.push(.FlushOutBuf) }
+        out.push(.TryEmit)
+    }
+
+    fn step(_m: Self, s: PacerAbs, a: PacerAct) -> Option<PacerAbs> {
+        let next = s
+        match a {
+            .MarkPtyDirty => next.dirty = true
+            .MarkUrgent => {
+                next.dirty = true
+                next.urgent = true
+            }
+            .Tick5ms => {
+                if s.elapsed_ms != 255u8 {
+                    next.elapsed_ms = std.num.min(s.elapsed_ms + 5u8, 16u8)
+                }
+            }
+            .FlushOutBuf => next.in_flight = false
+            .TryEmit => {
+                if pacer_can_emit(s) {
+                    next.dirty = false
+                    next.urgent = false
+                    next.in_flight = true
+                    next.elapsed_ms = 0u8
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: PacerAbs, mut broken: Vec<verify.FailureId>) {
+        if s.urgent && !s.dirty {
+            broken.push(verify.FailureId.invariant("pacer", .Custom("urgent_without_dirty")))
+        }
+        if s.elapsed_ms != 255u8 && s.elapsed_ms > 16u8 {
+            broken.push(verify.FailureId.invariant("pacer", .Custom("elapsed_out_of_range")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PacerPred { Dirty, Clean }
+
+@derive(Copy, Eq, Hash)
+priv enum PacerLaw { Flush, Tick, Emit }
+
+impl verify.Temporal<PacerAbs, PacerAct, PacerPred, PacerLaw> for PacerSpec {
+    fn holds(_m: Self, p: PacerPred, s: PacerAbs) -> bool {
+        match p {
+            .Dirty => s.dirty
+            .Clean => !s.dirty
+        }
+    }
+    fn law(_m: Self, a: PacerAct) -> Option<PacerLaw> {
+        match a {
+            .FlushOutBuf => .Some(.Flush)
+            .Tick5ms => .Some(.Tick)
+            .TryEmit => .Some(.Emit)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, k: PacerLaw) -> u8 {
+        match k {
+            .Flush => 0u8
+            .Tick => 1u8
+            .Emit => 2u8
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PacerPred>>, mut fair: Vec<verify.Fairness<PacerLaw>>) {
+        props.push(.LeadsTo { trigger: .Dirty, response: .Clean })
+        props.push(.AlwaysEventually { pred: .Clean })
+        fair.push(.Weak { law: .Flush })
+        fair.push(.Weak { law: .Tick })
+        fair.push(.Weak { law: .Emit })
+    }
+}
+
+@derive(Copy)
+priv struct PacerSut {
+    pub pacer: FrameCoalescer = FrameCoalescer {},
+    pub now_ns: u64 = 0u64,
+    pub out_buf_len: u64 = 0u64,
+    pub buggy_urgent_sleep: bool = false,
+}
+
+impl verify.Sut<PacerAbs, PacerAct> for PacerSut {
+    fn reset(mut sut: Self) {
+        sut.pacer = FrameCoalescer {}
+        sut.now_ns = 1_000_000_000u64
+        sut.out_buf_len = 0u64
+    }
+
+    fn apply(mut sut: Self, a: PacerAct) fails { verify.Refused } {
+        match a {
+            .MarkPtyDirty => sut.pacer.dirty = true
+            .MarkUrgent => sut.pacer.mark_urgent()
+            .Tick5ms => sut.now_ns += 5_000_000u64
+            .FlushOutBuf => sut.out_buf_len = 0u64
+            .TryEmit => {
+                if sut.pacer.should_emit(sut.now_ns, sut.out_buf_len) {
+                    sut.pacer.on_emitted(sut.now_ns)
+                    sut.out_buf_len = 512u64
+                }
+            }
+        }
+        // Exhaustive wakeup-accuracy invariant on every reachable state:
+        let default_ms: i32 = 25i32
+        let w = if sut.buggy_urgent_sleep && sut.pacer.dirty && sut.out_buf_len == 0u64 && (sut.pacer.urgent || sut.pacer.last_sent_ns == 0u64) {
+            default_ms
+        } else {
+            sut.pacer.next_wait_ms(sut.now_ns, sut.out_buf_len, default_ms)
+        }
+        if w < 0i32 || w > default_ms { fail verify.Refused {} }
+        let ready = sut.pacer.should_emit(sut.now_ns, sut.out_buf_len)
+        // Whenever a frame is ready to emit now, epoll timeout MUST be 0ms (never sleep 25ms!).
+        if ready && w != 0i32 { fail verify.Refused {} }
+        // Whenever deferred purely by 16ms coalescing (dirty, empty out_buf, not ready yet),
+        // waking after `w` ms MUST make should_emit true (zero missed wakeups) and `w-1` ms still false.
+        if !ready && sut.pacer.dirty && sut.out_buf_len == 0u64 {
+            if w < 1i32 || w > 16i32 { fail verify.Refused {} }
+            let wake_ns = sut.now_ns + w.to_u64() * 1_000_000u64
+            if !sut.pacer.should_emit(wake_ns, 0u64) { fail verify.Refused {} }
+            if w > 1i32 && sut.pacer.should_emit(sut.now_ns + (w - 1i32).to_u64() * 1_000_000u64, 0u64) {
+                fail verify.Refused {}
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> PacerAbs {
+        let elapsed: u8 = if sut.pacer.last_sent_ns == 0u64 {
+            255u8
+        } else {
+            let ms = (sut.now_ns - sut.pacer.last_sent_ns) / 1_000_000u64
+            std.num.min(ms, 16u64).to_u8()
+        }
+        PacerAbs {
+            dirty: sut.pacer.dirty,
+            urgent: sut.pacer.urgent,
+            in_flight: sut.out_buf_len > 0u64,
+            elapsed_ms: elapsed,
+        }
+    }
+}
+
+test "verify: FrameCoalescer backpressure, 16ms pacing, wakeup accuracy, and emission liveness" {
+    let sp = verify.spec<PacerSpec, PacerAbs, PacerAct>(PacerSpec {})
+    let g = sp.explore(verify.ExploreOptions { name: "bmux.pacer" })
+    let sut = PacerSut {}
+    sp.conform(g, mut sut, verify.ConformOptions { name: "bmux.pacer.conform" })
+
+    // Under weak fairness of socket drain, clock tick, and emit attempt, every dirty frame drains cleanly.
+    let live_sp = verify.spec<PacerSpec, PacerAbs, PacerAct>(PacerSpec { allow_dirty: false })
+    let live_g = live_sp.explore(verify.ExploreOptions { name: "bmux.pacer.live_space" })
+    live_sp.liveness(live_g, verify.LivenessOptions { name: "bmux.pacer.live" })
+}
+
+// ============================================================================
+// 9. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
 // ============================================================================
 
 test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" {
@@ -1790,7 +2010,7 @@ test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane
 }
 
 // ============================================================================
-// 9. Differential & Property Verification (verify.compare + verify.property)
+// 10. Differential & Property Verification (verify.compare + verify.property)
 // ============================================================================
 
 @derive(Eq, Show)
@@ -1908,7 +2128,7 @@ test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped r
 }
 
 // ============================================================================
-// 10. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
+// 11. Fail-First Mutation Checks (verify.breaks) — prove our invariants catch real bugs
 // ============================================================================
 
 /// Mutant of `SessionSpec` that forgets to clear `zoomed_pane` when closing a sibling leaves 1 pane.
@@ -1960,7 +2180,7 @@ impl verify.Temporal<u8, AttnAct, AttnPred, AttnLaw> for StarvingAttnSpec {
     }
 }
 
-test "verify: fail-first mutation gates prove zoom, liveness, Kitty, and paste specs catch planted bugs" {
+test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, and pacer specs catch planted bugs" {
     let m1 = verify.spec<BuggySessionZoomSpec, SessionAbs, SessionAct>(BuggySessionZoomSpec {})
     let e1 = m1.try_explore(verify.ExploreOptions { name: "mutant.zoom" })
 
@@ -1976,10 +2196,16 @@ test "verify: fail-first mutation gates prove zoom, liveness, Kitty, and paste s
     let bad_paste = KeyRouterSut { router: KeyRouter.with_prefix(98u8), buggy_triage_paste: true }
     let c4 = m3.try_conform(e3.space, mut bad_paste, verify.ConformOptions { name: "mutant.paste.conform" })
 
+    let m5 = verify.spec<PacerSpec, PacerAbs, PacerAct>(PacerSpec {})
+    let e5 = m5.try_explore(verify.ExploreOptions { name: "mutant.pacer" })
+    let bad_pacer = PacerSut { buggy_urgent_sleep: true }
+    let c5 = m5.try_conform(e5.space, mut bad_pacer, verify.ConformOptions { name: "mutant.pacer.conform" })
+
     verify.assert_all_break([
         verify.breaks("stale_zoom_on_single_pane", e1.verdict, verify.BreakOptions { kind: .Some(.Custom("invalid_ws1_zoom")) }),
         verify.breaks("attention_rotation_starvation", l2, verify.BreakOptions { kind: .Some(.Liveness) }),
         verify.breaks("kitty_shift_cancels_prefix", c3, verify.BreakOptions { kind: .Some(.ConformDrift) }),
         verify.breaks("paste_leaks_in_triage", c4, verify.BreakOptions { kind: .Some(.ConformRefused) }),
+        verify.breaks("pacer_sleeps_when_urgent_ready", c5, verify.BreakOptions { kind: .Some(.ConformRefused) }),
     ])
 }
