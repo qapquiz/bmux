@@ -18,23 +18,32 @@
   <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
   <div id="session-chip" class="chip" hidden></div>
   <div class="spacer"></div>
+  <button id="fullscreen-btn" class="tb-btn" title="Toggle fullscreen (F11)">⛶</button>
   <span id="state-pill" class="pill connecting">connecting</span>
 </header>
 <main id="stage">
-  <section id="conn-card">
-    <h1 id="conn-title">Connecting…</h1>
-    <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
-    <pre id="conn-hint" hidden>Start the server with:  bmux web</pre>
-    <button id="reconnect-btn" hidden>Reconnect</button>
+  <aside id="sidebar" hidden></aside>
+  <section id="main">
+    <div id="blocks" hidden></div>
+    <section id="conn-card">
+      <h1 id="conn-title">Connecting…</h1>
+      <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
+      <pre id="conn-hint" hidden>Start the server with:  bmux web</pre>
+      <button id="reconnect-btn" hidden>Reconnect</button>
+    </section>
   </section>
-  <section id="blocks" hidden></section>
 </main>
 <footer id="statusbar">
   <span id="mode-pill" class="pill">NORMAL</span>
-  <span id="status-msg"></span>
+  <span id="status-session" class="chip"></span>
+  <span id="status-counts" class="sb-counts"></span>
+  <span id="status-flash"></span>
   <span class="spacer"></span>
+  <span id="status-hints">^b % split · z zoom · d detach</span>
   <span id="status-right"></span>
 </footer>
+<div id="triage" hidden></div>
+<div id="toast" hidden></div>
 <noscript><p style="padding:16px">bmux web requires JavaScript.</p></noscript>
 <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
 </body>

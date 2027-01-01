@@ -1,16 +1,12 @@
-// bmux web PWA shell — WebSocket client, connection state machine, and the
-// Block seam with the pixel layout walker. Zero-npm ES module served by
-// `bmux web`.
-//
-// P1.2: Connecting/Attached/Disconnected machine, Ping -> Pong.version
-// handshake, Attach { native_layout: true }, SetColorScheme, rAF frame
-// coalescing, Block/BlockMeta/BlockKind.Terminal(TerminalBlock) seam.
-// P1.3: layout_tree pixel walker, DPR-snapped cell metrics, SetPaneSizes
-// emission, and the WireRow canvas renderer (renderer.js).
+// bmux web PWA shell — WebSocket client, connection state machine, Block seam
+// with the pixel layout walker, keyboard/IME/paste input, and the native-feel
+// chrome wiring (sidebar, status bar, triage overlay, dividers, selection,
+// clipboard bridge, live theme sync). Zero-npm ES module served by `bmux web`.
 
-import { applyTheme, systemPrefersDark, activePalette } from './theme.js'
-import { measureCellMetrics, paintPaneFrame, FONT_STACK } from './renderer.js'
+import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
+import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast, paneBadge } from './chrome.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -21,6 +17,11 @@ const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
 let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
 const BLINK_MS = 530
+const SIDEBAR_TICK_MS = 120
+
+// Mouse event kinds + selection kinds (wire constants).
+const MOUSE = { PRESS: 0, RELEASE: 1, DRAG: 2, MOVE: 3, SCROLL_UP: 4, SCROLL_DOWN: 5 }
+const SEL_KIND = { CHAR: 0, WORD: 1, LINE: 2 }
 
 const $ = (id) => document.getElementById(id)
 
@@ -85,6 +86,7 @@ export class TerminalBlock {
     this.rect = null
     this.contentRect = null
     this.cellDims = { cols: 0, rows: 0 }
+    this.frame = null
   }
 
   // The shell assigns each visible block its pixel rect; the terminal canvas
@@ -109,7 +111,7 @@ export class TerminalBlock {
     this.titleEl.textContent = `${m.title || `pane ${m.id}`}${zoomTag}${scrollTag}${m.subtitle ? ' — ' + m.subtitle : ''}`
     const st = m.status
     let badge = ''
-    if (!m.alive) badge = `exit ${m.status?.exitCode ?? '?'}`
+    if (!m.alive) badge = `exit ${st?.exitCode ?? '?'}`
     else if (st && st.state === 'Blocked') badge = `◆ ${st.kind || st.state.toLowerCase()}`
     else if (st && st.state === 'Error') badge = '✕ err'
     else if (st && st.state === 'Done' && st.needs_attention) badge = '✓ done'
@@ -120,6 +122,10 @@ export class TerminalBlock {
   }
 }
 
+// ---------------------------------------------------------------------------
+// BlockHost — pixel layout, dividers, selection, mouse routing
+// ---------------------------------------------------------------------------
+
 export class BlockHost {
   constructor(stageEl, blocksEl, client) {
     this.stage = stageEl
@@ -127,6 +133,7 @@ export class BlockHost {
     this.client = client
     client.host = this
     this.blocks = new Map() // pane id -> TerminalBlock
+    this.dividerEls = new Map() // "nodeId:axis" -> {el, span, nodeId, axis}
     this.cellW = 0
     this.cellH = 0
     this.fontPx = 0
@@ -136,6 +143,12 @@ export class BlockHost {
     this.blinkOn = true
     this.focused = document.hasFocus()
     this.layoutRaf = 0
+    this.selection = null // {paneId, anchor:[c,r], focus:[c,r], kind}
+    this.selectionEpoch = 0
+    this.lastClick = { time: 0, cell: null, count: 0 }
+    this.dividerDrag = null
+    this.lastRatioSent = null
+    this.hoverLink = null
 
     new ResizeObserver(() => this.scheduleLayout()).observe(this.stage)
     addEventListener('resize', () => this.scheduleLayout())
@@ -172,10 +185,14 @@ export class BlockHost {
   }
 
   activeKittyEvents() {
-    const id = this.activePaneId()
-    if (id == null || !this.lastFrame) return false
-    const p = this.lastFrame.panes.find((f) => f.pane_id === id)
+    const p = this.activePaneFrame()
     return !!(p && p.kitty_event_types)
+  }
+
+  activePaneFrame() {
+    const id = this.activePaneId()
+    if (id == null || !this.lastFrame) return null
+    return this.lastFrame.panes.find((f) => f.pane_id === id) || null
   }
 
   scheduleLayout() {
@@ -187,12 +204,17 @@ export class BlockHost {
   }
 
   // Syncs BlockMeta set from one RenderFrame payload, then walks the split
-  // tree into pixel rects, paints dirty rows, and reports SetPaneSizes.
+  // tree into pixel rects, paints dirty rows, syncs dividers, and reports
+  // SetPaneSizes when any pane's integer (cols, rows) changed.
   renderFrame(f0) {
     this.lastFrame = f0
     const sess = f0.session
     const active = sess.workspaces.find((w) => w.id === sess.active_ws) || null
     const activeIds = new Set(active ? active.pane_ids : [])
+
+    // A workspace switch cancels any in-flight divider drag / selection.
+    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.cancelDividerDrag()
+    if (this.selection && this.selection.wsId !== sess.active_ws) this.clearSelection()
 
     for (const [id, block] of this.blocks) {
       if (!activeIds.has(id)) {
@@ -208,6 +230,7 @@ export class BlockHost {
         block = new TerminalBlock(new BlockMeta({ id: p.id, workspaceId: p.workspace_id }))
         this.blocks.set(p.id, block)
         this.blocksEl.append(block.root)
+        this.wireBlockMouse(block)
       }
       const m = block.meta
       m.title = p.name || p.title || p.command || `pane ${p.id}`
@@ -227,28 +250,18 @@ export class BlockHost {
     }
 
     this.layoutPanes(f0)
-    setText('status-right', `seq ${f0.seq} · ${this.cellW}x${this.cellH}px · ${f0.panes.length} pane${f0.panes.length === 1 ? '' : 's'} · v${this.versionText()}`)
+    if (this.onFrameRendered) this.onFrameRendered(f0)
   }
 
-  // Walks layout_tree (or the zoomed pane across the full stage) into pixel
-  // rects with crisp DIVIDER_PX gaps, positions blocks, paints frames, and
-  // emits SetPaneSizes when any pane's integer (cols, rows) changed.
   layoutPanes(f0) {
     const W = this.stage.clientWidth
     const H = this.stage.clientHeight
     if (W < 1 || H < 1) return
     if (this.cellW === 0) this.measureCells()
 
-    const rects = this.computeRects(f0, W, H)
+    const { panes: rects, dividers } = this.computeRects(f0, W, H)
+    this.syncDividers(dividers, f0.session.active_ws)
     const pal = activePalette()
-    const env = {
-      palette: pal,
-      cellW: this.cellW,
-      cellH: this.cellH,
-      fontPx: this.fontPx,
-      blinkOn: this.blinkOn,
-      focused: this.focused,
-    }
 
     const sizes = []
     for (const [paneId, rect] of rects) {
@@ -274,6 +287,8 @@ export class BlockHost {
     for (const p of f0.panes) {
       const block = this.blocks.get(p.pane_id)
       if (!block || !block.rect) continue
+      block.frame = p
+      const env = this.paintEnv(p.pane_id, block)
       paintPaneFrame(block.canvas, p, env)
       const prev = this.lastSizes.get(p.pane_id)
       if (!prev || prev.cols !== block.cellDims.cols || prev.rows !== block.cellDims.rows) {
@@ -295,22 +310,57 @@ export class BlockHost {
     if (block && block.rect && frame) {
       const x = block.rect.x + (frame.cursor_col * this.cellW) / this.dpr
       const y = block.rect.y + HEADER_H + (frame.cursor_row * this.cellH) / this.dpr
-      const ime = document.getElementById('ime')
+      const ime = $('ime')
       ime.style.left = `${Math.round(x)}px`
       ime.style.top = `${Math.round(y)}px`
     }
   }
 
+  paintEnv(paneId, block) {
+    let selection = null
+    if (this.selection && this.selection.paneId === paneId) {
+      const s = this.selection
+      const [ac, ar] = s.anchor
+      const [fc, fr] = s.focus
+      const r0 = Math.min(ar, fr)
+      const r1 = Math.max(ar, fr)
+      const c0 = ar <= fr ? (ar === fr ? Math.min(ac, fc) : ac) : fc
+      const c1 = ar <= fr ? (ar === fr ? Math.max(ac, fc) : fc) : ac
+      const maxRow = (block.frame ? block.frame.rows.length : block.cellDims.rows) - 1
+      selection = {
+        r0: Math.max(0, Math.min(r0, maxRow)),
+        r1: Math.max(0, Math.min(r1, maxRow)),
+        c0, c1,
+      }
+    }
+    const hover = this.hoverLink && this.hoverLink.paneId === paneId
+      ? { row: this.hoverLink.row, c0: this.hoverLink.c0, c1: this.hoverLink.c1 }
+      : null
+    return {
+      palette: activePalette(),
+      cellW: this.cellW,
+      cellH: this.cellH,
+      fontPx: this.fontPx,
+      blinkOn: this.blinkOn,
+      focused: this.focused,
+      selectionEpoch: this.selectionEpoch,
+      selection,
+      hoverLink: hover,
+      cols: block.cellDims.cols,
+    }
+  }
+
   // Native layout: ignore WirePaneFrame.rect entirely (TUI fallback); derive
   // every pane's pixel bounds from layout_tree, or give the zoomed pane the
-  // whole stage.
+  // whole stage. Also collects the divider gaps with their split spans.
   computeRects(f0, W, H) {
     const out = new Map()
+    const dividers = []
     const active = f0.session.workspaces.find((w) => w.id === f0.session.active_ws)
     const zoomed = active ? active.zoomed_pane : null
     if (zoomed != null) {
       for (const p of f0.panes) out.set(p.pane_id, { x: 0, y: 0, width: W, height: H })
-      return out
+      return { panes: out, dividers }
     }
     const walk = (node, rect) => {
       if (node == null) return
@@ -323,11 +373,19 @@ export class BlockHost {
         const inner = Math.max(1, rect.width - DIVIDER_PX)
         const firstW = Math.round(inner * s.ratio_permille / 1000)
         walk(s.first, { x: rect.x, y: rect.y, width: firstW, height: rect.height })
+        dividers.push({
+          key: `${s.node_id}:h`, nodeId: s.node_id, axis: 'Horizontal', wsId: f0.session.active_ws,
+          x: rect.x + firstW, y: rect.y, w: DIVIDER_PX, h: rect.height, span: { ...rect },
+        })
         walk(s.second, { x: rect.x + firstW + DIVIDER_PX, y: rect.y, width: Math.max(1, inner - firstW), height: rect.height })
       } else {
         const inner = Math.max(1, rect.height - DIVIDER_PX)
         const firstH = Math.round(inner * s.ratio_permille / 1000)
         walk(s.first, { x: rect.x, y: rect.y, width: rect.width, height: firstH })
+        dividers.push({
+          key: `${s.node_id}:v`, nodeId: s.node_id, axis: 'Vertical', wsId: f0.session.active_ws,
+          x: rect.x, y: rect.y + firstH, w: rect.width, h: DIVIDER_PX, span: { ...rect },
+        })
         walk(s.second, { x: rect.x, y: rect.y + firstH + DIVIDER_PX, width: rect.width, height: Math.max(1, inner - firstH) })
       }
     }
@@ -340,12 +398,291 @@ export class BlockHost {
         out.set(p.pane_id, { x: i * slice, y: 0, width: i === n - 1 ? W - i * slice : slice, height: H })
       })
     }
-    return out
+    return { panes: out, dividers }
+  }
+
+  syncDividers(dividers, wsId) {
+    for (const [key, entry] of this.dividerEls) {
+      if (!dividers.find((d) => d.key === key)) {
+        entry.el.remove()
+        this.dividerEls.delete(key)
+      }
+    }
+    for (const d of dividers) {
+      let entry = this.dividerEls.get(d.key)
+      if (!entry) {
+        const el = document.createElement('div')
+        el.className = `divider ${d.axis === 'Horizontal' ? 'h' : 'v'}`
+        el.addEventListener('pointerdown', (e) => this.startDividerDrag(e, d))
+        this.blocksEl.append(el)
+        entry = { el }
+        this.dividerEls.set(d.key, entry)
+      }
+      const s = entry.el.style
+      s.left = `${d.x}px`
+      s.top = `${d.y}px`
+      s.width = `${d.w}px`
+      s.height = `${d.h}px`
+      entry.span = d.span
+      entry.nodeId = d.nodeId
+      entry.axis = d.axis
+      entry.wsId = d.wsId
+    }
+  }
+
+  startDividerDrag(e, d) {
+    if (this.dividerDrag) return
+    e.preventDefault()
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+    this.dividerDrag = { ...d, pointerId: e.pointerId }
+    this.lastRatioSent = null
+    this.dividerEls.get(d.key)?.el.classList.add('dragging')
+  }
+
+  // Called from window pointermove/up while a drag is active.
+  moveDividerDrag(e) {
+    const drag = this.dividerDrag
+    if (!drag || e.pointerId !== drag.pointerId) return
+    const horizontal = drag.axis === 'Horizontal'
+    const span = drag.span
+    const inner = (horizontal ? span.width : span.height) - DIVIDER_PX
+    const pos = horizontal ? e.clientX - leftOf(this.stage) - span.x : e.clientY - topOf(this.stage) - span.y
+    const ratio = Math.max(100, Math.min(900, Math.round((pos * 1000) / Math.max(1, inner))))
+    if (ratio !== this.lastRatioSent) {
+      this.lastRatioSent = ratio
+      this.client.send({ SetSplitRatio: { node_id: drag.nodeId, ratio_permille: ratio } })
+    }
+  }
+
+  endDividerDrag(e) {
+    const drag = this.dividerDrag
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return
+    this.dividerEls.get(drag.key)?.el.classList.remove('dragging')
+    this.dividerDrag = null
+    this.lastRatioSent = null
+  }
+
+  cancelDividerDrag() {
+    if (!this.dividerDrag) return
+    this.dividerEls.get(this.dividerDrag.key)?.el.classList.remove('dragging')
+    this.dividerDrag = null
+    this.lastRatioSent = null
+  }
+
+  clearSelection() {
+    if (!this.selection) return
+    this.selection = null
+    this.selectionEpoch++
+    this.scheduleLayout()
+  }
+
+  // --- per-canvas mouse wiring (selection, child forwarding, links, wheel) ---
+
+  wireBlockMouse(block) {
+    const canvas = block.canvas
+    canvas.addEventListener('pointerdown', (e) => this.onBlockPointerDown(e, block))
+    canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
+    canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
+    canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+  }
+
+  // 0-based pane cell from a pointer event, clamped to the pane's grid.
+  cellFromEvent(e, block) {
+    const rect = block.canvas.getBoundingClientRect()
+    const col = Math.floor((e.clientX - rect.left) * this.dpr / this.cellW)
+    const row = Math.floor((e.clientY - rect.top) * this.dpr / this.cellH)
+    const rows = block.frame ? block.frame.rows.length : block.cellDims.rows
+    return {
+      col: Math.max(0, Math.min(block.cellDims.cols - 1, col)),
+      row: Math.max(0, Math.min(rows - 1, row)),
+    }
+  }
+
+  bypassMouse(e) {
+    return e.shiftKey || e.altKey
+  }
+
+  onBlockPointerDown(e, block) {
+    if (!block.frame) return
+    const cell = this.cellFromEvent(e, block)
+    const tracking = block.frame.mouse_tracking | 0
+    const altScreen = block.frame.alt_screen
+
+    // Ctrl+Click on an OSC 8 link opens it (http/https only).
+    if (e.ctrlKey && e.button === 0) {
+      const link = linkAt(block.frame.rows, cell.col, cell.row)
+      if (link && /^https?:/i.test(link.uri)) {
+        window.open(link.uri, '_blank', 'noopener,noreferrer')
+        e.preventDefault()
+        return
+      }
+    }
+
+    // Shift/Alt bypass (or untracked child): bmux-side selection drag.
+    if (e.button === 0 && (this.bypassMouse(e) || (tracking === 0 && !altScreen))) {
+      e.preventDefault()
+      canvasCapture(block, e)
+      const now = Date.now()
+      const same = this.lastClick.cell && this.lastClick.cell.col === cell.col && this.lastClick.cell.row === cell.row
+      const count = same && now - this.lastClick.time < 400 ? this.lastClick.count + 1 : 1
+      this.lastClick = { time: now, cell, count }
+      if (count >= 2) {
+        const kind = count === 2 ? SEL_KIND.WORD : SEL_KIND.LINE
+        this.selection = { paneId: block.meta.id, wsId: this.lastFrame.session.active_ws, anchor: [cell.col, cell.row], focus: [cell.col, cell.row], kind }
+        this.selectionEpoch++
+        this.sendYankSelection()
+        this.scheduleLayout()
+      } else {
+        this.clearSelection()
+        this.selection = { paneId: block.meta.id, wsId: this.lastFrame.session.active_ws, anchor: [cell.col, cell.row], focus: [cell.col, cell.row], kind: SEL_KIND.CHAR }
+        this.selectionEpoch++
+        this.scheduleLayout()
+      }
+      this.dragSelecting = true
+      return
+    }
+
+    // Child-tracking apps: forward press with focus so the daemon focuses it.
+    if (tracking > 0 || altScreen) {
+      e.preventDefault()
+      canvasCapture(block, e)
+      this.childMouseDrag = tracking >= 3
+      this.sendMouse(block, MOUSE.PRESS, e, cell, true)
+    }
+  }
+
+  onBlockPointerMove(e, block) {
+    // Hover underline for OSC 8 links.
+    if (block.frame && e.buttons === 0) {
+      const cell = this.cellFromEvent(e, block)
+      const link = linkAt(block.frame.rows, cell.col, cell.row)
+      const next = link ? { paneId: block.meta.id, row: cell.row, c0: link.start_col, c1: link.end_col - 1, uri: link.uri } : null
+      const changed = (next && (!this.hoverLink || this.hoverLink.uri !== next.uri || this.hoverLink.row !== next.row)) || (!next && this.hoverLink)
+      if (changed) {
+        this.hoverLink = next
+        block.canvas.style.cursor = next ? 'pointer' : ''
+        this.scheduleLayout()
+      }
+    }
+    if (!block.frame) return
+    const tracking = block.frame.mouse_tracking | 0
+    if (this.dragSelecting && this.selection && this.selection.paneId === block.meta.id) {
+      const cell = this.cellFromEvent(e, block)
+      this.selection.focus = [cell.col, cell.row]
+      this.selectionEpoch++
+      this.scheduleLayout()
+      return
+    }
+    if (tracking > 0 && this.childMouseDrag) {
+      e.preventDefault()
+      this.sendMouse(block, MOUSE.DRAG, e, this.cellFromEvent(e, block), false)
+    }
+  }
+
+  onBlockPointerUp(e, block) {
+    if (!block.frame) return
+    const tracking = block.frame.mouse_tracking | 0
+    if (this.dragSelecting) {
+      this.dragSelecting = false
+      const sel = this.selection
+      if (sel && sel.kind === SEL_KIND.CHAR && (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1])) {
+        this.sendYankSelection()
+      }
+      return
+    }
+    this.childMouseDrag = false
+    if (tracking >= 2) {
+      e.preventDefault()
+      this.sendMouse(block, MOUSE.RELEASE, e, this.cellFromEvent(e, block), false)
+    }
+  }
+
+  onBlockWheel(e, block) {
+    if (!block.frame) return
+    const tracking = block.frame.mouse_tracking | 0
+    const altScreen = block.frame.alt_screen
+    const rows = block.frame.rows.length || block.cellDims.rows
+    e.preventDefault()
+    if (this.bypassMouse(e) || (tracking === 0 && !altScreen)) {
+      // Normalize wheel deltas to lines, accumulate fractions, emit steps of 3.
+      const lines = e.deltaMode === 1 ? e.deltaY : e.deltaMode === 2 ? e.deltaY * rows : e.deltaY / 16
+      block._wheelAcc = (block._wheelAcc || 0) + lines
+      const steps = Math.trunc(block._wheelAcc)
+      if (steps !== 0) {
+        block._wheelAcc -= steps
+        const delta = steps * 3
+        this.client.send({ ScrollPane: { pane_id: block.meta.id, mode: 'delta', delta } })
+      }
+      return
+    }
+    // Child-tracking app: forward wheel as mouse buttons 64/65.
+    const cell = this.cellFromEvent(e, block)
+    const kind = e.deltaY < 0 ? MOUSE.SCROLL_UP : MOUSE.SCROLL_DOWN
+    this.client.send({
+      PaneInput: {
+        0: {
+          Mouse: {
+            pane_id: block.meta.id, focus: false, kind, button: 0,
+            col: cell.col, row: cell.row,
+            mods: modsOf(e),
+          },
+        },
+      },
+    })
+  }
+
+  sendMouse(block, kind, e, cell, focus) {
+    this.client.send({
+      PaneInput: {
+        0: {
+          Mouse: {
+            pane_id: block.meta.id, focus, kind,
+            button: e.button === 0 ? 0 : e.button === 1 ? 1 : e.button === 2 ? 2 : 3,
+            col: cell.col, row: cell.row,
+            mods: modsOf(e),
+          },
+        },
+      },
+    })
+  }
+
+  sendYankSelection() {
+    const sel = this.selection
+    if (!sel || !this.client) return
+    this.client.send({
+      YankSelection: {
+        pane_id: sel.paneId,
+        anchor_col: sel.anchor[0], anchor_row: sel.anchor[1],
+        focus_col: sel.focus[0], focus_row: sel.focus[1],
+        kind: sel.kind, anchor_scroll_offset: null,
+      },
+    })
   }
 
   versionText() {
     return this.client ? this.client.session.version : '?'
   }
+}
+
+function canvasCapture(block, e) {
+  try { block.canvas.setPointerCapture(e.pointerId) } catch {}
+}
+
+function modsOf(e) {
+  let m = 0
+  if (e.shiftKey) m |= 1
+  if (e.altKey) m |= 2
+  if (e.ctrlKey) m |= 4
+  if (e.metaKey) m |= 32
+  return m
+}
+
+function leftOf(el) {
+  return el.getBoundingClientRect().left
+}
+
+function topOf(el) {
+  return el.getBoundingClientRect().top
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +704,8 @@ export class WebMuxClient {
     this.frameRaf = 0
     this.detaching = false
     this.statusTimer = 0
+    this.onFlash = null
+    this.onYanked = null
   }
 
   start() {
@@ -415,8 +754,8 @@ export class WebMuxClient {
     if (msg.Pong) return this.onPong(msg.Pong)
     if (msg.Frame) return this.onFrame(msg.Frame['0'])
     if (msg.Error) return this.flash(`daemon: ${msg.Error.message}`)
-    if (msg.Yanked) return // clipboard bridge lands in P2.3
-    // Session / Event / PaneText / StatusList replies are unused until P2.
+    if (msg.Yanked) return this.onYanked && this.onYanked(msg.Yanked)
+    // Session / Event / PaneText / StatusList replies are unused until P3.
   }
 
   onPong(pong) {
@@ -535,11 +874,7 @@ export class WebMuxClient {
   }
 
   flash(text) {
-    setText('status-msg', text)
-    clearTimeout(this.statusTimer)
-    if (text) {
-      this.statusTimer = setTimeout(() => setText('status-msg', ''), 2500)
-    }
+    if (this.onFlash) this.onFlash(text)
   }
 }
 
@@ -548,7 +883,55 @@ export class WebMuxClient {
 // ---------------------------------------------------------------------------
 
 const client = new WebMuxClient(null)
-const host = new BlockHost($('stage'), $('blocks'), client)
+const host = new BlockHost($('main'), $('blocks'), client)
+const sidebar = new Sidebar($('sidebar'), {
+  onWorkspace: (id) => client.send({ FocusWorkspace: { ws_id: id } }),
+  onPane: (id) => client.send({ FocusPane: { pane_id: id } }),
+})
+const statusBar = new StatusBar($('statusbar'))
+const triage = new TriageOverlay($('triage'), {
+  onFocus: (id) => client.send({ FocusPane: { pane_id: id } }),
+  onAck: (id) => client.send({ AckStatus: { pane_id: id } }),
+})
+const toast = new Toast($('toast'))
+
+let spinTick = 0
+setInterval(() => {
+  spinTick++
+  if (sidebar.visible && host.lastFrame) sidebar.render(host.lastFrame.session, spinTick)
+}, SIDEBAR_TICK_MS)
+
+host.onFrameRendered = (f0) => {
+  if (sidebar.visible) sidebar.render(f0.session, spinTick)
+  statusBar.update({
+    session: f0.session,
+    mode: router.prefixActive ? '^B' : 'NORMAL',
+    flash: null,
+  })
+}
+
+client.onFlash = (text) => {
+  statusBar.flashEl.textContent = text
+  clearTimeout(client.statusTimer)
+  if (text) {
+    client.statusTimer = setTimeout(() => { statusBar.flashEl.textContent = '' }, 2500)
+  }
+}
+
+client.onYanked = async (yanked) => {
+  const ok = await toast.deliver(yanked.text, (t) => navigator.clipboard.writeText(t))
+  if (ok) client.flash(`copied ${yanked.text.length} chars`)
+}
+
+// Live OS appearance sync (theme = "auto" behavior).
+const darkMq = matchMedia('(prefers-color-scheme: dark)')
+let themePinned = false
+darkMq.addEventListener('change', () => {
+  if (themePinned) return
+  applyTheme(darkMq.matches ? 'dark' : 'light')
+  client.send({ SetColorScheme: { light: !darkMq.matches } })
+  host.scheduleLayout()
+})
 
 async function toggleFullscreen() {
   try {
@@ -578,8 +961,13 @@ const actions = {
   },
   toggleZoom: () => client.send({ ToggleZoomPane: { pane_id: null } }),
   detach: () => client.detach(),
-  toggleSidebar: () => client.flash('sidebar lands in P2.1'),
+  toggleSidebar: () => {
+    const visible = sidebar.toggle()
+    if (!visible) host.clearSelection()
+    client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
+  },
   nextAttention: () => client.send('"FocusNextAttention"'),
+  triage: () => triage.show(host.lastFrame?.session, spinTick),
   createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
   nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
   prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
@@ -605,6 +993,22 @@ const actions = {
     host.scheduleLayout()
     client.flash(`font ${fontSizeCss}px`)
   },
+  cycleTheme: () => {
+    const idx = THEME_NAMES.indexOf(currentTheme())
+    const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
+    applyTheme(next)
+    themePinned = true
+    client.send({ SetColorScheme: { light: !activePalette().isLight } })
+    host.scheduleLayout()
+    client.flash(`theme: ${next}`)
+  },
+  resetTheme: () => {
+    themePinned = false
+    applyTheme(darkMq.matches ? 'dark' : 'light')
+    client.send({ SetColorScheme: { light: !darkMq.matches } })
+    host.scheduleLayout()
+    client.flash('theme: system default')
+  },
   deferred: (name) => client.flash(`${name} — not wired yet`),
 }
 
@@ -616,6 +1020,12 @@ const router = new KeyRouter({
     if (fn) fn(arg)
   },
 })
+
+// Global pointer handling for divider drags (pointer capture is on the
+// divider element; the move/up listeners here keep math in one place).
+addEventListener('pointermove', (e) => host.moveDividerDrag(e))
+addEventListener('pointerup', (e) => host.endDividerDrag(e))
+addEventListener('pointercancel', () => host.cancelDividerDrag())
 
 // IME: a hidden textarea anchored at the active cursor cell. While composing,
 // key events are suppressed; the committed string goes out as a single Key
@@ -650,7 +1060,16 @@ $('stage').addEventListener('pointerdown', (e) => {
 })
 addEventListener('keydown', (e) => {
   if (composing) return
+  if (triage.handleKey(e)) {
+    e.preventDefault()
+    return
+  }
   if (router.keydown(e) !== 'ignored') e.preventDefault()
+  statusBar.update({
+    session: host.lastFrame?.session,
+    mode: router.prefixActive ? '^B' : 'NORMAL',
+    flash: null,
+  })
 })
 addEventListener('keyup', (e) => {
   if (composing || !host.activeKittyEvents()) return
@@ -661,13 +1080,20 @@ addEventListener('focus', () => {
   client.sendPaneFocus(true)
 })
 addEventListener('blur', () => client.sendPaneFocus(false))
+$('fullscreen-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  toggleFullscreen()
+})
 $('reconnect-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   client.connect()
 })
 
 // Test/automation handle.
-window.__bmux = { client, host, router, BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions }
+window.__bmux = {
+  client, host, router, sidebar, statusBar, triage, toast,
+  BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions,
+}
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})

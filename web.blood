@@ -395,6 +395,7 @@ pub fn web_asset_bytes(path: str) -> Option<std.bytes.Bytes> {
     if path == "/icon.svg" { return web_text_asset(WEB_ICON_SVG) }
     if path == "/app.css" { return web_text_asset(WEB_APP_CSS) }
     if path == "/app.js" { return web_text_asset(WEB_APP_JS) }
+    if path == "/chrome.js" { return web_text_asset(WEB_CHROME_JS) }
     if path == "/keymap.js" { return web_text_asset(WEB_KEYMAP_JS) }
     if path == "/renderer.js" { return web_text_asset(WEB_RENDERER_JS) }
     if path == "/theme.js" { return web_text_asset(WEB_THEME_JS) }

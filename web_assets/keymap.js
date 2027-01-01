@@ -199,13 +199,13 @@ export class KeyRouter {
         case 'z': return this.act('toggleZoom')
         case 'b': return this.act('toggleSidebar')
         case 'a': return this.act('nextAttention')
-        case 'A': return this.act('deferred', 'attention triage overlay (P2.1)')
+        case 'A': return this.act('triage')
         case 'c': return this.act('createWorkspace')
         case 'n': return this.act('nextWorkspace')
         case 'p': return this.act('prevWorkspace')
         case ',': return this.act('deferred', 'workspace rename (P2.1)')
-        case 'r': return this.act('deferred', 'config reload (P2.4)')
-        case 'T': return this.act('deferred', 'theme cycling (P2.4)')
+        case 'r': return this.act('resetTheme')
+        case 'T': return this.act('cycleTheme')
         case '[': return this.act('deferred', 'copy mode (P2.2)')
         case 'w': this.handlers.sendRaw('\x17'); return 'consumed'
         case '1': case '2': case '3': case '4': case '5':
