@@ -318,6 +318,24 @@ export function paintPaneFrame(canvas, frame, env) {
     ctx.fillStyle = pal.termBg
     ctx.fillRect(0, 0, canvasW, canvasH)
   }
+  // Selection or hover-link changes force the affected rows to repaint.
+  const selEpoch = env.selectionEpoch || 0
+  if (canvas._selEpoch !== selEpoch) {
+    canvas._selEpoch = selEpoch
+    canvas._sigs = null
+  }
+  const hoverKey = env.hoverLink ? `${env.hoverLink.row}:${env.hoverLink.c0}:${env.hoverLink.c1}` : ''
+  if (canvas._hoverKey !== hoverKey) {
+    const prev = canvas._hoverKey
+    canvas._hoverKey = hoverKey
+    if (canvas._sigs) {
+      for (const part of [prev, hoverKey]) {
+        if (!part) continue
+        const r = Number(part.split(':')[0])
+        if (r < rowCount) canvas._sigs[r] = null
+      }
+    }
+  }
   if (!canvas._sigs) canvas._sigs = new Array(rowCount).fill(null)
   const sigs = canvas._sigs
 
@@ -346,6 +364,15 @@ export function paintPaneFrame(canvas, frame, env) {
       ctx.fillRect(span.start_col * cellW, y, (span.end_col - span.start_col) * cellW, cellH)
     }
     paintRuns(ctx, row, y, cellW, cellH, pal, env)
+    if (env.selection && r >= env.selection.r0 && r <= env.selection.r1) {
+      const c0 = r === env.selection.r0 ? env.selection.c0 : 0
+      const c1 = r === env.selection.r1 ? env.selection.c1 : (env.cols || 1e9)
+      if (c1 >= c0) paintSelectionSpan(ctx, row, c0, c1, y, cellW, cellH, pal, env)
+    }
+    if (env.hoverLink && env.hoverLink.row === r) {
+      ctx.fillStyle = pal.termFg
+      ctx.fillRect(env.hoverLink.c0 * cellW, y + cellH - 2, (env.hoverLink.c1 - env.hoverLink.c0 + 1) * cellW, 1)
+    }
     if (force) drawCursor(ctx, frame, y, cellW, cellH, pal, env)
   }
 }
@@ -457,4 +484,49 @@ function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
     ctx.font = `400 ${env.fontPx}px ${FONT_STACK}`
     ctx.fillText(ch, x, rowY + cellH / 2)
   }
+}
+
+// Selection overlay: fill the selected span, then redraw its glyphs in
+// selectionFg so text stays legible over the highlight.
+function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
+  ctx.fillStyle = pal.selection
+  ctx.fillRect(c0 * cellW, rowY, (c1 - c0 + 1) * cellW, cellH)
+  const fgSel = pal.selectionFg
+  const baseline = rowY + cellH / 2
+  let cell = 0
+  let chunk = ''
+  let chunkStart = -1
+  const flushChunk = () => {
+    if (chunk) ctx.fillText(chunk, chunkStart * cellW, baseline)
+    chunk = ''
+    chunkStart = -1
+  }
+  for (const run of row.runs || []) {
+    ctx.fillStyle = fgSel
+    ctx.font = `${run.attrs & ATTR.BOLD ? 700 : 400} ${run.attrs & ATTR.ITALIC ? 'italic ' : ''}${env.fontPx}px ${FONT_STACK}`
+    for (const ch of run.text) {
+      const code = ch.codePointAt(0)
+      const wCells = isWide(code) ? 2 : 1
+      if (cell + wCells - 1 >= c0 && cell <= c1) {
+        if (drawGlyph(ctx, code, cell * cellW, rowY, cellW, cellH, fgSel)) {
+          flushChunk()
+        } else {
+          if (chunkStart < 0) chunkStart = cell
+          chunk += ch
+        }
+      }
+      cell += wCells
+    }
+  }
+  flushChunk()
+}
+
+// Finds the OSC 8 hyperlink span covering 0-based (col, row), if any.
+export function linkAt(rows, col, row) {
+  const r = rows[row]
+  if (!r || !r.links) return null
+  for (const link of r.links) {
+    if (col >= link.start_col && col < link.end_col) return link
+  }
+  return null
 }
