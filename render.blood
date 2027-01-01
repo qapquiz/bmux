@@ -187,19 +187,26 @@ pub enum SidebarRow {
     HeaderSep,
     Blank,
     Workspace(u64),
+    WorkspaceCritter(u64, u8),
     PaneTitle(u64),
     PaneMsg(u64),
     PaneProgress(u64, u8),
 }
 
-priv fn build_sidebar_body_rows(frame: RenderFrame) -> Vec<SidebarRow> {
+priv fn build_sidebar_body_rows(frame: RenderFrame, critters_enabled: bool) -> Vec<SidebarRow> {
     let body: Vec<SidebarRow> = []
+    let show_critters = critters_enabled && frame.sidebar_width >= CRITTER_MIN_SIDEBAR_WIDTH
     for wi in 0u64..frame.session.workspaces.len() {
         if wi > 0u64 {
             body.push(.Blank)
         }
         let ws_id = frame.session.workspaces[wi].id
         body.push(.Workspace(wi))
+        if show_critters {
+            body.push(.WorkspaceCritter(wi, 0u8))
+            body.push(.WorkspaceCritter(wi, 1u8))
+            body.push(.WorkspaceCritter(wi, 2u8))
+        }
 
         for pi in 0u64..frame.session.panes.len() {
             if frame.session.panes[pi].workspace_id != ws_id { continue }
@@ -216,17 +223,22 @@ priv fn build_sidebar_body_rows(frame: RenderFrame) -> Vec<SidebarRow> {
 }
 
 /// Returns the maximum valid scroll offset for the sidebar body at height `main_h`.
-pub fn sidebar_max_scroll(frame: RenderFrame, main_h: u64) -> u64 {
+pub fn sidebar_max_scroll(frame: RenderFrame, main_h: u64, critters_enabled: bool = false) -> u64 {
     if main_h <= 2u64 { return 0u64 }
     let body_cap = main_h - 2u64
-    let body_len = build_sidebar_body_rows(frame).len()
+    let body_len = build_sidebar_body_rows(frame, critters_enabled).len()
     if body_len > body_cap { body_len - body_cap } else { 0u64 }
 }
 
 /// Adjusts `cur_scroll` minimally so the active pane remains visible in the sidebar.
-pub fn sidebar_scroll_for_active(frame: RenderFrame, main_h: u64, cur_scroll: u64) -> u64 {
+pub fn sidebar_scroll_for_active(
+    frame: RenderFrame,
+    main_h: u64,
+    cur_scroll: u64,
+    critters_enabled: bool = false,
+) -> u64 {
     if main_h <= 2u64 { return 0u64 }
-    let body = build_sidebar_body_rows(frame)
+    let body = build_sidebar_body_rows(frame, critters_enabled)
     let body_cap = main_h - 2u64
     let max_sc = if body.len() > body_cap { body.len() - body_cap } else { 0u64 }
     let sc = std.num.min(cur_scroll, max_sc)
@@ -247,14 +259,19 @@ pub fn sidebar_scroll_for_active(frame: RenderFrame, main_h: u64, cur_scroll: u6
 
 /// Computes the exact ordered row layout of the left sidebar for height `main_h` and body
 /// scroll offset `scroll`, returning `(rows, has_rows_above, has_rows_below)`.
-pub fn build_sidebar_rows_scrolled(frame: RenderFrame, main_h: u64, scroll: u64) -> (Vec<SidebarRow>, bool, bool) {
+pub fn build_sidebar_rows_scrolled(
+    frame: RenderFrame,
+    main_h: u64,
+    scroll: u64,
+    critters_enabled: bool = false,
+) -> (Vec<SidebarRow>, bool, bool) {
     let rows: Vec<SidebarRow> = Vec.with_capacity<SidebarRow>(main_h)
     if main_h == 0u64 { return (rows, false, false) }
     rows.push(.Header)
     if main_h == 1u64 { return (rows, false, false) }
     rows.push(.HeaderSep)
 
-    let body = build_sidebar_body_rows(frame)
+    let body = build_sidebar_body_rows(frame, critters_enabled)
     let body_cap = main_h - 2u64
     if body_cap == 0u64 {
         return (rows, false, !body.is_empty())
@@ -294,7 +311,15 @@ priv fn draw_pane_card_bg(
     bg
 }
 
-priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, sidebar_scroll: u64, mut grid: terminal.Grid) {
+priv fn render_sidebar(
+    frame: RenderFrame,
+    theme: ThemePalette,
+    spin_tick: u64,
+    sidebar_scroll: u64,
+    critters_enabled: bool,
+    critters: CritterTracker,
+    mut grid: terminal.Grid,
+) {
     let sb_w = frame.sidebar_width.to_u64()
     if sb_w == 0u64 || frame.rows < 2u16 { return }
     let main_h = (frame.rows - 1u16).to_u64()
@@ -305,8 +330,10 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
     }
 
     let bold = terminal.Attr { bits: ui.tokens.ATTR_BOLD }
-    let (rows, has_above, has_below) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll)
+    let (rows, has_above, has_below) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll, critters_enabled)
     let sep_st = terminal.style_fg_bg(theme.border_fg, theme.sidebar_bg)
+    let cached_ws_id: u64 = 0u64
+    let cached_critter: Option<CritterFrame> = .None
     for row in 0u64..rows.len() {
         match rows[row] {
             .Header => {
@@ -383,6 +410,39 @@ priv fn render_sidebar(frame: RenderFrame, theme: ThemePalette, spin_tick: u64, 
                 if col < left_end {
                     let name_st = if is_ws_active { terminal.style_full(theme.fg, ws_bg, bold) } else { dim_st }
                     let _ = terminal.put_str_fit(mut grid, col, row, left_end - col, ws.name, name_st, .Right)
+                }
+            }
+            .WorkspaceCritter(ws_index, sub_row) => {
+                let ws = frame.session.workspaces[ws_index]
+                let is_ws_active = frame.session.active_ws == .Some(ws.id)
+                let clock = critters.clock_for(ws.id)
+                clock.status = workspace_critter_status(frame.session, ws.id)
+                let (st_bg, bar): (terminal.Color, Option<terminal.Color>) = match clock.status {
+                    .Working => (theme.sidebar_bg, .Some(theme.state_working))
+                    .Blocked => (theme.pane_hdr_blocked_bg, .Some(theme.state_blocked))
+                    .Error => (theme.pane_hdr_error_bg, .Some(theme.state_error))
+                    .Done => (theme.sidebar_bg, .Some(theme.state_done))
+                    .Idle => (theme.sidebar_bg, if is_ws_active { .Some(theme.accent) } else { .None })
+                }
+                terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), terminal.style_fg_bg(theme.fg, st_bg))
+                if bar is .Some(bc) {
+                    terminal.put_grapheme(mut grid, 0u64, row, "▎", terminal.style_fg_bg(legible_fg(bc, st_bg, theme.fg), st_bg))
+                }
+                let stage_cols = std.num.min(sb_w - 2u64, 30u64)
+                let stage_x = 1u64 + (sb_w - 2u64 - stage_cols) / 2u64
+                if cached_ws_id != ws.id || cached_critter is .None {
+                    cached_ws_id = ws.id
+                    cached_critter = .Some(render_critter_frame(critter_for_workspace(ws.id), clock, stage_cols, theme.is_light))
+                }
+                if cached_critter is .Some(cf) {
+                    let sr = sub_row.to_u64()
+                    for ci in 0u64..stage_cols {
+                        let cell = cf.cell(ci, sr)
+                        if cell.mask != 0u8 {
+                            let glyph = std.text.from_scalar(0x2800u32 + cell.mask.to_u32())
+                            terminal.put_grapheme(mut grid, stage_x + ci, row, glyph, terminal.style_fg_bg(terminal.rgb(cell.r, cell.g, cell.b), st_bg))
+                        }
+                    }
                 }
             }
             .PaneTitle(pane_index) => {
@@ -1058,6 +1118,8 @@ pub fn render_frame_into_grid(
     sidebar_scroll: u64,
     triage_idx: u64,
     mut grid: terminal.Grid,
+    critters_enabled: bool = false,
+    critters: CritterTracker = CritterTracker.new(),
 ) {
     if grid.cols != frame.cols.to_u64() || grid.rows != frame.rows.to_u64() {
         terminal.resize(mut grid, frame.cols.to_u64(), frame.rows.to_u64())
@@ -1065,7 +1127,7 @@ pub fn render_frame_into_grid(
     terminal.clear(mut grid)
     terminal.hide_cursor(mut grid)
 
-    render_sidebar(frame, theme, spin_tick, sidebar_scroll, mut grid)
+    render_sidebar(frame, theme, spin_tick, sidebar_scroll, critters_enabled, critters, mut grid)
     render_dividers(frame, theme, mut grid)
 
     // Draw each visible pane

@@ -364,15 +364,15 @@ pub fn MouseRouter.active_selection(m: MouseRouter) -> Option<PaneSelection> {
     if m.select_moved { m.sel } else { .None }
 }
 
-priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32, sidebar_scroll: u64) -> MouseAction {
+priv fn hit_sidebar(frame: RenderFrame, col: u32, row: u32, sidebar_scroll: u64, critters_enabled: bool) -> MouseAction {
     if !frame.sidebar_visible || frame.sidebar_width == 0u16 { return .Noop }
     if col >= frame.sidebar_width.to_u32() || frame.rows < 2u16 { return .Noop }
     let main_h = (frame.rows - 1u16).to_u64()
-    let (rows, _, _) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll)
+    let (rows, _, _) = build_sidebar_rows_scrolled(frame, main_h, sidebar_scroll, critters_enabled)
     let r = row.to_u64()
     if r >= rows.len() { return .Noop }
     match rows[r] {
-        .Workspace(wi) => .FocusWorkspace(frame.session.workspaces[wi].id)
+        .Workspace(wi) | .WorkspaceCritter(wi, _) => .FocusWorkspace(frame.session.workspaces[wi].id)
         .PaneTitle(pi) | .PaneMsg(pi) | .PaneProgress(pi, _) => .FocusPane(frame.session.panes[pi].id)
         _ => .Noop
     }
@@ -452,6 +452,7 @@ pub fn MouseRouter.handle(
     copy_mode: bool,
     now_ns: u64,
     sidebar_scroll: u64,
+    critters_enabled: bool = false,
 ) -> MouseAction {
     if m.dragging {
         if kind == terminal.MOUSE_RELEASE || frame.dividers.is_empty() {
@@ -536,7 +537,7 @@ pub fn MouseRouter.handle(
     }
 
     if kind == terminal.MOUSE_PRESS && button == 0u8 {
-        let sb_act = hit_sidebar(frame, col, row, sidebar_scroll)
+        let sb_act = hit_sidebar(frame, col, row, sidebar_scroll, critters_enabled)
         if !(sb_act is .Noop) {
             return sb_act
         }

@@ -7,6 +7,8 @@ pub struct BmuxConfig {
     pub prefix_key: u8,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
+    /// Opt-in procedural Braille workspace critters in the sidebar (default `false`).
+    pub critters: bool,
     pub mouse: bool,
     pub shell: str,
     pub clipboard_cmd: str,
@@ -23,6 +25,7 @@ pub fn BmuxConfig.defaults() -> BmuxConfig {
         prefix_key: 98u8, // 'b' (Ctrl+b)
         sidebar_visible: true,
         sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+        critters: false,
         mouse: true,
         shell: "",
         clipboard_cmd: "",
@@ -79,6 +82,8 @@ priv fn apply_table(mut cfg: BmuxConfig, tbl: toml.Value) {
     if tbl.get_int("sidebar_width") is .Some(w) && w > 0i64 {
         cfg.sidebar_width = std.num.clamp(w, 16i64, 48i64).to_u16()
     }
+    if tbl.get_bool("critters") is .Some(v) { cfg.critters = v }
+    if tbl.get_bool("sidebar_critters") is .Some(v) { cfg.critters = v }
     if tbl.get_bool("mouse") is .Some(m) { cfg.mouse = m }
     if tbl.get_str("shell") is .Some(sh) { cfg.shell = sh }
     if tbl.get_str("clipboard_cmd") is .Some(cc) { cfg.clipboard_cmd = cc.trim() }

@@ -11,6 +11,7 @@ shell = "/bin/zsh"
 [ui]
 sidebar_visible = false
 sidebar_width = 32
+critters = true
 theme = "light"
 """
         let .Ok(cfg) = BmuxConfig.parse_toml_with_themes_dir(src, "") else { assert false; return }
@@ -20,12 +21,17 @@ theme = "light"
         assert cfg.shell == "/bin/zsh"
         assert !cfg.sidebar_visible
         assert cfg.sidebar_width == 32u16
+        assert cfg.critters
         assert cfg.theme == "light"
 
         let .Ok(clamped) = BmuxConfig.parse_toml_with_themes_dir("prefix = \"C-x\"\nsidebar_width = 99\n", "") else { assert false; return }
         assert clamped.prefix_key == 120u8 // 'x'
         assert prefix_label(clamped.prefix_key) == "^X"
         assert clamped.sidebar_width == 48u16
+        assert !clamped.critters
+
+        let .Ok(alias) = BmuxConfig.parse_toml_with_themes_dir("sidebar_critters = true\n", "") else { assert false; return }
+        assert alias.critters
     }
 }
 

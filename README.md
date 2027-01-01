@@ -193,6 +193,7 @@ clipboard_cmd = ""        # optional custom command reading UTF-8 text from stdi
 [ui]
 sidebar_visible = true
 sidebar_width = 26        # clamped to 16..48
+critters = false          # opt-in: assign each workspace a procedural Braille critter stage in the sidebar (from benjilx/cli-kit, MIT)
 theme = "auto"            # "auto", built-in preset, or custom file under ~/.config/bmux/themes/<name>.toml
 theme_dark = "tokyo-night"
 theme_light = "catppuccin-latte"
@@ -208,6 +209,8 @@ copy_cursor_bg = "#facc15"
 `dark`, `light`, `ansi` (inherits your terminal emulator's palette), `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `dracula`, `crimson` (alias `blood`, `#C7313A` accent), and `auto` (live-tracks terminal light/dark changes via `OSC 11` / `DEC 2031` and forwards color-scheme reports to child panes).
 
 Custom themes can also be placed at `~/.config/bmux/themes/<name>.toml` with an optional `base = "<preset>"`, `light = true|false`, and any color token overrides.
+
+**Sidebar critters** (`critters = true` under `[ui]`): Opt-in inline 3-row Braille mascot stages assigned per workspace (`dog`, `octopus`, `t. rex`, `crab`, `ostrich`, `chameleon`, `monkey`, `kangaroo`, `beaver`, `cat`, `elephant`, `penguin`) that animate while an agent in that workspace is working, celebrate on completion, and pause when blocked. Ported from [`benjilx/cli-kit`](https://github.com/benjilx/cli-kit) by Ben Gordon (MIT license).
 
 ## Agent Skill
 
@@ -238,7 +241,7 @@ See [PLAN.md](PLAN.md) for architecture notes, module map, and milestone history
 
 ```sh
 blood check        # typecheck & ownership verification
-blood test         # 76 unit, live PTY/VT, and pkg/verify model-checking tests
+blood test         # 79 unit, live PTY/VT, and pkg/verify model-checking tests
 blood lint --dead  # soundness, style, and dead-code lints
 blood build -o ./bmux
 ```

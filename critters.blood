@@ -1,0 +1,1625 @@
+/// Procedural Braille sidebar critters ported from `benjilx/cli-kit` (`critters.js`, `glitch.js`, `sheet.js`).
+/// Original critters & glitch pen: Copyright (c) 2026 Ben Gordon (Benji, @benjix). MIT license.
+/// https://github.com/benjilx/cli-kit
+namespace bmux
+
+pub const CRITTER_MIN_SIDEBAR_WIDTH: u16 = 18u16
+priv const CRITTER_STILL_SECS: f64 = 0.95
+
+@derive(Copy, Eq, Show)
+pub enum CritterKind {
+    Dog,
+    Octopus,
+    Trex,
+    Crab,
+    Ostrich,
+    Chameleon,
+    Monkey,
+    Kangaroo,
+    Beaver,
+    Cat,
+    Elephant,
+    Penguin,
+}
+
+/// Deterministically assigns one of the 12 critters to a workspace by its stable ID.
+pub fn critter_for_workspace(ws_id: u64) -> CritterKind {
+    let idx = (if ws_id > 0u64 { ws_id - 1u64 } else { 0u64 }) % 12u64
+    match idx {
+        0u64 => .Dog
+        1u64 => .Octopus
+        2u64 => .Trex
+        3u64 => .Crab
+        4u64 => .Ostrich
+        5u64 => .Chameleon
+        6u64 => .Monkey
+        7u64 => .Kangaroo
+        8u64 => .Beaver
+        9u64 => .Cat
+        10u64 => .Elephant
+        _ => .Penguin
+    }
+}
+
+priv fn CritterKind.index(k: CritterKind) -> u64 {
+    match k {
+        .Dog => 0u64
+        .Octopus => 1u64
+        .Trex => 2u64
+        .Crab => 3u64
+        .Ostrich => 4u64
+        .Chameleon => 5u64
+        .Monkey => 6u64
+        .Kangaroo => 7u64
+        .Beaver => 8u64
+        .Cat => 9u64
+        .Elephant => 10u64
+        .Penguin => 11u64
+    }
+}
+
+/// Aggregate workspace agent state driving a workspace critter's animation lifecycle.
+@derive(Copy, Eq, Show)
+pub enum WorkspaceCritterStatus {
+    Idle,
+    Working,
+    Blocked,
+    Error,
+    Done,
+}
+
+/// Computes the aggregate critter status for `ws_id` from a `SessionSnapshot`.
+/// Precedence: `Working` > `Blocked` > unacked `Error` > `Done` > `Idle`.
+pub fn workspace_critter_status(snap: SessionSnapshot, ws_id: u64) -> WorkspaceCritterStatus {
+    let has_blocked = false
+    let has_error = false
+    let has_done = false
+    for p in snap.panes {
+        if p.workspace_id != ws_id { continue }
+        match p.status.state {
+            .Working => return .Working
+            .Blocked => has_blocked = true
+            .Error => if p.status.needs_attention { has_error = true }
+            .Done => has_done = true
+            .Idle => ()
+        }
+    }
+    if has_blocked { return .Blocked }
+    if has_error { return .Error }
+    if has_done { return .Done }
+    .Idle
+}
+
+/// Per-workspace critter animation clock tracked client-side.
+@derive(Copy, Eq, Show)
+pub struct WsCritterClock {
+    pub status: WorkspaceCritterStatus,
+    pub run_secs: f64,
+    pub done_secs: f64,
+    pub was_working: bool,
+}
+
+priv fn WsCritterClock.idle() -> WsCritterClock {
+    WsCritterClock {
+        status: .Idle,
+        run_secs: 0.0,
+        done_secs: -1.0,
+        was_working: false,
+    }
+}
+
+/// Tracks per-workspace critter animation clocks across live `RenderFrame` updates.
+pub struct CritterTracker {
+    pub clocks: Map<u64, WsCritterClock>,
+}
+
+pub fn CritterTracker.new() -> CritterTracker {
+    CritterTracker { clocks: Map.new<u64, WsCritterClock>() }
+}
+
+/// Syncs workspace clocks with `snap` and advances active animations by `dt_secs`.
+pub fn CritterTracker.sync_and_advance(mut tr: CritterTracker, snap: SessionSnapshot, dt_secs: f64) {
+    let dt = std.f64.clamp(dt_secs, 0.0, 0.25)
+    let next_clocks = Map.new<u64, WsCritterClock>()
+    for ws in snap.workspaces {
+        let st = workspace_critter_status(snap, ws.id)
+        let cur = tr.clocks.lookup(ws.id) ?? WsCritterClock.idle()
+        match st {
+            .Working => {
+                if cur.status != .Working { cur.done_secs = -1.0 }
+                cur.run_secs += dt
+                cur.was_working = true
+            }
+            .Done => {
+                if cur.status == .Working || (cur.was_working && cur.done_secs < 0.0) {
+                    cur.done_secs = 0.0
+                } else if cur.done_secs >= 0.0 && cur.done_secs < CRITTER_STILL_SECS {
+                    cur.done_secs = std.f64.min(CRITTER_STILL_SECS, cur.done_secs + dt)
+                }
+                cur.was_working = false
+            }
+            .Blocked => ()
+            .Error => {
+                cur.done_secs = -1.0
+                cur.was_working = false
+            }
+            .Idle => {
+                if cur.done_secs >= 0.0 && cur.done_secs < CRITTER_STILL_SECS {
+                    cur.done_secs = std.f64.min(CRITTER_STILL_SECS, cur.done_secs + dt)
+                } else {
+                    cur.done_secs = -1.0
+                }
+                cur.was_working = false
+            }
+        }
+        cur.status = st
+        next_clocks.insert(ws.id, cur)
+    }
+    tr.clocks = move next_clocks
+}
+
+/// Returns `true` when at least one workspace critter is actively animating (working or celebrating).
+pub fn CritterTracker.needs_animation(tr: CritterTracker) -> bool {
+    for ws_id in tr.clocks.keys_view() {
+        if tr.clocks.lookup(ws_id) is .Some(c) {
+            if c.status == .Working { return true }
+            if c.done_secs >= 0.0 && c.done_secs < CRITTER_STILL_SECS { return true }
+        }
+    }
+    false
+}
+
+/// Returns the clock for `ws_id`, defaulting to a calm idle clock.
+pub fn CritterTracker.clock_for(tr: CritterTracker, ws_id: u64) -> WsCritterClock {
+    tr.clocks.lookup(ws_id) ?? WsCritterClock.idle()
+}
+
+/// One rendered Braille cell of a 3-row critter stage.
+@derive(Copy, Eq, Show)
+pub struct CritterCell {
+    pub mask: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// A rendered `cols × 3` Braille critter stage buffer.
+pub struct CritterFrame {
+    pub cols: u64,
+    pub cells: Vec<CritterCell>,
+}
+
+pub fn CritterFrame.cell(f: CritterFrame, col: u64, row: u64) -> CritterCell {
+    f.cells[row * f.cols + col]
+}
+
+@derive(Copy, Eq, Show)
+priv struct Rgb {
+    r: f64,
+    g: f64,
+    b: f64,
+}
+
+priv fn rgb(r: f64, g: f64, b: f64) -> Rgb { Rgb { r, g, b } }
+priv fn dim_rgb(c: Rgb, k: f64) -> Rgb { Rgb { r: c.r * k, g: c.g * k, b: c.b * k } }
+
+priv struct CritterPalette {
+    white: Rgb,
+    red: Rgb,
+    cyan: Rgb,
+    gold: Rgb,
+    green: Rgb,
+    gray: Rgb,
+    brown: Rgb,
+}
+
+priv fn critter_palette(is_light: bool) -> CritterPalette {
+    if is_light {
+        CritterPalette {
+            white: rgb(34.0, 40.0, 56.0),
+            red: rgb(204.0, 36.0, 48.0),
+            cyan: rgb(0.0, 128.0, 168.0),
+            gold: rgb(196.0, 132.0, 8.0),
+            green: rgb(24.0, 142.0, 68.0),
+            gray: rgb(120.0, 126.0, 140.0),
+            brown: rgb(142.0, 82.0, 38.0),
+        }
+    } else {
+        CritterPalette {
+            white: rgb(255.0, 255.0, 255.0),
+            red: rgb(255.0, 34.0, 46.0),
+            cyan: rgb(0.0, 220.0, 255.0),
+            gold: rgb(255.0, 214.0, 40.0),
+            green: rgb(48.0, 230.0, 96.0),
+            gray: rgb(128.0, 128.0, 136.0),
+            brown: rgb(184.0, 115.0, 62.0),
+        }
+    }
+}
+
+priv fn cr_clamp01(v: f64) -> f64 { std.f64.clamp(v, 0.0, 1.0) }
+priv fn cr_ease(p: f64) -> f64 { p * p * (3.0 - 2.0 * p) }
+priv fn cr_mix(a: f64, b: f64, p: f64) -> f64 { a + (b - a) * p }
+priv fn cr_mod(a: f64, b: f64) -> f64 { std.f64.rem_euclid(a, b) }
+priv fn cr_near(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+priv fn cr_imod(a: i64, b: i64) -> u64 {
+    let r = a % b
+    (if r < 0i64 { r + b } else { r }).to_u64()
+}
+
+@overflow(wrap)
+priv fn cr_rnd(a: i64, b: i64) -> f64 {
+    let ua: u32 = (a & 0xFFFF_FFFFi64).to_u32()
+    let ub: u32 = (b & 0xFFFF_FFFFi64).to_u32()
+    let h: u32 = ua * 374761393u32 + ub * 668265263u32
+    let h2: u32 = (h ^ (h >> 13u32)) * 1274126177u32
+    let h3: u32 = h2 ^ (h2 >> 16u32)
+    h3.to_f64() / 4294967296.0
+}
+
+priv fn cr_seg(x: f64, y: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let dx = c - a
+    let dy = d - b
+    let den = dx * dx + dy * dy
+    let p = cr_clamp01(((x - a) * dx + (y - b) * dy) / (if den == 0.0 { 1.0 } else { den }))
+    std.f64.hypot(x - a - dx * p, y - b - dy * p)
+}
+
+priv fn cr_ground(x: f64, y: f64, far: f64, gap: f64, pal: CritterPalette) -> Option<(Rgb, i32)> {
+    if y > 5.0 && cr_mod(x + far, 11.0) < gap {
+        .Some((pal.gray, 0i32))
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+priv enum ShapeInk {
+    Hole,
+    Solid(Rgb),
+    ChamTint,
+    ChamFar,
+}
+
+@derive(Copy)
+priv enum ShapeKind {
+    Line { x0: f64, y0: f64, x1: f64, y1: f64, r: f64 },
+    Oval { x: f64, y: f64, rx: f64, ry: f64, turn: f64 },
+    Gear { x: f64, y: f64, r: f64, turn: f64 },
+}
+
+priv struct Shape {
+    kind: ShapeKind,
+    ink: ShapeInk,
+}
+
+priv fn sh_line(x0: f64, y0: f64, x1: f64, y1: f64, r: f64, ink: ShapeInk) -> Shape {
+    Shape { kind: .Line { x0, y0, x1, y1, r }, ink }
+}
+
+priv fn sh_oval(x: f64, y: f64, rx: f64, ry: f64, ink: ShapeInk, turn: f64 = 0.0) -> Shape {
+    Shape { kind: .Oval { x, y, rx, ry, turn }, ink }
+}
+
+priv fn push_path(mut list: Vec<Shape>, pts: [(f64, f64)], r: f64, ink: ShapeInk) {
+    if pts.len() < 2u64 { return }
+    for i in 1u64..pts.len() {
+        let (x0, y0) = pts[i - 1u64]
+        let (x1, y1) = pts[i]
+        list.push(sh_line(x0, y0, x1, y1, r, ink))
+    }
+}
+
+priv fn push_leg(
+    mut list: Vec<Shape>,
+    hx: f64,
+    hy: f64,
+    fx: f64,
+    fy: f64,
+    long: f64,
+    bend: f64,
+    r: f64,
+    ink: ShapeInk,
+) {
+    let d_raw = std.f64.hypot(fx - hx, fy - hy)
+    let d = if d_raw == 0.0 { 1.0 } else { d_raw }
+    let h = std.f64.min(2.8, std.f64.sqrt(std.f64.max(0.0, long * long - d * d)) / 2.0) * bend
+    let mx = (hx + fx) / 2.0 - (fy - hy) / d * h
+    let my = (hy + fy) / 2.0 + (fx - hx) / d * h
+    list.push(sh_line(hx, hy, mx, my, r, ink))
+    list.push(sh_line(mx, my, fx, fy, r, ink))
+}
+
+priv fn shape_inside(s: Shape, x: f64, y: f64) -> bool {
+    match s.kind {
+        .Line { x0, y0, x1, y1, r } => cr_seg(x, y, x0, y0, x1, y1) < r
+        .Oval { x: ox, y: oy, rx, ry, turn } => {
+            let dx = x - ox
+            let dy = y - oy
+            let c = std.f64.cos(turn)
+            let n = std.f64.sin(turn)
+            std.f64.hypot((dx * c + dy * n) / rx, (dy * c - dx * n) / ry) < 1.0
+        }
+        .Gear { x: gx, y: gy, r: gr, turn } => {
+            let dx = x - gx
+            let dy = y - gy
+            let rr = std.f64.hypot(dx, dy)
+            let tooth = if std.f64.cos(6.0 * (std.f64.atan2(dy, dx) - turn)) > 0.1 { 1.0 } else { -0.2 }
+            rr > 1.1 && rr < gr + tooth
+        }
+    }
+}
+
+priv fn cham_tint(p: f64, pal: CritterPalette) -> Rgb {
+    let idx = cr_imod(std.f64.floor(p / 21.0).to_i64(), 4i64)
+    match idx {
+        0u64 => pal.red
+        1u64 => pal.gold
+        2u64 => pal.cyan
+        _ => pal.green
+    }
+}
+
+priv fn cham_back_rgb(x: f64, y: f64, far: f64, o: i64, pal: CritterPalette) -> Option<Rgb> {
+    let xi = cr_near(x + 29.5 + far).to_i64() + o
+    let yi = cr_near(y + 5.5).to_i64()
+    let row_shift: i64 = if cr_imod(yi, 4i64) < 2u64 { 0i64 } else { 2i64 }
+    if cr_imod(xi + row_shift, 4i64) == 0u64 && cr_imod(yi, 2i64) == 0u64 {
+        .Some(dim_rgb(cham_tint(x + far, pal), 0.62))
+    } else {
+        .None
+    }
+}
+
+priv fn eval_shapes(
+    shapes: [Shape],
+    x: f64,
+    y: f64,
+    cham_far: f64,
+    cham_late: f64,
+    cham_gone: f64,
+    pal: CritterPalette,
+) -> Option<(Rgb, i32)> {
+    let n = shapes.len()
+    for i in 0u64..n {
+        if shape_inside(shapes[i], x, y) {
+            let prio = (n - i).to_i32() + 5i32
+            match shapes[i].ink {
+                .Hole => return .None
+                .Solid(c) => return .Some((c, prio))
+                .ChamTint => {
+                    if x < cham_gone {
+                        return match cham_back_rgb(x, y, cham_far, 2i64, pal) {
+                            .Some(c) => .Some((c, prio))
+                            .None => .None
+                        }
+                    }
+                    return .Some((cham_tint(x + cham_far - cham_late, pal), prio))
+                }
+                .ChamFar => {
+                    if x < cham_gone {
+                        return match cham_back_rgb(x, y, cham_far, 2i64, pal) {
+                            .Some(c) => .Some((c, prio))
+                            .None => .None
+                        }
+                    }
+                    return .Some((dim_rgb(cham_tint(x + cham_far - cham_late, pal), 0.6), prio))
+                }
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum SceneExtra {
+    None,
+    Ground { far: f64, gap: f64 },
+    CatGround,
+    Trex {
+        run: bool,
+        bx: f64,
+        by: f64,
+        scale: f64,
+        close: f64,
+        f: f64,
+        hit: f64,
+        roar: f64,
+        rage: f64,
+        open: f64,
+        up: f64,
+        t: f64,
+    },
+    Ostrich { run: bool, far: f64 },
+    Chameleon { far: f64, late: f64, gone: f64, ex: f64, ey: f64 },
+    Beaver { run: bool, front: f64, level: f64, t: f64, u: f64, v: f64 },
+    Penguin { run: bool, far: f64 },
+}
+
+priv struct CritterScene {
+    shapes: Vec<Shape>,
+    extra: SceneExtra,
+}
+
+priv fn art_char(rows: [str], x: f64, y: f64) -> u8 {
+    let ry = std.f64.floor(y).to_i64()
+    if ry < 0i64 || ry.to_u64() >= rows.len() { return 0u8 }
+    let row = rows[ry.to_u64()]
+    let rx = std.f64.floor(x).to_i64()
+    if rx < 0i64 || rx.to_u64() >= row.len() { return 0u8 }
+    let b = row.byte(rx.to_u64())
+    if b == '.' { 0u8 } else { b }
+}
+
+priv fn trex_pic(scene: CritterScene, pal: CritterPalette, x: f64, y: f64) -> Option<(Rgb, i32)> {
+    let .Trex { run, f, roar, rage, open, up, .. } = scene.extra else { return .None }
+    let head = ["..##########..", ".###oo########", "##############", "##############", "#####w.w.w.w.."]
+    let jaw = ["####..........", "############.."]
+    let body = [
+        "....................#####",
+        "#................#########",
+        "####...........###########",
+        ".#######################..",
+        "...####################...",
+    ]
+    let c = x + 16.0
+    let r = y + 6.0
+    let hx = c - 20.0 - rage
+    let hy = r - up
+    if !run && hx > 5.0 && hx < 13.0 && hy >= 4.0 && hy < 5.0 {
+        return .Some((pal.green, 60i32))
+    }
+    let hk = art_char(head, hx, hy)
+    if hk != 0u8 {
+        if hk == 'o' { return .None }
+        if hk == 'w' {
+            return .Some((if roar > 0.3 { pal.white } else { pal.green }, 60i32))
+        }
+        return .Some((pal.green, 60i32))
+    }
+    if art_char(jaw, hx + open * 0.35, hy - 4.0 - open) != 0u8 {
+        return .Some((pal.green, 60i32))
+    }
+    if open > 0.8 && hx > 4.0 && hx < 10.0 - open * 0.3 && hy >= 4.0 && hy < 5.0 + open {
+        return if hy > 4.8 { .Some((pal.red, 58i32)) } else { .None }
+    }
+    let wag = if c < 13.0 {
+        (if run { 1.1 * std.f64.sin(f - (13.0 - c) * 0.16) } else { 0.0 }) * (13.0 - c) / 13.0
+    } else {
+        0.0
+    }
+    if art_char(body, c, r - 3.0 - wag) != 0u8 {
+        return .Some((pal.green, 40i32))
+    }
+    eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal)
+}
+
+priv fn cham_solid(shapes: [Shape], gone: f64, x: f64, y: f64) -> bool {
+    if x < gone { return false }
+    for s in shapes {
+        if shape_inside(s, x, y) { return true }
+    }
+    false
+}
+
+priv fn eval_scene(scene: CritterScene, pal: CritterPalette, x: f64, y: f64) -> Option<(Rgb, i32)> {
+    match scene.extra {
+        .None => eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal)
+        .Ground { far, gap } => {
+            if eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal) is .Some(c) {
+                return .Some(c)
+            }
+            cr_ground(x, y, far, gap, pal)
+        }
+        .CatGround => {
+            if eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal) is .Some(c) {
+                return .Some(c)
+            }
+            if x > 9.4 { cr_ground(x, y, 0.0, 11.0, pal) } else { .None }
+        }
+        .Trex { run, bx, by, scale, close, f, hit, t, .. } => {
+            if trex_pic(scene, pal, (x - bx) / scale, (y - by + 6.0) / scale - 6.0) is .Some(c) {
+                return .Some(c)
+            }
+            if hit > 0.05 {
+                let k = std.f64.floor(f / std.f64.PI + 0.1).to_i64()
+                for i in 0i64..7i64 {
+                    let dx = x - bx - 13.0 * close + (cr_rnd(k, i) - 0.5) * 52.0
+                    let dy = y - 5.0 + 8.0 * (1.0 - hit) * cr_rnd(i, 7i64)
+                    if std.f64.hypot(dx, dy) < 0.75 {
+                        return .Some((pal.gold, 1i32))
+                    }
+                }
+            }
+            let bump: f64 = if hit > 0.4 && cr_mod(cr_near(x), 5.0) < 2.0 { 1.0 } else { 0.0 }
+            cr_ground(x, y - bump, if run { t * 30.0 } else { 0.0 }, if run { 8.0 } else { 11.0 }, pal)
+        }
+        .Ostrich { run, far } => {
+            if eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal) is .Some(c) {
+                return .Some(c)
+            }
+            if run {
+                let wx = cr_mod(x + far, 41.0) - 20.0
+                let wy = y + 4.8
+                if wy > 0.0 && wy < 8.0 && std.f64.abs(wx) < wy * 0.72 + 0.3 {
+                    if std.f64.abs(wx) < 0.8 && ((wy > 2.6 && wy < 5.0) || (wy > 6.0 && wy < 7.0)) {
+                        return .None
+                    }
+                    return .Some((pal.red, 1i32))
+                }
+                let ys: [f64; 4] = [-5.2, -2.8, 0.4, 3.2]
+                for i in 0u64..4u64 {
+                    let z = far * (0.9 + i.to_f64() * 0.13)
+                    let k = std.f64.floor((x + z) / 34.0).to_i64()
+                    let ii = i.to_i64()
+                    if std.f64.abs(y - ys[i]) < 0.5
+                        && cr_mod(x + z, 34.0) < 5.0 + 9.0 * cr_rnd(k, ii)
+                        && cr_rnd(k, ii + 40i64) < 0.5
+                    {
+                        return .Some((pal.gray, 0i32))
+                    }
+                }
+            }
+            cr_ground(x, y, if run { far } else { 0.0 }, if run { 8.0 } else { 11.0 }, pal)
+        }
+        .Chameleon { far, late, gone, ex, ey } => {
+            if eval_shapes(scene.shapes.view_of(), x, y, far, late, gone, pal) is .Some((c, p)) {
+                return .Some((c, p))
+            }
+            let sv = scene.shapes.view_of()
+            if std.f64.hypot(x - ex, y - ey) < 5.4
+                || cham_solid(sv, gone, x - 2.0, y)
+                || cham_solid(sv, gone, x + 2.0, y)
+                || cham_solid(sv, gone, x, y - 1.5)
+                || cham_solid(sv, gone, x, y + 1.5)
+            {
+                return .None
+            }
+            match cham_back_rgb(x, y, far, 0i64, pal) {
+                .Some(c) => .Some((c, 0i32))
+                .None => .None
+            }
+        }
+        .Beaver { run, front, level, t, u, v } => {
+            if eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal) is .Some(c) {
+                return .Some(c)
+            }
+            let wt = if run { t * 7.0 } else { (t - u) * 7.0 + v * 4.0 }
+            if x > front + std.f64.sin(y * 1.4 + t * 9.0) * 0.6 && y > level + 0.7 * std.f64.sin(x * 0.8 + wt) {
+                return .Some((pal.cyan, 0i32))
+            }
+            cr_ground(x, y, 0.0, 11.0, pal)
+        }
+        .Penguin { run, far } => {
+            if eval_shapes(scene.shapes.view_of(), x, y, 0.0, 0.0, -40.0, pal) is .Some(c) {
+                return .Some(c)
+            }
+            if !run {
+                return cr_ground(x, y, 0.0, 11.0, pal)
+            }
+            let gap = 58.0
+            let w = cr_mod(x + far, gap) - 35.0
+            let top = if std.f64.abs(w) < 8.0 {
+                5.0 - 2.4 * std.f64.cos(w / 8.0 * std.f64.PI / 2.0)
+            } else {
+                5.0
+            }
+            if y > top {
+                if y > 5.0 && cr_mod(x + far, 11.0) > 8.0 && std.f64.abs(w) > 8.0 {
+                    return .None
+                }
+                return .Some((if std.f64.abs(w) < 8.0 { pal.white } else { pal.gray }, 0i32))
+            }
+            let ys: [f64; 3] = [-5.0, -2.6, 0.6]
+            for i in 0u64..3u64 {
+                if std.f64.abs(y - ys[i]) < 0.5 {
+                    let g = x + far * (0.9 + i.to_f64() * 0.1)
+                    let m = std.f64.floor(g / 30.0).to_i64()
+                    let ii = i.to_i64()
+                    if cr_mod(g, 30.0) < 4.0 + 8.0 * cr_rnd(m, ii + 3i64) && cr_rnd(m, ii + 60i64) < 0.55 {
+                        return .Some((pal.gray, 0i32))
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn build_dog(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let shapes: Vec<Shape> = []
+    if u >= 0.1 {
+        let v = u - 0.1
+        let tug = 1.2 * std.f64.sin(v * 26.0) * std.f64.max(0.0, 1.0 - v / 0.75)
+        let hx = 7.0 + tug
+        let hy = -2.4
+        shapes.push(sh_oval(hx - 0.6, hy - 0.6, 0.75, 0.75, .Hole))
+        shapes.push(sh_line(hx + 1.6, hy - 1.0, hx + 2.7, hy + 1.6, 1.0, .Solid(pal.gold)))
+        shapes.push(sh_oval(hx, hy, 2.4, 2.0, .Solid(pal.white)))
+        shapes.push(sh_line(hx, hy + 0.6, hx - 3.8, hy + 0.8, 1.1, .Solid(pal.white)))
+        push_path(mut shapes, [(hx - 5.0, hy + 0.4), (hx - 8.0, hy - 1.4), (hx - 11.5, hy - 2.2)], 0.85, .Solid(pal.red))
+        push_path(mut shapes, [(hx - 11.5, hy - 2.2), (-9.5, -4.6), (-12.6, -2.6), (-11.6, 0.4), (-9.0, 1.4)], 0.75, .Solid(pal.white))
+        shapes.push(sh_line(7.6, 1.0, hx + 0.8, hy + 1.0, 1.6, .Solid(pal.white)))
+        shapes.push(sh_line(-8.4, 1.7, 7.4, 1.5, 1.75, .Solid(pal.white)))
+        for x in [-9.0f64, 7.6] {
+            shapes.push(sh_line(x, 2.0, x - 0.3, 5.2, 0.95, .Solid(pal.white)))
+        }
+        for x in [-6.0f64, 4.8] {
+            shapes.push(sh_line(x, 2.0, x + 0.2, 5.0, 0.8, .Solid(pal.gray)))
+        }
+        return CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+    }
+
+    let len = 1.7
+    let n = std.f64.floor(t / len).to_i64()
+    let q = cr_mod(t, len) / len
+    let d: f64 = if cr_imod(n, 2i64) == 1u64 { -1.0 } else { 1.0 }
+    let spin_f = if q < 0.85 { q * q * 1.18 } else { cr_mix(0.8526, 1.0, std.f64.sin((q - 0.85) / 0.15 * std.f64.PI / 2.0)) }
+    let a = std.f64.PI / 2.0 + 1.55 + 6.0 * std.f64.PI * spin_f
+    let cx = 9.0 * std.f64.sin(t * 1.85) + 2.0 * std.f64.sin(t * 5.1)
+    let rad = 10.0
+
+    let bits: Vec<(f64, Shape)> = []
+    for i in 0u64..7u64 {
+        let b0 = a - i.to_f64() * 0.36
+        let b1 = a - (i + 1u64).to_f64() * 0.36
+        let px = cx + d * rad * std.f64.cos(b0)
+        let py = -0.3 + 1.5 * std.f64.sin(b0)
+        let pz = std.f64.sin(b0)
+        let ox = cx + d * rad * std.f64.cos(b1)
+        let oy = -0.3 + 1.5 * std.f64.sin(b1)
+        let oz = std.f64.sin(b1)
+        let col = if pz < -0.45 { pal.gray } else { pal.white }
+        bits.push(((pz + oz) / 2.0, sh_line(px, py, ox, oy, 1.9, .Solid(col))))
+    }
+    let legs: [(f64, u8); 4] = [(0.1, 0u8), (0.45, 1u8), (2.1, 1u8), (2.45, 0u8)]
+    for (b, k) in legs {
+        let bp = a - b
+        let px = cx + d * rad * std.f64.cos(bp)
+        let py = -0.3 + 1.5 * std.f64.sin(bp)
+        let pz = std.f64.sin(bp)
+        let phase = t * 30.0 + k.to_f64() * std.f64.PI + b
+        let bf = bp + 0.38 * std.f64.sin(phase)
+        let fx = cx + d * rad * std.f64.cos(bf)
+        let fy = 4.4 + 0.8 * pz - 1.2 * std.f64.max(0.0, std.f64.cos(phase))
+        let col = if k == 1u8 || pz < -0.45 { pal.gray } else { pal.white }
+        bits.push((pz - 0.02, sh_line(px, py + 1.0, fx, fy, 0.85, .Solid(col))))
+    }
+    let hb = a + 0.42
+    let hx = cx + d * rad * std.f64.cos(hb)
+    let hy = -0.3 + 1.5 * std.f64.sin(hb) - 2.4
+    let hz = std.f64.sin(hb)
+    let mb = a + 0.88
+    let mx = cx + d * rad * std.f64.cos(mb)
+    let my = -0.3 + 1.5 * std.f64.sin(mb) - 1.8
+    let eb = a + 0.2
+    let ex = cx + d * rad * std.f64.cos(eb)
+    let ey = -0.3 + 1.5 * std.f64.sin(eb) - 3.6
+    let e2b = a + 0.06
+    let e2x = cx + d * rad * std.f64.cos(e2b)
+    let e2y = -0.3 + 1.5 * std.f64.sin(e2b) - 1.6
+    let eyeb = a + 0.56
+    let eyex = cx + d * rad * std.f64.cos(eyeb)
+    let eyey = -0.3 + 1.5 * std.f64.sin(eyeb) - 3.0
+    let hcol = if hz < -0.45 { pal.gray } else { pal.white }
+    bits.push((hz + 0.3, sh_oval(eyex, eyey, 0.6, 0.6, .Hole)))
+    bits.push((hz + 0.2, sh_line(ex, ey, e2x, e2y, 1.05, .Solid(pal.gold))))
+    bits.push((hz + 0.1, sh_oval(hx, hy, 2.5, 2.1, .Solid(hcol))))
+    bits.push((hz + 0.1, sh_line(hx, hy + 0.4, mx, my, 1.1, .Solid(hcol))))
+
+    let wag = 0.8 * std.f64.sin(t * 22.0)
+    let t_angles: [(f64, f64); 4] = [
+        (a - 2.6, 0.6),
+        (a - 3.1, 2.0 + wag * 0.4),
+        (a - 3.6, 3.0 + wag),
+        (a - 4.15, 3.2 + wag),
+    ]
+    for i in 0u64..3u64 {
+        let (ba, ua) = t_angles[i]
+        let (bb, ub) = t_angles[i + 1u64]
+        let x0 = cx + d * rad * std.f64.cos(ba)
+        let y0 = -0.3 + 1.5 * std.f64.sin(ba) - ua
+        let z0 = std.f64.sin(ba)
+        let x1 = cx + d * rad * std.f64.cos(bb)
+        let y1 = -0.3 + 1.5 * std.f64.sin(bb) - ub
+        let col = if i > 1u64 { pal.red } else if z0 < -0.45 { pal.gray } else { pal.white }
+        let r = if i > 1u64 { 0.95 } else { 0.85 }
+        bits.push((z0, sh_line(x0, y0, x1, y1, r, .Solid(col))))
+    }
+
+    bits.sort_by { a, b =>
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+    }
+    for (_, s) in move bits { shapes.push(move s) }
+    for i in 0i64..7i64 {
+        let phase = t * 2.6 + i.to_f64() / 7.0
+        let l = cr_mod(phase, 1.0)
+        let k = std.f64.floor(phase).to_i64()
+        let s: f64 = if cr_rnd(k, i) < 0.5 { -1.0 } else { 1.0 }
+        shapes.push(sh_oval(cx + s * (11.0 + 11.0 * l), 5.0 - 5.0 * l * cr_rnd(k, i + 9i64), 0.7, 0.7, .Solid(pal.gold)))
+    }
+    CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+}
+
+priv fn octo_spot(i: i64) -> f64 {
+    let spots: [f64; 6] = [-15.0, 12.0, -5.0, 17.0, -11.0, 6.0]
+    spots[cr_imod(i, 6i64)]
+}
+
+priv fn build_octopus(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let len = 0.95
+    let n = std.f64.floor(t / len).to_i64()
+    let q = cr_mod(t, len)
+    let done = if u < 0.0 { 0.0 } else { cr_ease(cr_clamp01(u / 0.3)) }
+    let was = if u < 0.0 { t } else { t - u }
+    let wn = std.f64.floor(was / len).to_i64()
+    let home = cr_mix(octo_spot(wn), octo_spot(wn + 1i64), cr_ease(cr_clamp01(cr_mod(was, len) / 0.5)))
+    let go = cr_clamp01(q / 0.5)
+    let jet = if u < 0.0 { std.f64.sin(std.f64.PI * go) } else { 0.0 }
+    let way: f64 = if octo_spot(n + 1i64) > octo_spot(n) { 1.0 } else { -1.0 }
+    let cx = if u < 0.0 { cr_mix(octo_spot(n), octo_spot(n + 1i64), cr_ease(go)) } else { cr_mix(home, 0.0, done) }
+    let hop = if u < 0.0 { 0.0 } else { 1.6 * std.f64.sin(std.f64.PI * cr_clamp01((u - 0.2) / 0.4)) }
+    let cy = (if u < 0.0 { 0.5 * std.f64.sin(t * 4.0) } else { 0.0 }) - 0.3 + 0.8 * done - hop
+    let tx = cx + way * 5.5 * jet
+    let ty = cr_mix(cy - 2.2, cy - 0.3, jet)
+
+    let shapes: Vec<Shape> = []
+    shapes.push(sh_oval(cx - 1.6 + way * jet, cy + 0.2, 0.75, 1.05, .Hole))
+    shapes.push(sh_oval(cx + 1.6 + way * jet, cy + 0.2, 0.75, 1.05, .Hole))
+    shapes.push(sh_line(cx, cy, tx, ty, 3.2 - 0.3 * jet, .Solid(pal.white)))
+
+    let tip_cols: [Rgb; 3] = [pal.red, pal.gold, pal.cyan]
+    for i in 0u64..8u64 {
+        let fi = i.to_f64()
+        let k = fi - 3.5
+        let s: f64 = if k < 0.0 { -1.0 } else { 1.0 }
+        let m = std.f64.abs(k) + 0.5
+        let w = std.f64.sin(t * (5.0 + fi * 1.3) + fi * 2.0)
+        let w2 = std.f64.cos(t * (6.0 + fi * 0.9) + fi * 3.0)
+        let bx = cx + k * 0.75
+        let by = cy + 2.0
+        let up = if u < 0.0 { 0.0 } else { cr_ease(cr_clamp01((u - 0.12 - m * 0.05) / 0.32)) }
+        let wave = if u < 0.0 { 0.0 } else { std.f64.sin((u - 0.4) * 26.0 + fi) * std.f64.max(0.0, 1.0 - u / 0.9) }
+
+        let e1x = cr_mix(cr_mix(cx + k * 2.9, cx - way * 5.0, jet), s * m * 3.0, up)
+        let e1y = std.f64.clamp(cr_mix(cr_mix(cy + 3.6 + w * 0.8, cy + 1.5 + k * 0.4, jet), 3.9, up), -5.0, 5.0)
+        let e2x = cr_mix(cr_mix(cx + k * 4.6 + w2 * 1.2, cx - way * (10.0 + m), jet), s * (m * 5.4 + 1.6), up)
+        let e2y = std.f64.clamp(cr_mix(cr_mix(cy + 3.2 - w * 1.9 - m * 0.5, cy + 1.0 + k * 0.75 + w * 0.5, jet), 2.4 - m * 0.2, up), -5.0, 5.0)
+        let e3x = cr_mix(cr_mix(cx + k * 5.5 + w * 1.6, cx - way * (14.0 + 1.4 * fi), jet), s * (m * 5.6 + 2.6) + wave, up)
+        let e3y = std.f64.clamp(cr_mix(cr_mix(cy + 3.0 + w2 * 2.6 - m * 0.7, cy + 0.8 + k * 1.05 + w2 * 0.7, jet), -4.3, up), -5.0, 5.0)
+
+        let tip_c = if up > 0.5 { pal.green } else { tip_cols[i % 3u64] }
+        let arm_c = if cr_imod(std.f64.floor(std.f64.abs(k)).to_i64(), 2i64) == 1u64 { pal.white } else { pal.gray }
+        shapes.push(sh_oval(e3x, e3y, 1.25, 1.25, .Solid(tip_c)))
+        shapes.push(sh_line(bx, by, e1x, e1y, 1.1, .Solid(arm_c)))
+        shapes.push(sh_line(e1x, e1y, e2x, e2y, 0.9, .Solid(arm_c)))
+        shapes.push(sh_line(e2x, e2y, e3x, e3y, 0.75, .Solid(arm_c)))
+    }
+    if u < 0.4 {
+        for i in 0i64..6i64 {
+            let phase = t * 1.3 + i.to_f64() / 6.0
+            let l = cr_mod(phase, 1.0)
+            let k = std.f64.floor(phase).to_i64()
+            shapes.push(sh_oval(cx - way * (8.0 + 20.0 * l * cr_rnd(k, i)), 4.0 - 9.5 * l, 0.7, 0.7, .Solid(pal.cyan)))
+        }
+    }
+    CritterScene { shapes, extra: .None }
+}
+
+priv fn build_trex(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let v = u - 0.1
+    let q = cr_mod(t + 0.35, 2.3) / 2.3
+    let close = if run { cr_ease(cr_clamp01((q - 0.3) / 0.24)) * (1.0 - cr_ease(cr_clamp01((q - 0.8) / 0.16))) } else { 0.0 }
+    let scale = 1.0 + 0.75 * close
+    let f = t * 2.0 * std.f64.PI * 1.35
+    let hit = if run { std.f64.max(0.0, 1.0 - cr_mod(f / std.f64.PI + 0.1, 1.0) * 3.0) } else { 0.0 }
+    let bx = if run { 4.5 * std.f64.sin(t * 2.1) * (1.0 - close) - 2.0 - 13.0 * close } else { -3.0 }
+    let by = if run { (if hit > 0.5 { 0.9 } else { 0.0 }) * (1.0 - close) - 0.5 * std.f64.abs(std.f64.sin(f)) } else { 0.0 }
+    let roar = if run { cr_clamp01((close - 0.35) * 2.2) * (0.8 + 0.2 * std.f64.sin(t * 44.0)) } else { 0.0 }
+    let rage = if roar > 0.3 { 0.7 * std.f64.sin(t * 50.0) } else { 0.0 }
+    let clap = if run { 0.0 } else if v < 0.8 { std.f64.abs(std.f64.sin(v * 3.0 * std.f64.PI / 0.8)) } else { 0.0 }
+    let open = if run { 0.5 * std.f64.max(0.0, std.f64.sin(f)) * (1.0 - roar) + 2.3 * roar } else { 0.0 }
+    let up = -0.2 * roar
+
+    let shapes: Vec<Shape> = []
+    let legs: [(f64, bool); 2] = [(0.0, false), (std.f64.PI, true)]
+    for (o, far) in legs {
+        let c = f + o
+        let ink = ShapeInk.Solid(if far { pal.gray } else { pal.green })
+        let hip = if far { -0.5 } else { -4.0 }
+        let fx = if run { hip + 4.6 * std.f64.cos(c) } else { hip - 0.5 }
+        let fy = if run { 5.0 - 2.8 * std.f64.max(0.0, std.f64.sin(c)) } else { 5.0 }
+        shapes.push(sh_line(fx, fy, fx + 2.4, fy, 0.75, ink))
+        push_leg(mut shapes, hip, 1.4, fx, fy, 5.4, -1.0, if far { 0.9 } else { 1.2 }, ink)
+    }
+    if run {
+        let w = 0.8 * std.f64.sin(f * 2.0)
+        push_path(mut shapes, [(7.0, 1.0), (9.6, 2.2 + w), (11.0, 1.4 + w)], 0.6, .Solid(pal.green))
+    } else {
+        for g in [-1.0f64, 1.0] {
+            let y = 2.7 + g * (1.95 - 0.8 * clap)
+            shapes.push(sh_oval(13.0, y + g * 0.1, 1.5, 0.8, .Solid(pal.green)))
+            push_path(mut shapes, [(6.5, 1.8), (9.4, 2.7 + g * (1.5 - 0.4 * clap)), (12.0, y)], 0.6, .Solid(pal.green))
+        }
+    }
+    CritterScene {
+        shapes,
+        extra: .Trex { run, bx, by, scale, close, f, hit, roar, rage, open, up, t },
+    }
+}
+
+priv fn crab_spot(i: i64) -> f64 {
+    let spots: [f64; 8] = [-14.0, 13.0, -2.0, 14.0, -9.0, 6.0, -14.0, 3.0]
+    spots[cr_imod(i, 8i64)]
+}
+
+priv fn crab_place(v: f64) -> f64 {
+    let len = 0.62
+    let k = std.f64.floor(v / len).to_i64()
+    cr_mix(crab_spot(k), crab_spot(k + 1i64), cr_ease(cr_clamp01(cr_mod(v, len) / len / 0.74)))
+}
+
+priv fn build_crab(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let len = 0.62
+    let q = cr_mod(t, len) / len
+    let done = if u < 0.0 { 0.0 } else { cr_ease(cr_clamp01(u / 0.3)) }
+    let cx = if u < 0.0 { crab_place(t) } else { cr_mix(crab_place(t - u), -3.0, done) }
+    let go = if u < 0.0 { q < 0.74 } else { u < 0.3 }
+    let cy = 1.0 + (if go { 0.5 * std.f64.sin(t * 40.0) } else { 0.0 }) - (if u > 0.3 { 0.9 * std.f64.sin(std.f64.PI * cr_clamp01((u - 0.3) / 0.25)) } else { 0.0 })
+    let lean = if u < 0.0 && go {
+        (if crab_place(t + 0.03) > cx { 1.0 } else { -1.0 }) * std.f64.sin(std.f64.PI * cr_clamp01(q / 0.74))
+    } else {
+        0.0
+    }
+    let lift = if u < 0.0 { 0.0 } else { cr_ease(cr_clamp01((u - 0.2) / 0.35)) }
+
+    let shapes: Vec<Shape> = []
+    if lift > 0.05 {
+        let gbx = cx + (10.5 + 1.2 * lift)
+        let gby = cy - 2.0 - 0.9 * lift
+        shapes.push(Shape { kind: .Gear { x: cr_near(gbx + 4.4 * lift), y: cr_near(gby - 0.4 * lift), r: 3.1 * lift, turn: u * 5.0 }, ink: .Solid(pal.gold) })
+    }
+    for s in [-1.0f64, 1.0] {
+        let ex = cx + s * 2.1 - lean * 1.6
+        shapes.push(sh_oval(ex, cy - 4.6, 0.5, 0.5, .Hole))
+        shapes.push(sh_oval(ex, cy - 4.5, 1.35, 1.35, .Solid(pal.white)))
+        shapes.push(sh_line(cx + s * 1.8, cy - 1.5, ex, cy - 3.5, 0.55, .Solid(pal.red)))
+    }
+    shapes.push(sh_line(cx - 1.6, cy + 0.9, cx + 1.6, cy + 0.9, 0.5, .Hole))
+    shapes.push(sh_oval(cx, cy, 6.6, 2.7, .Solid(pal.red)))
+    for s in [-1.0f64, 1.0] {
+        let hold = if s > 0.0 { lift } else { 0.0 }
+        let snap = if u < 0.0 {
+            0.5 + 0.5 * std.f64.sin(t * 19.0 + s)
+        } else if s > 0.0 {
+            0.75
+        } else {
+            0.5 * (1.0 - cr_clamp01(u / 0.9)) * (1.0 + std.f64.sin(u * 24.0)) + 0.12
+        }
+        let bx = cx + s * (10.5 + 1.2 * hold)
+        let by = cy - 2.0 - 0.9 * hold + (if u < 0.0 { 1.1 * std.f64.sin(t * 9.0 + s * 2.0) } else { 0.0 })
+        let an = s * 0.35
+        for o in [-1.0f64, 1.0] {
+            let g = an + o * (0.18 + 0.62 * snap)
+            shapes.push(sh_line(bx + 1.7 * std.f64.sin(g + o * 0.5), by - std.f64.cos(g), bx + 4.2 * std.f64.sin(g), by - 3.6 * std.f64.cos(g), 0.95, .Solid(pal.red)))
+        }
+        shapes.push(sh_oval(bx, by, 1.9, 1.7, .Solid(pal.red)))
+        push_path(mut shapes, [(cx + s * 5.4, cy - 0.2), (cx + s * 8.6, cy + 0.5), (bx, by)], 0.85, .Solid(pal.red))
+        for i in 0u64..3u64 {
+            let fi = i.to_f64()
+            let f = if go { t * 34.0 + fi * 2.1 + s } else { fi }
+            let x = cx + s * (6.0 + fi * 2.6)
+            let col = if i == 1u64 { dim_rgb(pal.red, 0.62) } else { pal.red }
+            push_path(
+                mut shapes,
+                [
+                    (cx + s * (4.0 - fi), cy + 1.0),
+                    (x - s * 0.8, cy + 1.2 - fi * 0.3),
+                    (x + 1.4 * std.f64.cos(f) * (1.0 - done), 5.0 - (if go { 1.6 * std.f64.max(0.0, std.f64.sin(f)) } else { 0.0 })),
+                ],
+                0.7,
+                .Solid(col),
+            )
+        }
+    }
+    if u < 0.0 && go {
+        for i in 0i64..6i64 {
+            let phase = t * 3.0 + i.to_f64() / 6.0
+            let l = cr_mod(phase, 1.0)
+            let k = std.f64.floor(phase).to_i64()
+            shapes.push(sh_oval(cx - lean * (12.0 + 12.0 * l), 5.0 - 4.0 * l * cr_rnd(k, i), 0.7, 0.7, .Solid(pal.gold)))
+        }
+    }
+    CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+}
+
+priv fn build_ostrich(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let a = t * 2.0 * std.f64.PI * 2.7
+    let bx = if run { 5.0 * std.f64.sin(t * 1.7) - 4.0 } else { -5.0 }
+    let by = if run { -0.9 - 0.7 * std.f64.abs(std.f64.sin(a)) } else { 0.1 }
+    let v = u - 0.1
+    let far = t * 78.0
+    let down = if run { 0.0 } else { cr_ease(cr_clamp01(v / 0.16)) }
+    let shake = if run { 0.0 } else { std.f64.sin(v * 34.0) * std.f64.max(0.0, 1.0 - v / 0.8) }
+
+    let shapes: Vec<Shape> = []
+    if run {
+        let nx = bx + 8.2 + 0.9 * std.f64.sin(a * 2.0)
+        let ny = -4.4 + 0.4 * std.f64.cos(a * 2.0)
+        shapes.push(sh_oval(nx + 0.4, ny - 0.3, 0.5, 0.5, .Hole))
+        shapes.push(sh_line(nx + 1.8, ny + 0.3, nx + 4.0, ny + 0.6, 0.7, .Solid(pal.gold)))
+        shapes.push(sh_oval(nx + 0.3, ny, 1.75, 1.35, .Solid(pal.white)))
+        push_path(mut shapes, [(bx + 3.8, by - 0.4), (bx + 6.4, by - 0.7), (nx - 0.4, ny + 0.4)], 0.8, .Solid(pal.white))
+    } else {
+        let hx = bx + 13.5
+        shapes.push(sh_oval(hx, 5.8, 5.2, 1.9 + 0.5 * down, .Solid(pal.gold)))
+        push_path(mut shapes, [(bx + 4.0, by - 0.6), (bx + 8.6, by - 2.6 + 1.2 * down), (hx - 1.4, cr_mix(0.0, 2.0, down)), (hx, 5.0)], 0.9, .Solid(pal.white))
+        if v < 0.55 {
+            for i in 0i64..8i64 {
+                shapes.push(sh_oval(
+                    hx + (cr_rnd(i, 2i64) - 0.5) * 50.0 * v,
+                    4.0 - 26.0 * v * (0.5 + cr_rnd(i, 3i64) * 0.5) + 56.0 * v * v,
+                    0.75,
+                    0.75,
+                    .Solid(pal.gold),
+                ))
+            }
+        }
+    }
+    shapes.push(sh_line(bx - 1.5, by + 0.2, bx + 1.8, by + 0.5, 0.7, .Solid(pal.gray)))
+    shapes.push(sh_oval(bx, by, 5.4, 2.6, .Solid(pal.white), if run { -0.1 } else { 0.12 }))
+    for k in [-0.7f64, 0.0, 0.7] {
+        let tail_dy = if run { 0.5 * std.f64.sin(a * 2.0 + k) } else { -1.2 + shake * 0.9 }
+        shapes.push(sh_line(bx - 4.0, by - 0.6, bx - 8.0 + std.f64.abs(k) * 0.6, by - 1.8 + k * 1.9 + tail_dy, 0.85, .Solid(pal.gray)))
+    }
+    let legs: [(f64, f64, Rgb); 2] = [(0.0, 0.95, pal.white), (std.f64.PI, 0.85, pal.gray)]
+    for (o, r, col) in legs {
+        let f = a + o
+        if run {
+            push_leg(mut shapes, bx + 0.2, by + 1.8, bx + 0.4 + 7.4 * std.f64.cos(f), 5.1 - 3.6 * std.f64.max(0.0, -std.f64.sin(f)), 8.0, -1.0, r, .Solid(col))
+        } else {
+            push_leg(mut shapes, bx + (if o > 0.0 { 1.6 } else { -0.6 }), by + 1.8, bx + (if o > 0.0 { 2.4 } else { -1.6 }), 5.1, 4.2, -1.0, r, .Solid(col))
+        }
+    }
+    if run {
+        for i in 0i64..6i64 {
+            let phase = t * 3.0 + i.to_f64() / 6.0
+            let l = cr_mod(phase, 1.0)
+            let k = std.f64.floor(phase).to_i64()
+            shapes.push(sh_oval(bx - 5.0 - 15.0 * l, 5.0 - 4.5 * l * cr_rnd(k, i), 0.7, 0.7, .Solid(pal.gold)))
+        }
+    }
+    CritterScene { shapes, extra: .Ostrich { run, far } }
+}
+
+priv fn build_chameleon(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.0
+    let mu = std.f64.min(u, 0.4)
+    let tt = if run { t } else { t - u + mu - mu * mu / 0.8 }
+    let far = tt * 27.0
+    let late = if run { 13.0 } else { 13.0 * (1.0 - cr_ease(cr_clamp01(u / 0.45))) }
+    let gone = if run { -40.0 } else { cr_mix(-24.0, 18.0, cr_clamp01((u - 0.45) / 0.5)) }
+    let a = tt * 2.0 * std.f64.PI * 1.9
+    let k = if run { 1.0 } else { 1.0 - cr_clamp01(u / 0.4) }
+    let cx = 5.0 * std.f64.sin(tt * 1.6) * k - 2.0
+    let by = -0.2 - 0.5 * std.f64.abs(std.f64.sin(a)) * k
+    let hx = cx + 8.6
+    let hy = by - 1.5
+    let ex = cr_near(hx + 0.5)
+    let ey = -2.0
+    let look_tbl: [f64; 4] = [0.0, 1.0, 0.0, -1.0]
+    let look = if run { look_tbl[cr_imod(std.f64.floor(t * 2.6).to_i64(), 4i64)] } else { 0.0 }
+    let q = cr_mod(t, 1.5)
+    let out = if run {
+        std.f64.sin(std.f64.PI * cr_clamp01((q - 0.9) / 0.34))
+    } else {
+        std.f64.sin(std.f64.PI * cr_clamp01((u - 0.05) / 0.3))
+    }
+
+    let shapes: Vec<Shape> = []
+    shapes.push(sh_oval(ex + look, ey, 1.0, 1.0, .Hole))
+    shapes.push(sh_oval(ex, ey, 2.6, 2.6, .Solid(pal.white)))
+    shapes.push(sh_oval(ex, ey, 3.7, 4.2, .Hole))
+    if out > 0.03 {
+        let e = hx + 4.0 + 14.0 * out
+        shapes.push(sh_oval(e, hy + 1.0, 1.35, 1.25, .Solid(pal.red)))
+        shapes.push(sh_line(hx + 3.0, hy + 1.0, e, hy + 1.0, 0.65, .Solid(pal.red)))
+    }
+    shapes.push(sh_line(hx + 1.0, hy + 0.9, hx + 4.4, hy + 1.3, 1.35, .ChamTint))
+    push_path(mut shapes, [(hx - 5.0, hy - 3.2), (hx - 3.0, hy - 1.0), (hx + 1.6, hy - 1.4)], 1.2, .ChamTint)
+    shapes.push(sh_line(hx - 3.0, hy + 0.6, hx, hy + 0.6, 2.1, .ChamTint))
+    shapes.push(sh_oval(cx + 0.4, by - 0.1, 6.6, 2.5, .ChamTint))
+    shapes.push(sh_oval(cx - 1.0, by - 1.6, 4.2, 1.7, .ChamTint))
+
+    let tail: Vec<(f64, f64)> = [(cx - 5.4, by + 0.2), (cx - 9.5, by - 0.6)]
+    for i in 0u64..15u64 {
+        let fi = i.to_f64()
+        let g = -0.35 - fi * 0.56
+        let r = 4.3 - fi * 0.24
+        tail.push((cx - 14.2 + 1.25 * r * std.f64.cos(g), by + 0.9 + r * std.f64.sin(g)))
+    }
+    for i in 1u64..tail.len() {
+        let (x0, y0) = tail[i - 1u64]
+        let (x1, y1) = tail[i]
+        shapes.push(sh_line(x0, y0, x1, y1, if i - 1u64 < 2u64 { 1.1 } else { 0.72 }, .ChamTint))
+    }
+    let legs: [(f64, f64, bool); 4] = [
+        (4.4, 0.0, false),
+        (-3.6, std.f64.PI, false),
+        (6.8, std.f64.PI, true),
+        (-1.2, 0.0, true),
+    ]
+    for (x, o, is_far) in legs {
+        let f = a + o
+        let fx = cx + x + 2.6 * std.f64.cos(f) * k
+        let fy = 5.0 - 2.2 * std.f64.max(0.0, -std.f64.sin(f)) * k
+        let ink = if is_far { ShapeInk.ChamFar } else { ShapeInk.ChamTint }
+        shapes.push(sh_line(fx - 0.8, fy, fx + 1.2, fy, 0.6, ink))
+        push_leg(mut shapes, cx + x, by + 1.4, fx, fy, 4.8, if x > 0.0 { 1.0 } else { -1.0 }, 0.8, ink)
+    }
+    CritterScene { shapes, extra: .Chameleon { far, late, gone, ex, ey } }
+}
+
+priv fn build_monkey(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let shapes: Vec<Shape> = []
+    if u >= 0.1 {
+        let v = u - 0.1
+        let b = 1.1 * std.f64.sin(v * 24.0) * std.f64.max(0.0, 1.0 - v / 0.75)
+        let y = -1.1 + b * 0.4
+        for s in [-1.0f64, 1.0] {
+            shapes.push(sh_oval(s * 1.7, y - 0.5, 0.6, 0.9, .Hole))
+        }
+        shapes.push(sh_line(-1.3, y + 2.1, 1.3, y + 2.1, 0.5, .Hole))
+        shapes.push(sh_oval(-1.6, y - 0.5, 2.0, 2.0, .Solid(pal.white)))
+        shapes.push(sh_oval(1.6, y - 0.5, 2.0, 2.0, .Solid(pal.white)))
+        shapes.push(sh_oval(0.0, y + 1.8, 3.1, 1.7, .Solid(pal.white)))
+        for s in [-1.0f64, 1.0] {
+            shapes.push(sh_oval(s * 6.2, y - 0.2, 1.9, 1.9, .Solid(pal.brown)))
+            push_path(mut shapes, [(s * 3.6, 4.0), (s * 9.4, 3.4), (s * 11.6, -2.6 + b * s)], 1.0, .Solid(pal.brown))
+            shapes.push(sh_oval(s * 11.7, -3.6 + b * s, 1.3, 1.3, .Solid(pal.white)))
+        }
+        shapes.push(sh_oval(0.0, y, 5.2, 4.3, .Solid(pal.brown)))
+        shapes.push(sh_oval(0.0, 4.4, 4.4, 1.6, .Solid(pal.brown)))
+        push_path(mut shapes, [(4.0, 4.4), (15.0, 4.4), (18.4, 2.6), (17.6, 0.2), (15.6, 0.8)], 0.75, .Solid(pal.brown))
+        for x in [-22.0f64, -15.0, 23.0] {
+            shapes.push(sh_oval(x, 4.4, 1.6, 0.9, .Solid(pal.green)))
+        }
+        return CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+    }
+
+    let d = 8.2
+    let k = t / 0.64
+    let n = std.f64.floor(k).to_i64()
+    let q = k - n.to_f64()
+    let g = -0.908 * std.f64.cos(std.f64.PI * q)
+    let c = 4.0 * std.f64.sin(t * 1.3)
+    let px = n.to_f64() * d - (k - 0.5) * d + c
+    let sx = px + 5.2 * std.f64.sin(g)
+    let sy = -5.2 + 5.2 * std.f64.cos(g)
+    let hx = sx + 3.4 * std.f64.sin(g)
+    let hy = sy + 3.4 * std.f64.cos(g)
+    let e = cr_ease(q)
+    let fx = cr_mix(px - d, px + d, e)
+    let fy = -5.2 + 5.6 * std.f64.sin(std.f64.PI * e)
+    let mx = sx + 2.4
+    let my = sy - 0.5
+    let dark_brown = dim_rgb(pal.brown, 0.7)
+
+    shapes.push(sh_oval(mx + 1.0, my - 0.4, 0.55, 0.7, .Hole))
+    shapes.push(sh_oval(mx + 1.6, my + 0.4, 1.4, 1.3, .Solid(pal.white)))
+    shapes.push(sh_oval(mx - 2.6, my - 0.4, 1.1, 1.1, .Solid(pal.brown)))
+    shapes.push(sh_oval(mx, my, 2.7, 2.4, .Solid(pal.brown)))
+    shapes.push(sh_oval(mx, my, 3.5, 3.2, .Hole))
+    push_path(mut shapes, [(sx, sy), ((sx + px) / 2.0 - 0.6, (sy - 5.2) / 2.0), (px, -5.0)], 0.85, .Solid(pal.brown))
+    push_path(mut shapes, [(sx, sy), ((sx + fx) / 2.0, (sy + fy) / 2.0 + 1.2), (fx, fy)], 0.75, .Solid(dark_brown))
+    shapes.push(sh_line(sx, sy + 0.4, hx, hy, 1.7, .Solid(pal.brown)))
+    push_path(mut shapes, [(hx, hy), (hx + 2.6 + g, hy + 0.3), (hx + 3.0 + g * 2.4, hy + 1.7)], 0.8, .Solid(pal.brown))
+    push_path(mut shapes, [(hx, hy), (hx + 0.6 + g, hy + 1.2), (hx - 0.4 + g * 2.6, hy + 2.0)], 0.75, .Solid(dark_brown))
+    push_path(mut shapes, [(hx, hy), (hx - 3.4, hy + 0.6 - g * 0.6), (hx - 6.4, hy - 0.6 - g), (hx - 7.4, hy - 3.0 - g), (hx - 5.6, hy - 3.8 - g)], 0.65, .Solid(pal.brown))
+    for m in (n - 5i64)..=(n + 5i64) {
+        let lx = m.to_f64() * d - (k - 0.5) * d + c
+        shapes.push(sh_oval(lx + 2.6 - 5.0 * cr_rnd(m, 3i64), -4.6, 1.1, 0.8, .Solid(pal.green)))
+        shapes.push(sh_line(lx - 2.4, -5.6, lx + 2.4, -5.6, 0.7, .Solid(pal.gray)))
+    }
+    CritterScene { shapes, extra: .None }
+}
+
+priv fn build_kangaroo(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let v = u - 0.1
+    let k = t / 0.72
+    let n = std.f64.floor(k).to_i64()
+    let q = k - n.to_f64()
+    let air = if run && q > 0.14 { (q - 0.14) / 0.86 } else { 0.0 }
+    let up = std.f64.sin(std.f64.PI * air)
+    let h = 2.5 * up
+    let cx = if run { -5.0 + 3.0 * std.f64.sin(t * 1.2) } else { -4.0 }
+    let far = t * 34.0
+    let squash = if run {
+        0.8 * std.f64.max(0.0, 1.0 - q / 0.14)
+    } else {
+        1.1 * std.f64.abs(std.f64.sin(v * 13.0)) * std.f64.max(0.0, 1.0 - v / 0.7)
+    }
+    let by = squash - h
+    let a = if run { -0.5 + 0.25 * up } else { -0.5 }
+    let ca = std.f64.cos(a + 0.5)
+    let sa = std.f64.sin(a + 0.5)
+
+    let px = cx + 4.2 * ca - 1.2 * sa
+    let py = by + 1.0 + 4.2 * sa + 1.2 * ca
+    let flick = if run { 0.5 * std.f64.sin(t * 17.0) } else { 0.0 }
+    let box_cols: [Rgb; 3] = [pal.red, pal.cyan, pal.green]
+
+    let shapes: Vec<Shape> = []
+    if run {
+        let p = cr_clamp01((q - 0.1) / 0.72)
+        let bcol = box_cols[cr_imod(n, 3i64)]
+        if p < 1.0 {
+            let bx = cr_mix(px + 24.0, px + 0.8, p)
+            let bby = cr_mix(-9.0, py - 0.6, std.f64.pow(p, 0.8))
+            shapes.push(sh_line(bx - 0.8, bby, bx + 0.8, bby, 1.5, .Solid(bcol)))
+        } else {
+            let bx = px + 0.6
+            let bby = py - 0.6 + (q - 0.82) * 9.0
+            shapes.push(sh_line(bx - 0.8, bby, bx + 0.8, bby, 1.5, .Solid(bcol)))
+        }
+    } else {
+        let f0 = cr_clamp01(v / 0.28)
+        let f1 = cr_clamp01((v - 0.1) / 0.28)
+        let f2 = cr_clamp01((v - 0.2) / 0.28)
+        shapes.push(sh_line(px, py - 0.8, px + 1.6, py - 0.8, 1.3, .Solid(pal.red)))
+        let y0 = cr_mix(-14.0, 3.7, f0 * f0)
+        shapes.push(sh_line(px + 8.8, y0, px + 10.4, y0, 1.7, .Solid(pal.cyan)))
+        let y1 = cr_mix(-14.0, 3.7, f1 * f1)
+        shapes.push(sh_line(px + 14.8, y1, px + 16.4, y1, 1.7, .Solid(pal.red)))
+        let y2 = cr_mix(-14.0, 0.4, f2 * f2)
+        shapes.push(sh_line(px + 11.8, y2, px + 13.4, y2, 1.7, .Solid(pal.green)))
+    }
+
+    let ex = cx + 6.9 * ca - (-4.6) * sa
+    let ey = by + 1.0 + 6.9 * sa + (-4.6) * ca
+    shapes.push(sh_oval(ex, ey, 0.6, 0.65, .Hole))
+    shapes.push(sh_line(cx + 7.4 * ca - (-3.7) * sa, by + 1.0 + 7.4 * sa + (-3.7) * ca, cx + 9.0 * ca - (-3.3) * sa, by + 1.0 + 9.0 * sa + (-3.3) * ca, 0.95, .Solid(pal.gold)))
+    shapes.push(sh_line(cx + 5.6 * ca - (-4.8) * sa, by + 1.0 + 5.6 * sa + (-4.8) * ca, cx + 4.4 * ca - (-7.0 + flick) * sa, by + 1.0 + 4.4 * sa + (-7.0 + flick) * ca, 0.7, .Solid(pal.gold)))
+    shapes.push(sh_line(cx + 6.6 * ca - (-5.0) * sa, by + 1.0 + 6.6 * sa + (-5.0) * ca, cx + 6.4 * ca - (-7.2 - flick) * sa, by + 1.0 + 6.4 * sa + (-7.2 - flick) * ca, 0.7, .Solid(pal.gold)))
+    shapes.push(sh_oval(cx + 6.4 * ca - (-4.1) * sa, by + 1.0 + 6.4 * sa + (-4.1) * ca, 2.0, 1.5, .Solid(pal.gold)))
+    shapes.push(sh_line(cx + 3.0 * ca - (-1.4) * sa, by + 1.0 + 3.0 * sa + (-1.4) * ca, cx + 5.6 * ca - (-3.6) * sa, by + 1.0 + 5.6 * sa + (-3.6) * ca, 1.25, .Solid(pal.gold)))
+    shapes.push(sh_oval(px, py + 0.5, 1.9, 1.5, .Solid(pal.white)))
+    shapes.push(sh_line(cx + 3.4 * ca - (-0.8) * sa, by + 1.0 + 3.4 * sa + (-0.8) * ca, cx + 6.2 * ca - (0.2 + flick) * sa, by + 1.0 + 6.2 * sa + (0.2 + flick) * ca, 0.6, .Solid(pal.gold)))
+    shapes.push(sh_oval(cx + 0.4, by + 1.2, 4.4, 2.7, .Solid(pal.gold), a))
+    shapes.push(sh_oval(cx - 1.4, by + 2.4, 3.0, 2.1, .Solid(pal.gold)))
+    let fy = 5.0 - h
+    let back = 5.4 * up
+    push_path(mut shapes, [(cx - 1.6, by + 3.4), (cx - 2.6 - back * 0.4, fy - 0.6), (cx + 3.0 - back * 1.3, fy + 0.1 + up * 0.5)], 0.85, .Solid(pal.gold))
+    let w = if run { up * 2.6 } else { 0.0 }
+    shapes.push(sh_line(cx - 3.4, by + 2.4, cx - 7.0, 4.0 - h * 0.9, 1.35, .Solid(pal.gold)))
+    shapes.push(sh_line(cx - 7.0, 4.0 - h * 0.9, cx - 11.0, 4.8 - h * 0.7 - w * 0.4, 1.0, .Solid(pal.gold)))
+    shapes.push(sh_line(cx - 11.0, 4.8 - h * 0.7 - w * 0.4, cx - 14.0, 4.6 - h * 0.5 - w, 0.75, .Solid(pal.gold)))
+    if run && q < 0.4 {
+        for i in 0i64..6i64 {
+            let s: f64 = if cr_imod(i, 2i64) == 1u64 { 1.0 } else { -1.0 }
+            shapes.push(sh_oval(cx + s * (3.0 + q * 20.0 * (0.5 + cr_rnd(n, i))), 5.0 - 7.0 * q * (1.0 - q * 2.0) * cr_rnd(i, n), 0.75, 0.75, .Solid(pal.white)))
+        }
+    }
+    CritterScene {
+        shapes,
+        extra: .Ground { far: if run { far } else { 0.0 }, gap: if run { 8.0 } else { 11.0 } },
+    }
+}
+
+priv fn build_beaver(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let spots: [(f64, f64); 6] = [(11.5, 3.9), (16.0, 3.9), (20.5, 3.9), (13.7, 0.2), (18.2, 0.2), (15.9, -3.5)]
+    let k = (t + 5.1) / 0.95
+    let kf = std.f64.floor(k)
+    let n = cr_imod(kf.to_i64(), 6i64)
+    let f = k - kf
+    let q = if n != 0u64 { f } else { cr_clamp01((f - 0.4) / 0.6) }
+    let burst = if run && n == 0u64 && f < 0.4 { f / 0.4 } else { -1.0 }
+    let go = q < 0.5
+    let d: f64 = if run { if go { 1.0 } else { -1.0 } } else { 1.0 }
+    let bx = if run {
+        if go { cr_mix(-38.0, -1.0, std.f64.sin(q * std.f64.PI)) } else { cr_mix(-1.0, -38.0, cr_ease((q - 0.5) * 2.0)) }
+    } else {
+        -3.5
+    }
+    let a = t * 34.0
+    let hop = if run { 0.6 * std.f64.abs(std.f64.sin(a / 2.0)) } else { 0.0 }
+    let v = u - 0.1
+    let slap = if run { 0.9 * std.f64.sin(t * 20.0) } else { -3.4 * std.f64.abs(std.f64.sin(v * 11.0)) * std.f64.max(0.0, 1.0 - v / 0.8) }
+    let by = 1.4 - hop
+
+    let shapes: Vec<Shape> = []
+    if run && burst < 0.0 {
+        let p = cr_clamp01((q - 0.44) / 0.16)
+        let (ex, ey) = spots[n]
+        let (lx, ly) = if p < 1.0 {
+            (cr_mix(bx + 9.4, ex, p), cr_mix(by + 0.2, ey, p) - 3.0 * std.f64.sin(std.f64.PI * p))
+        } else {
+            (ex, ey)
+        }
+        shapes.push(sh_oval(lx, ly, 0.75, 0.75, .Hole))
+        shapes.push(sh_oval(lx, ly, 2.05, 1.95, .Solid(pal.white)))
+    }
+    shapes.push(sh_oval(bx + d * 5.4, by - 1.6, 0.6, 0.7, .Hole))
+    shapes.push(sh_line(bx + d * 6.9, by + 0.9, bx + d * 6.9, by + 1.9, 0.7, .Solid(pal.white)))
+    shapes.push(sh_oval(bx + d * 2.9, by - 3.6, 1.0, 1.0, .Solid(pal.brown)))
+    shapes.push(sh_oval(bx + d * 6.6, by - 0.3, 1.6, 1.3, .Solid(pal.brown)))
+    shapes.push(sh_oval(bx + d * 4.4, by - 0.9, 3.0, 2.6, .Solid(pal.brown)))
+    shapes.push(sh_oval(bx + d * 4.4, by - 0.9, 3.9, 3.4, .Hole))
+    shapes.push(sh_oval(bx - d * 1.4, by + 0.5, 5.0, 2.9, .Solid(pal.brown)))
+    let b_legs: [(f64, f64); 2] = [(-3.0, 0.0), (3.0, std.f64.PI)]
+    for (x, o) in b_legs {
+        shapes.push(sh_line(bx + x, by + 2.6, bx + x + (if run { 1.6 * std.f64.cos(a + o) } else { 0.6 }), 5.1, 0.85, .Solid(pal.brown)))
+    }
+    shapes.push(sh_line(bx - d * 5.0, by + 2.0, bx - d * 7.0, by + 2.0, 0.9, .Solid(pal.gray)))
+    shapes.push(sh_oval(bx - d * 9.6, by + 2.0 + slap * 0.5, 3.9, 1.35, .Solid(pal.gray), d * slap * 0.16))
+
+    if burst < 0.0 {
+        let count = if run { n } else { 6u64 }
+        for i in 0u64..count {
+            let (lx, ly) = spots[i]
+            shapes.push(sh_oval(lx, ly, 0.75, 0.75, .Hole))
+            shapes.push(sh_oval(lx, ly, 2.05, 1.95, .Solid(pal.white)))
+        }
+    } else {
+        for i in 0u64..6u64 {
+            let (sx, sy) = spots[i]
+            let lx = sx - burst * (44.0 + 9.0 * cr_rnd(i.to_i64(), 2i64))
+            let ly = cr_mix(sy, 2.4, cr_clamp01(burst * 2.0)) + std.f64.sin(burst * 9.0 + i.to_f64())
+            shapes.push(sh_oval(lx, ly, 0.75, 0.75, .Hole))
+            shapes.push(sh_oval(lx, ly, 2.05, 1.95, .Solid(pal.white)))
+        }
+    }
+    let front = if burst < 0.0 { 23.4 } else { cr_mix(23.0, -46.0, burst) }
+    let level = if burst < 0.0 {
+        cr_mix(4.4, -3.6, if run { n.to_f64() / 6.0 } else { 1.0 })
+    } else {
+        cr_mix(-3.0, 3.6, cr_clamp01(burst * 1.4))
+    }
+    CritterScene { shapes, extra: .Beaver { run, front, level, t, u, v } }
+}
+
+priv fn push_cat_page(mut shapes: Vec<Shape>, x: f64, y: f64, a: f64, pal: CritterPalette) {
+    let c = std.f64.cos(a)
+    let n = std.f64.sin(a)
+    shapes.push(sh_line(x - 0.9 * c + 0.9 * n, y - 0.9 * n - 0.9 * c, x + 0.9 * c + 0.9 * n, y + 0.9 * n - 0.9 * c, 0.4, .Hole))
+    shapes.push(sh_line(x - 0.9 * c - 0.7 * n, y - 0.9 * n + 0.7 * c, x + 0.9 * c - 0.7 * n, y + 0.9 * n + 0.7 * c, 0.4, .Hole))
+    shapes.push(sh_line(x + 1.1 * n, y - 1.1 * c, x - 1.1 * n, y + 1.1 * c, 2.1, .Solid(pal.cyan)))
+}
+
+priv fn build_cat(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let v = u - 0.1
+    let k = (t + 0.35) / 1.45
+    let q = k - std.f64.floor(k)
+    let tap1 = cr_ease(cr_clamp01((q - 0.3) / 0.07))
+    let tap2 = cr_ease(cr_clamp01((q - 0.42) / 0.07))
+    let tap3 = cr_ease(cr_clamp01((q - 0.56) / 0.07))
+    let push = if run { 1.5 * tap1 + 1.6 * tap2 + 4.6 * tap3 } else { 0.0 }
+    let back = if run { cr_ease(cr_clamp01((q - 0.66) / 0.12)) } else { 1.0 }
+    let fall = cr_clamp01((q - 0.6) / 0.3)
+    let fx = 4.6 + push + 7.0 * fall
+    let lick = if run { 0.0 } else { std.f64.max(0.0, std.f64.sin(v * 16.0)) * std.f64.max(0.0, 1.0 - v / 0.8) }
+
+    let shapes: Vec<Shape> = []
+    let hx = -4.0
+    let hy = -1.5
+    for s in [-1.0f64, 1.0] {
+        if run {
+            let ex = hx + s * 1.6 + (if q > 0.28 && q < 0.66 { 0.0 } else { 0.5 })
+            shapes.push(sh_oval(ex, hy - 0.1, 0.65, 1.05, .Hole))
+        } else {
+            shapes.push(sh_line(hx + s * 1.7 - 0.7, hy - 0.1, hx + s * 1.7 + 0.7, hy - 0.1, 0.5, .Hole))
+        }
+    }
+    shapes.push(sh_oval(hx, hy + 1.2, 0.7, 0.5, .Hole))
+    for s in [-1.0f64, 1.0] {
+        shapes.push(sh_line(hx + s * 3.1, hy - 1.0, hx + s * 2.9, hy - 3.7, 0.8, .Solid(pal.white)))
+        shapes.push(sh_line(hx + s * 1.8, hy - 1.8, hx + s * 2.8, hy - 3.2, 0.8, .Solid(pal.white)))
+    }
+    shapes.push(sh_oval(hx, hy, 4.0, 2.7, .Solid(pal.white)))
+    if run {
+        let px = cr_mix(fx - 2.6 - 7.0 * fall, 0.0, back)
+        let up = if q < 0.3 { 1.6 * cr_ease(cr_clamp01((q - 0.18) / 0.1)) } else { 1.6 * (1.0 - back) }
+        push_path(mut shapes, [(-3.0, 1.0), ((px - 3.0) / 2.0, 1.2 - up * 0.5), (px, 1.5 - up)], 1.0, .Solid(pal.white))
+        let py = if q < 0.16 {
+            let r = q / 0.16
+            cr_mix(-9.0, 0.0, r * r)
+        } else {
+            -0.1 + 11.0 * fall * fall
+        }
+        push_cat_page(mut shapes, fx, py, fall * 2.6, pal)
+    } else {
+        push_path(mut shapes, [(-3.0, 1.0), (-1.0, 1.6 - lick), (-1.5, 1.4 - 2.0 * lick)], 1.0, .Solid(pal.white))
+    }
+    let w = if run { std.f64.sin(t * 5.0) } else { std.f64.sin(v * 9.0) * std.f64.max(0.0, 1.0 - v / 0.84) }
+    shapes.push(sh_oval(hx, hy + 0.2, 5.0, 3.7, .Hole))
+    shapes.push(sh_oval(-9.0, 0.2, 5.0, 2.6, .Solid(pal.white)))
+    shapes.push(sh_line(-5.0, 1.0, -5.0, 2.0, 1.2, .Solid(pal.white)))
+    push_path(mut shapes, [(-13.0, 1.6), (-16.6, 1.8), (-18.6 - w, 3.4), (-18.0 - 2.0 * w, 5.4)], 0.9, .Solid(pal.white))
+    shapes.push(sh_line(-30.0, 3.0, 8.4, 3.0, 0.7, .Solid(pal.gray)))
+    if !run {
+        push_cat_page(mut shapes, 13.0, 4.1, 1.3, pal)
+        push_cat_page(mut shapes, 18.6, 3.7, -0.5, pal)
+        push_cat_page(mut shapes, 23.6, 4.2, 1.75, pal)
+    } else {
+        for i in 0i64..7i64 {
+            let l0 = cr_clamp01((q - 0.88) / 0.12)
+            let l = if l0 > 0.0 { l0 } else if q < 0.2 { 1.0 + q * 3.0 } else { 0.0 }
+            let a = std.f64.PI * (0.1 + 0.8 * cr_rnd(i, 4i64))
+            if l > 0.0 && l < 1.6 {
+                shapes.push(sh_oval(16.5 + 11.0 * l * std.f64.cos(a), 5.4 - 7.0 * l * std.f64.sin(a) + 5.0 * l * l, 0.75, 0.75, .Solid(pal.cyan)))
+            }
+        }
+    }
+    CritterScene { shapes, extra: .CatGround }
+}
+
+priv fn build_elephant(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let v = u - 0.1
+    let k = t / 2.4
+    let kf = k - std.f64.floor(k)
+    let full = if run { cr_ease(kf) * (1.0 - cr_ease(cr_clamp01((kf - 0.9) / 0.1))) } else { 1.0 }
+    let cx = if run { -7.0 + 1.5 * std.f64.sin(t * 1.4) } else { -7.0 }
+    let a = t * 9.0
+    let b = -0.5 + (if run { 0.35 * std.f64.sin(a * 2.0) } else { -0.5 * std.f64.sin(std.f64.PI * cr_clamp01(v / 0.3)) })
+    let up = if run { 0.0 } else { cr_ease(cr_clamp01(v / 0.3)) }
+    let pts: [(f64, f64); 4] = [
+        (cx + 8.5, b - 0.6),
+        (cx + 11.6, cr_mix(b + 1.4, b, up)),
+        (cx + 13.2, cr_mix(3.6, -2.4, up)),
+        (cx + 16.2 + (if run { 0.7 * std.f64.sin(t * 13.0) } else { 0.0 }), cr_mix(4.6, -4.9, up)),
+    ]
+    let inks: [Rgb; 4] = [pal.cyan, pal.gold, pal.green, pal.red]
+
+    let shapes: Vec<Shape> = []
+    shapes.push(sh_oval(cx + 7.4, b - 1.7, 0.65, 0.75, .Hole))
+    shapes.push(sh_line(cx + 8.2, b + 1.6, cx + 11.0, b + 3.0, 0.7, .Solid(pal.white)))
+    if run {
+        for i in 0u64..3u64 {
+            let l = 3.0 * (1.0 - cr_mod(t * 1.9 + i.to_f64() / 3.0, 1.0))
+            let j = std.num.min(2u64, std.f64.floor(l).to_u64())
+            let frac = l - j.to_f64()
+            let (x0, y0) = pts[j]
+            let (x1, y1) = pts[j + 1u64]
+            shapes.push(sh_oval(cr_mix(x0, x1, frac), cr_mix(y0, y1, frac), 1.75, 1.5, .Solid(pal.gray)))
+        }
+    }
+    let trunk_r: [f64; 3] = [1.6, 1.25, 0.95]
+    for i in 0u64..3u64 {
+        let (x0, y0) = pts[i]
+        let (x1, y1) = pts[i + 1u64]
+        shapes.push(sh_line(x0, y0, x1, y1, trunk_r[i], .Solid(pal.gray)))
+    }
+    let flap = if run { 0.7 * std.f64.sin(t * 6.0) } else { 0.9 * std.f64.sin(v * 20.0) * std.f64.max(0.0, 1.0 - v / 0.8) }
+    shapes.push(sh_oval(cx + 3.0 - flap * 0.4, b - 0.5, 2.7 + flap * 0.5, 3.3, .Solid(pal.white)))
+    shapes.push(sh_oval(cx + 3.0 - flap * 0.4, b - 0.5, 3.6 + flap * 0.5, 4.1, .Hole))
+    shapes.push(sh_oval(cx + 6.4, b - 1.0, 3.6, 3.3, .Solid(pal.gray)))
+    shapes.push(sh_oval(cx - 4.0, b, 7.2 + 1.7 * full, 3.3 + 1.3 * full, .Solid(pal.gray)))
+    let legs: [(f64, f64, bool); 4] = [
+        (-8.6, 0.0, false),
+        (1.0, std.f64.PI, false),
+        (-5.4, std.f64.PI, true),
+        (-2.0, 0.0, true),
+    ]
+    for (x, o, far) in legs {
+        let col = if far { dim_rgb(pal.gray, 0.6) } else { pal.gray }
+        shapes.push(sh_line(
+            cx + x,
+            b + 2.0,
+            cx + x + (if run { std.f64.cos(a + o) } else { 0.0 }),
+            5.0 - (if run { 1.2 * std.f64.max(0.0, std.f64.sin(a + o)) } else { 0.0 }),
+            1.35,
+            .Solid(col),
+        ))
+    }
+    push_path(mut shapes, [(cx - 11.0 - full, b - 1.0), (cx - 14.0 - full, b + 0.6), (cx - 14.6 - full + flap, b + 2.6)], 0.6, .Solid(pal.gray))
+    if run {
+        for i in 0i64..12i64 {
+            let c = t * 1.5 + i.to_f64() / 12.0
+            let nf = std.f64.floor(c)
+            let l = c - nf
+            let n = nf.to_i64()
+            let e = l * l
+            let col = inks[cr_imod(i + n, 4i64)]
+            shapes.push(sh_oval(cr_mix(31.0, pts[3u64].0 + 1.0, e), cr_mix(-5.0 + 10.0 * cr_rnd(n, i), 4.6, e), 0.85, 0.85, .Solid(col)))
+        }
+    } else {
+        for i in 0i64..12i64 {
+            let l = v - 0.16 - 0.15 * cr_rnd(i, 8i64)
+            if l > 0.0 {
+                let y = -5.0 - 9.0 * l + 46.0 * l * l * (0.8 + 0.4 * cr_rnd(i, 5i64))
+                let col = inks[cr_imod(i, 4i64)]
+                shapes.push(sh_oval(cx + 17.0 + (cr_rnd(i, 6i64) - 0.35) * 32.0 * std.f64.min(l, 0.5), std.f64.min(y, 4.4), 0.85, 0.85, .Solid(col)))
+            }
+        }
+    }
+    CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+}
+
+priv fn build_penguin(t: f64, u: f64, pal: CritterPalette) -> CritterScene {
+    let run = u < 0.1
+    let v = u - 0.1
+    let far = t * 62.0
+    let shapes: Vec<Shape> = []
+    if !run {
+        let b = 1.4 * std.f64.abs(std.f64.sin(v * 13.0)) * std.f64.max(0.0, 1.0 - v / 0.6)
+        let y = -b
+        let w = 1.4 * std.f64.sin(v * 24.0) * std.f64.max(0.0, 1.0 - v / 0.8)
+        shapes.push(sh_oval(-5.4, y - 3.5, 0.55, 0.7, .Hole))
+        shapes.push(sh_line(-2.0, y - 2.6, 0.4, y - 2.3, 0.75, .Solid(pal.gold)))
+        shapes.push(sh_oval(-4.4, y - 2.5, 1.5, 1.2, .Solid(pal.white)))
+        shapes.push(sh_oval(-5.0, y + 1.9, 1.7, 2.9, .Solid(pal.white)))
+        shapes.push(sh_oval(-8.0, 5.0, 1.7, 0.8, .Solid(pal.gold)))
+        shapes.push(sh_oval(-4.0, 5.0, 1.7, 0.8, .Solid(pal.gold)))
+        shapes.push(sh_oval(-6.0, y - 3.0, 3.6, 2.9, .Solid(pal.cyan)))
+        shapes.push(sh_oval(-6.0, y + 1.2, 4.3, 4.0, .Solid(pal.cyan)))
+        shapes.push(sh_line(-9.6, y - 0.4, -13.0, y + 1.6, 1.0, .Solid(pal.cyan)))
+        shapes.push(sh_line(-2.6, y - 0.4, 1.4, y - 3.4 + w, 1.0, .Solid(pal.cyan)))
+        shapes.push(sh_line(9.5, 0.6, 9.5, 5.0, 0.7, .Solid(pal.white)))
+        shapes.push(sh_line(6.4, 1.4, 12.6, 1.4, 1.2, .Solid(pal.red)))
+        shapes.push(sh_line(6.4, 3.9, 12.6, 3.9, 1.3, .Solid(pal.red)))
+        return CritterScene { shapes, extra: .Ground { far: 0.0, gap: 11.0 } }
+    }
+
+    let cx = -3.0 + 4.0 * std.f64.sin(t * 1.5)
+    let gap = 58.0
+    let z = cr_mod(cx + far, gap)
+    let jump = cr_clamp01((z - 20.0) / 30.0)
+    let h = if z > 20.0 && z < 50.0 { 2.6 * std.f64.sin(std.f64.PI * jump) } else { 0.0 }
+    let tilt = if h != 0.0 { -0.22 * std.f64.cos(std.f64.PI * jump) } else { 0.0 }
+    let by = 2.0 - h
+    let ct = std.f64.cos(tilt)
+    let st = std.f64.sin(tilt)
+    let wob = if h != 0.0 { -0.8 } else { 0.3 * std.f64.sin(t * 30.0) }
+    shapes.push(sh_oval(cx + 8.4 * ct - (-2.0) * st, by + 8.4 * st + (-2.0) * ct, 0.55, 0.65, .Hole, tilt))
+    shapes.push(sh_line(cx + 10.4 * ct - (-1.2) * st, by + 10.4 * st + (-1.2) * ct, cx + 12.8 * ct - (-0.8) * st, by + 12.8 * st + (-0.8) * ct, 0.75, .Solid(pal.gold)))
+    shapes.push(sh_oval(cx + 8.8 * ct - (-1.0) * st, by + 8.8 * st + (-1.0) * ct, 1.7, 1.2, .Solid(pal.white), tilt))
+    shapes.push(sh_oval(cx + 7.6 * ct - (-1.4) * st, by + 7.6 * st + (-1.4) * ct, 3.0, 2.4, .Solid(pal.cyan), tilt))
+    shapes.push(sh_line(cx + (-1.0) * ct - (-4.6 + wob) * st, by + (-1.0) * st + (-4.6 + wob) * ct, cx + (-1.0) * ct - (-2.0 + wob) * st, by + (-1.0) * st + (-2.0 + wob) * ct, 0.55, .Hole))
+    shapes.push(sh_line(cx + (-3.0) * ct - (-3.6 + wob) * st, by + (-3.0) * st + (-3.6 + wob) * ct, cx + 1.0 * ct - (-3.6 + wob) * st, by + 1.0 * st + (-3.6 + wob) * ct, 1.6, .Solid(pal.red)))
+    shapes.push(sh_oval(cx + (-0.4) * ct - (-0.8) * st, by + (-0.4) * st + (-0.8) * ct, 7.4, 1.4, .Solid(pal.cyan), tilt))
+    shapes.push(sh_oval(cx + 1.4 * ct - 2.5 * st, by + 1.4 * st + 2.5 * ct, 6.4, 1.1, .Solid(pal.white), tilt))
+    shapes.push(sh_oval(cx - 0.5 * st, by + 0.5 * ct, 8.0, 2.5, .Solid(pal.cyan), tilt))
+    let wing_y = -0.4 - (if h != 0.0 { 1.6 } else { 0.0 }) + 0.5 * std.f64.sin(t * 18.0)
+    shapes.push(sh_line(cx + 3.0 * ct - 0.6 * st, by + 3.0 * st + 0.6 * ct, cx + (-2.4) * ct - wing_y * st, by + (-2.4) * st + wing_y * ct, 0.9, .Solid(dim_rgb(pal.cyan, 0.62))))
+    let foot_s = 0.8 * std.f64.sin(t * 24.0)
+    shapes.push(sh_line(cx + (-7.4) * ct - 0.8 * st, by + (-7.4) * st + 0.8 * ct, cx + (-10.6) * ct - (0.2 + foot_s) * st, by + (-10.6) * st + (0.2 + foot_s) * ct, 0.8, .Solid(pal.gold)))
+    shapes.push(sh_line(cx + (-7.0) * ct - 1.4 * st, by + (-7.0) * st + 1.4 * ct, cx + (-10.0) * ct - (1.8 - foot_s) * st, by + (-10.0) * st + (1.8 - foot_s) * ct, 0.7, .Solid(pal.gold)))
+    if h == 0.0 {
+        for i in 0i64..8i64 {
+            let c = t * 3.4 + i.to_f64() / 8.0
+            let cf = std.f64.floor(c)
+            let l = c - cf
+            shapes.push(sh_oval(cx - 8.0 - 16.0 * l, 4.8 - 6.0 * l * (1.0 - l * 0.5) * cr_rnd(cf.to_i64(), i), 0.75, 0.75, .Solid(pal.white)))
+        }
+    }
+    CritterScene { shapes, extra: .Penguin { run, far } }
+}
+
+@derive(Copy)
+priv struct DotAccum {
+    mask: u8,
+    r: f64,
+    g: f64,
+    b: f64,
+    count: u32,
+    over: i32,
+}
+
+/// Renders one `cols × 3` Braille critter frame for `kind` given its workspace `clock`.
+/// Horizontally scales the `[-30, 30]` critter coordinate space to fit `cols` terminal cells.
+pub fn render_critter_frame(
+    kind: CritterKind,
+    clock: WsCritterClock,
+    cols: u64,
+    is_light: bool,
+) -> CritterFrame {
+    let ncells = cols * 3u64
+    let kind_i = kind.index().to_i64()
+    let rest_u = if kind == .Chameleon { 0.40 } else { CRITTER_STILL_SECS }
+    let sh_work: f64 = if kind == .Chameleon { 0.0 } else { 0.7 }
+    let (at, u, shaky, torn): (f64, f64, f64, bool) = match clock.status {
+        .Working => {
+            let t = clock.run_secs
+            let is_torn = cr_imod(std.f64.floor(t * 12.0).to_i64() + kind_i * 5i64 + 8i64, 19i64) < 2u64
+            (t, -1.0, sh_work, is_torn)
+        }
+        .Blocked | .Error => {
+            if clock.run_secs > 0.0 { (clock.run_secs, -1.0, 0.0, false) } else { (0.0, rest_u, 0.0, false) }
+        }
+        .Done | .Idle => {
+            if clock.done_secs >= 0.0 && (clock.status == .Done || clock.done_secs < CRITTER_STILL_SECS) {
+                let uc = std.f64.min(clock.done_secs, CRITTER_STILL_SECS)
+                (clock.run_secs + uc, uc, if uc >= CRITTER_STILL_SECS { 0.0 } else { sh_work }, uc < 0.12)
+            } else {
+                (clock.run_secs, rest_u, 0.0, false)
+            }
+        }
+    }
+
+    let pal = critter_palette(is_light)
+    let scene = match kind {
+        .Dog => build_dog(at, u, pal)
+        .Octopus => build_octopus(at, u, pal)
+        .Trex => build_trex(at, u, pal)
+        .Crab => build_crab(at, u, pal)
+        .Ostrich => build_ostrich(at, u, pal)
+        .Chameleon => build_chameleon(at, u, pal)
+        .Monkey => build_monkey(at, u, pal)
+        .Kangaroo => build_kangaroo(at, u, pal)
+        .Beaver => build_beaver(at, u, pal)
+        .Cat => build_cat(at, u, pal)
+        .Elephant => build_elephant(at, u, pal)
+        .Penguin => build_penguin(at, u, pal)
+    }
+
+    let acc: Vec<DotAccum> = Vec.filled<DotAccum>(ncells, DotAccum { mask: 0u8, r: 0.0, g: 0.0, b: 0.0, count: 0u32, over: -1000i32 })
+    let dot_w = cols * 2u64
+    let dot_wf = dot_w.to_f64()
+    let t12 = std.f64.floor(at * 12.0).to_i64()
+    let b9 = std.f64.floor(at * 9.0).to_i64()
+    let seed_i = kind_i + 51i64
+    let left_bits: [u8; 4] = [1u8, 2u8, 4u8, 64u8]
+    let right_bits: [u8; 4] = [8u8, 16u8, 32u8, 128u8]
+
+    for y in 0u64..12u64 {
+        let yi = y.to_i64()
+        let off = if torn { cr_near((cr_rnd(t12, (yi / 3i64) + seed_i * 8i64) - 0.5) * 13.0) } else { 0.0 }
+        let shake = (cr_rnd(b9, yi + seed_i * 20i64) - 0.5) * 0.9 * shaky
+        let sy = y.to_f64() - 5.5
+        let cell_row = y >> 2u64
+        let bit_y = y & 3u64
+
+        for x in 0u64..dot_w {
+            let sx = ((x.to_f64() + 0.5) / dot_wf) * 60.0 - 30.0 - off + shake
+            let sample = eval_scene(scene, pal, sx, sy)
+            if sample is .None && torn {
+                if eval_scene(scene, pal, sx + 3.0, sy) is .Some(_) {
+                    sample = .Some((pal.red, -1i32))
+                } else if eval_scene(scene, pal, sx - 3.0, sy) is .Some(_) {
+                    sample = .Some((pal.cyan, -1i32))
+                }
+            }
+            if sample is .Some((col, over)) {
+                let ci = cell_row * cols + (x >> 1u64)
+                let a = acc[ci]
+                a.mask = a.mask | (if (x & 1u64) == 0u64 { left_bits[bit_y] } else { right_bits[bit_y] })
+                if a.count == 0u32 || over > a.over {
+                    a.over = over
+                    a.r = col.r
+                    a.g = col.g
+                    a.b = col.b
+                    a.count = 1u32
+                } else if over == a.over {
+                    a.r += col.r
+                    a.g += col.g
+                    a.b += col.b
+                    a.count += 1u32
+                }
+                acc[ci] = a
+            }
+        }
+    }
+
+    let cells: Vec<CritterCell> = Vec.with_capacity<CritterCell>(ncells)
+    for a in acc {
+        if a.mask == 0u8 || a.count == 0u32 {
+            cells.push(CritterCell { mask: 0u8, r: 0u8, g: 0u8, b: 0u8 })
+        } else {
+            let n = a.count.to_f64()
+            cells.push(CritterCell {
+                mask: a.mask,
+                r: std.f64.clamp(cr_near(a.r / n), 0.0, 255.0).to_u8(),
+                g: std.f64.clamp(cr_near(a.g / n), 0.0, 255.0).to_u8(),
+                b: std.f64.clamp(cr_near(a.b / n), 0.0, 255.0).to_u8(),
+            })
+        }
+    }
+    CritterFrame { cols, cells }
+}

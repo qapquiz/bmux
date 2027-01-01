@@ -175,11 +175,18 @@ pub fn run_attach(
     let rev: u64 = 0u64
     let spin_tick: u64 = 0u64
     let last_spin_ns: u64 = std.sys.Clock.now()
+    let critters = CritterTracker.new()
+    let last_critter_ns: u64 = last_spin_ns
     let needs_redraw = false
     let running = true
 
     while running {
-        let ready = wake.wait_host(mut host, sock_fd, 80_000_000i64)
+        let wait_ns: i64 = if cfg.critters && sidebar_visible && critters.needs_animation() {
+            45_000_000i64
+        } else {
+            80_000_000i64
+        }
+        let ready = wake.wait_host(mut host, sock_fd, wait_ns)
         if ready < 0i32 && ready != (0i32 - std.os.EINTR) {
             break
         }
@@ -244,12 +251,15 @@ pub fn run_attach(
                             let _ = host.write(tb.view_of())
                             last_outer_title = move title
                         }
+                        if cfg.critters {
+                            critters.sync_and_advance(frame.session, 0.0)
+                        }
                         let main_h: u64 = if frame.rows >= 2u16 { (frame.rows - 1u16).to_u64() } else { 0u64 }
                         if frame.session.active_pane != last_active_pane {
                             last_active_pane = frame.session.active_pane
-                            sidebar_scroll = sidebar_scroll_for_active(frame, main_h, sidebar_scroll)
+                            sidebar_scroll = sidebar_scroll_for_active(frame, main_h, sidebar_scroll, cfg.critters)
                         } else {
-                            sidebar_scroll = std.num.min(sidebar_scroll, sidebar_max_scroll(frame, main_h))
+                            sidebar_scroll = std.num.min(sidebar_scroll, sidebar_max_scroll(frame, main_h, cfg.critters))
                         }
                         let attn_n = collect_attention_items(frame.session).len()
                         triage_idx = if attn_n == 0u64 { 0u64 } else { std.num.min(triage_idx, attn_n - 1u64) }
@@ -323,7 +333,7 @@ pub fn run_attach(
                     } else if ev is .Mouse { kind, button, col, row, mods, .. } {
                         if !router.triage_active && latest_frame is .Some(f) {
                             let prev_sel = mouse_router.active_selection()
-                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now, sidebar_scroll) {
+                            match mouse_router.handle(f, kind, button, col, row, mods, router.copy_mode, now, sidebar_scroll, cfg.critters) {
                                 .Noop => ()
                                 .FocusWorkspace(ws_id) => {
                                     let _ = send_req_nonblock(sock_fd, .FocusWorkspace { ws_id })
@@ -333,7 +343,7 @@ pub fn run_attach(
                                 }
                                 .ScrollSidebar(delta) => {
                                     let main_h: u64 = if f.rows >= 2u16 { (f.rows - 1u16).to_u64() } else { 0u64 }
-                                    let max_sc = sidebar_max_scroll(f, main_h)
+                                    let max_sc = sidebar_max_scroll(f, main_h, cfg.critters)
                                     let next_sc = std.num.clamp(sidebar_scroll.to_i64() + delta, 0i64, max_sc.to_i64()).to_u64()
                                     if next_sc != sidebar_scroll {
                                         sidebar_scroll = next_sc
@@ -585,6 +595,13 @@ pub fn run_attach(
                                     sidebar_width = cfg.sidebar_width
                                     let _ = send_req_nonblock(sock_fd, .ResizeClient { cols: cur_cols, rows: cur_rows, sidebar_visible, sidebar_width })
                                 }
+                                if latest_frame is .Some(f) {
+                                    if cfg.critters {
+                                        critters.sync_and_advance(f.session, 0.0)
+                                    }
+                                    let main_h: u64 = if f.rows >= 2u16 { (f.rows - 1u16).to_u64() } else { 0u64 }
+                                    sidebar_scroll = std.num.min(sidebar_scroll, sidebar_max_scroll(f, main_h, cfg.critters))
+                                }
                                 sync_color_scheme(sock_fd, active_palette, mut last_sent_light, mut screen.grid)
                                 flash_msg = "reloaded config (theme: $active_theme_name)"
                                 flash_until_ns = std.sys.Clock.now() + 2_000_000_000u64
@@ -626,6 +643,17 @@ pub fn run_attach(
                 needs_redraw = true
             }
         }
+        if !cfg.critters || !sidebar_visible {
+            last_critter_ns = now_ns
+        } else if now_ns >= last_critter_ns + 45_000_000u64 {
+            let dt_secs = (now_ns - last_critter_ns).to_f64() / 1_000_000_000.0
+            last_critter_ns = now_ns
+            if latest_frame is .Some(f) {
+                let was_anim = critters.needs_animation()
+                critters.sync_and_advance(f.session, dt_secs)
+                if was_anim || critters.needs_animation() { needs_redraw = true }
+            }
+        }
 
         // 5. Render latest frame through terminal.Screen diff encoder
         if running && needs_redraw && latest_frame is .Some(f) {
@@ -640,6 +668,8 @@ pub fn run_attach(
                 sidebar_scroll,
                 triage_idx,
                 mut screen.grid,
+                cfg.critters,
+                critters,
             )
             rev += 1u64
             let nbytes = screen.present(rev)

@@ -1,0 +1,206 @@
+/// Unit tests for `critters.blood` (all 12 critters, lifecycle clocks, scaling, sidebar & mouse integration).
+namespace bmux
+
+priv fn count_lit_cells(cf: CritterFrame) -> u64 {
+    let lit: u64 = 0u64
+    for c in cf.cells {
+        if c.mask != 0u8 { lit += 1u64 }
+    }
+    lit
+}
+
+priv fn critter_test_snapshot(ws1_state: AgentState, ws2_state: AgentState) -> SessionSnapshot {
+    SessionSnapshot {
+        session_name: "crit",
+        pid: 1u32,
+        active_ws: .Some(1u64),
+        active_pane: .Some(1u64),
+        attention_pane: .None,
+        outer_osc7501: "",
+        workspaces: [
+            WorkspaceView { id: 1u64, name: "backend", active_pane: .Some(1u64), pane_ids: [1u64] },
+            WorkspaceView { id: 2u64, name: "web", active_pane: .Some(2u64), pane_ids: [2u64] },
+        ],
+        panes: [
+            PaneView {
+                id: 1u64, workspace_id: 1u64, title: "sh", cwd: "", command: "sh",
+                alive: true, exit_code: .None, rows: 20u64, cols: 70u64,
+                status: PaneStatusSummary {
+                    pane_id: 1u64, state: ws1_state, kind: if ws1_state == .Blocked { "permission" } else { "" },
+                    progress: .None, app: "claude", title: "", msg: "",
+                    needs_attention: ws1_state == .Blocked || ws1_state == .Error || ws1_state == .Done,
+                    record_count: 1u64,
+                },
+            },
+            PaneView {
+                id: 2u64, workspace_id: 2u64, title: "sh", cwd: "", command: "sh",
+                alive: true, exit_code: .None, rows: 20u64, cols: 70u64,
+                status: PaneStatusSummary {
+                    pane_id: 2u64, state: ws2_state, kind: "",
+                    progress: .None, app: "codex", title: "", msg: "",
+                    needs_attention: ws2_state == .Error || ws2_state == .Done,
+                    record_count: 1u64,
+                },
+            },
+        ],
+    }
+}
+
+test "all 12 critters assign deterministically and render scaled at 24 cols in dark and light themes" {
+    let seen: Vec<CritterKind> = []
+    for ws_id in 1u64..=12u64 {
+        let kind = critter_for_workspace(ws_id)
+        assert !seen.contains(kind)
+        seen.push(kind)
+
+        // Idle resting pose must be visible (including chameleon & beaver) at scaled 24-col width.
+        let idle_clock = WsCritterClock { status: .Idle, run_secs: 0.0, done_secs: -1.0, was_working: false }
+        let f_idle_dark = render_critter_frame(kind, idle_clock, 24u64, false)
+        let f_idle_light = render_critter_frame(kind, idle_clock, 24u64, true)
+        assert count_lit_cells(f_idle_dark) >= 8u64
+        assert count_lit_cells(f_idle_light) >= 8u64
+
+        // Working animation must render non-empty frames and visibly animate over time.
+        let w1 = WsCritterClock { status: .Working, run_secs: 0.4, done_secs: -1.0, was_working: true }
+        let w2 = WsCritterClock { status: .Working, run_secs: 1.1, done_secs: -1.0, was_working: true }
+        let fw1 = render_critter_frame(kind, w1, 24u64, false)
+        let fw2 = render_critter_frame(kind, w2, 24u64, false)
+        assert count_lit_cells(fw1) >= 8u64
+        assert count_lit_cells(fw2) >= 8u64
+        assert fw1.cells != fw2.cells
+
+        // Completion payoff renders cleanly at native 30-col width too.
+        let done_mid = WsCritterClock { status: .Done, run_secs: 2.0, done_secs: 0.35, was_working: false }
+        let fd = render_critter_frame(kind, done_mid, 30u64, false)
+        assert count_lit_cells(fd) >= 8u64
+    }
+    assert seen.len() == 12u64
+    assert critter_for_workspace(13u64) == .Dog
+}
+
+test "CritterTracker lifecycle handles working, done celebration, blocked pause, and error stop" {
+    let tr = CritterTracker.new()
+
+    // Initial idle: calm, no animation ticks needed.
+    let s_idle = critter_test_snapshot(.Idle, .Idle)
+    tr.sync_and_advance(s_idle, 0.05)
+    assert !tr.needs_animation()
+    assert tr.clock_for(1u64).status == .Idle
+
+    // Workspace 1 starts working: animates and accumulates run_secs.
+    let s_work = critter_test_snapshot(.Working, .Idle)
+    tr.sync_and_advance(s_work, 0.1)
+    tr.sync_and_advance(s_work, 0.1)
+    assert tr.needs_animation()
+    let c_work = tr.clock_for(1u64)
+    assert c_work.status == .Working
+    assert c_work.run_secs > 0.15
+
+    // Workspace 1 blocks on permission: freezes run_secs and stops requesting animation ticks.
+    let s_blk = critter_test_snapshot(.Blocked, .Idle)
+    tr.sync_and_advance(s_blk, 0.1)
+    assert !tr.needs_animation()
+    let c_blk = tr.clock_for(1u64)
+    assert c_blk.status == .Blocked
+    assert c_blk.run_secs == c_work.run_secs
+
+    // Resume working, then finish -> enters celebratory Done animation until settled.
+    tr.sync_and_advance(s_work, 0.1)
+    let s_done = critter_test_snapshot(.Done, .Idle)
+    tr.sync_and_advance(s_done, 0.05)
+    assert tr.needs_animation()
+    assert tr.clock_for(1u64).done_secs >= 0.0
+    for _ in 0u64..10u64 {
+        tr.sync_and_advance(s_done, 0.15)
+    }
+    assert !tr.needs_animation()
+
+    // Working -> Error halts immediately without celebration.
+    tr.sync_and_advance(s_work, 0.1)
+    let s_err = critter_test_snapshot(.Error, .Idle)
+    tr.sync_and_advance(s_err, 0.05)
+    assert !tr.needs_animation()
+    assert tr.clock_for(1u64).status == .Error
+    assert tr.clock_for(1u64).done_secs < 0.0
+}
+
+test "sidebar critters reserve 3 inline rows per workspace, draw Braille dots, and focus workspace on click" {
+    let snap = critter_test_snapshot(.Working, .Blocked)
+    let frame = RenderFrame {
+        seq: 1u64,
+        cols: 100u16,
+        rows: 22u16,
+        sidebar_visible: true,
+        sidebar_width: 26u16,
+        session: snap,
+        dividers: [],
+        panes: [
+            WirePaneFrame {
+                pane_id: 1u64,
+                rect: Rect.new(27u16, 0u16, 73u16, 21u16),
+                cursor_visible: false,
+                cursor_row: 0u64,
+                cursor_col: 0u64,
+                scrollback_len: 0u64,
+                scroll_offset: 0u64,
+                rows: [],
+            },
+        ],
+    }
+
+    // Opt-in disabled by default: no WorkspaceCritter rows.
+    let (rows_off, _, _) = build_sidebar_rows_scrolled(frame, 21u64, 0u64, false)
+    for r in rows_off {
+        assert !(r is .WorkspaceCritter(_, _))
+    }
+
+    // Opt-in enabled at 26 cols: row 2 = ws 1, rows 3..5 = ws 1 critter, row 6 = p1, row 7 = blank,
+    // row 8 = ws 2, rows 9..11 = ws 2 critter, row 12 = p2.
+    let (rows_on, _, _) = build_sidebar_rows_scrolled(frame, 21u64, 0u64, true)
+    assert rows_on[2u64] == .Workspace(0u64)
+    assert rows_on[3u64] == .WorkspaceCritter(0u64, 0u8)
+    assert rows_on[4u64] == .WorkspaceCritter(0u64, 1u8)
+    assert rows_on[5u64] == .WorkspaceCritter(0u64, 2u8)
+    assert rows_on[6u64] == .PaneTitle(0u64)
+    assert rows_on[8u64] == .Workspace(1u64)
+    assert rows_on[9u64] == .WorkspaceCritter(1u64, 0u8)
+    assert rows_on[10u64] == .WorkspaceCritter(1u64, 1u8)
+    assert rows_on[11u64] == .WorkspaceCritter(1u64, 2u8)
+    assert rows_on[12u64] == .PaneTitle(1u64)
+
+    // Render into offscreen grid and verify Braille dots + state accent bars.
+    let tr = CritterTracker.new()
+    tr.sync_and_advance(frame.session, 0.25)
+    tr.sync_and_advance(frame.session, 0.25)
+    let grid = terminal.new_grid(100u64, 22u64)
+    let router = KeyRouter.with_prefix(98u8)
+    let dark = ThemePalette.dark()
+    render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid, true, tr)
+
+    let spans: [(u64, u64); 2] = [(3u64, 5u64), (9u64, 11u64)]
+    for (r0, r1) in spans {
+        let braille: u64 = 0u64
+        for r in r0..=r1 {
+            assert terminal.cell_text(grid, 0u64, r) == "▎"
+            for c in 1u64..25u64 {
+                let txt = terminal.cell_text(grid, c, r)
+                if !txt.is_empty() && txt != " " { braille += 1u64 }
+            }
+        }
+        assert braille >= 8u64
+    }
+
+    // Clicking any of the 3 critter rows focuses that workspace.
+    let mr = MouseRouter.new()
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 4u32, 0u8, false, 100u64, 0u64, true) == .FocusWorkspace(1u64)
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 10u32, 0u8, false, 200u64, 0u64, true) == .FocusWorkspace(2u64)
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 12u32, 0u8, false, 300u64, 0u64, true) == .FocusPane(2u64)
+
+    // Narrow sidebar (< 18 cols) hides critter rows cleanly.
+    let narrow = frame
+    narrow.sidebar_width = 16u16
+    let (rows_narrow, _, _) = build_sidebar_rows_scrolled(narrow, 21u64, 0u64, true)
+    for r in rows_narrow {
+        assert !(r is .WorkspaceCritter(_, _))
+    }
+}
