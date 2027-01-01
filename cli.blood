@@ -2,7 +2,7 @@
 namespace bmux
 
 /// Keep in sync with `version` in `package.blood` (enforced by CI).
-pub const BMUX_VERSION: str = "0.1.18"
+pub const BMUX_VERSION: str = "0.1.19"
 
 priv fn write_out_line(s: str) needs { std.sys.Stdio } {
     let line = "$s\n"
