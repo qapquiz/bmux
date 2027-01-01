@@ -255,3 +255,227 @@ pub fn ws_push_pong(mut out: std.bytes.Bytes, payload: Vec<u8>) {
     ws_push_frame_header(mut out, WS_OP_PONG, cap)
     out.push_bytes(payload.view_of()[0u64..cap])
 }
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 request parsing (pure; unit-tested)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub target: str,
+    pub version: str,
+    pub headers: Vec<(str, str)>,
+}
+
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum HttpParse {
+    Incomplete,
+    Malformed,
+    TooLarge,
+    Parsed(HttpRequest),
+}
+
+/// Parses one HTTP/1.1 request head from `buf`, consuming the bytes it used.
+/// Returns `.Incomplete` until the full `\r\n\r\n`-terminated head has arrived.
+pub fn parse_http_request(mut buf: std.bytes.Bytes) -> HttpParse {
+    let term = std.bytes.of_str("\r\n\r\n").view_of()
+    let hit = std.bytes.find(buf.view_of(), 0u64, buf.len(), term)
+    if hit >= buf.len() {
+        if buf.len() > WEB_MAX_HEADER_BYTES {
+            return .TooLarge
+        }
+        return .Incomplete
+    }
+    let total = hit + 4u64
+    if total > WEB_MAX_HEADER_BYTES {
+        return .TooLarge
+    }
+    let head_text = std.text.from_utf8_slice(buf.view_of()[0u64..hit]) catch {
+        std.Malformed { .. } => return .Malformed
+    }
+    buf.consume(total)
+
+    let lines = head_text.split("\r\n")
+    if lines.len() < 2u64 {
+        return .Malformed
+    }
+    let parts = lines[0u64].split(" ")
+    if parts.len() != 3u64 || !parts[2u64].starts_with("HTTP/") {
+        return .Malformed
+    }
+    let headers: Vec<(str, str)> = []
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let colon = line.find(":") catch { NotFound => return .Malformed }
+            let name = line[0u64..colon].trim()
+            if name.is_empty() || name.contains(" ") || name.contains("\t") {
+                return .Malformed
+            }
+            let value = line[colon + 1u64..line.len()].trim().clone()
+            headers.push((name, value))
+        }
+        i += 1u64
+    }
+    .Parsed(HttpRequest {
+        method: parts[0u64].clone(),
+        target: parts[1u64].clone(),
+        version: parts[2u64].clone(),
+        headers,
+    })
+}
+
+/// Extracts the request path (before any `?query`).
+pub fn http_path(target: str) -> str {
+    let q = target.find("?") catch { NotFound => return target.clone() }
+    target[0u64..q].clone()
+}
+
+/// Extracts the `?query` parameter value, percent-decoded (`+` preserved).
+pub fn web_query_param(target: str, key: str) -> Option<str> {
+    let q = target.find("?") catch { NotFound => return .None }
+    let query = target[q + 1u64..target.len()].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") catch { NotFound => continue }
+        if part[0u64..eq] == key {
+            let out = ""
+            std.enc.push_percent_decode_lossy(mut out, part[eq + 1u64..part.len()])
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Strict localhost `Origin` policy: exact `http://localhost:<port>` or
+/// `http://127.0.0.1:<port>` (case-exact per the fetch spec's serialization).
+pub fn web_origin_allowed(origin: str, port: u16) -> bool {
+    let port_text = ""
+    std.text.push_u64(mut port_text, port.to_u64())
+    origin == "http://localhost:$port_text" || origin == "http://127.0.0.1:$port_text"
+}
+
+/// Maps a served path to its HTTP `Content-Type` (exact types from the wire spec).
+pub fn web_content_type(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".js") { return "text/javascript" }
+    if path.ends_with(".css") { return "text/css" }
+    if path.ends_with(".webmanifest") { return "application/manifest+json" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// Embedded PWA asset lookup (`/` aliases `index.html`).
+pub fn web_asset_body(path: str) -> Option<str> {
+    if path == "/" || path == "/index.html" { return .Some(WEB_INDEX_HTML) }
+    if path == "/manifest.webmanifest" { return .Some(WEB_MANIFEST_JSON) }
+    if path == "/sw.js" { return .Some(WEB_SW_JS) }
+    if path == "/icon.svg" { return .Some(WEB_ICON_SVG) }
+    .None
+}
+
+/// Resolves the daemon socket directory holding `<session>.sock` files.
+pub fn web_sessions_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) && !xdg.is_empty() {
+        return "$xdg/bmux"
+    }
+    let uid = std.os.current_euid() ?? 0u32
+    "/tmp/bmux-$uid"
+}
+
+@derive(std.Json, std.Eq, std.Show, std.Ord)
+pub struct WebSessionInfo {
+    pub name: str,
+    pub socket: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WebSessionsResponse {
+    pub sessions: Vec<WebSessionInfo>,
+}
+
+/// Lists live session sockets by scanning `*.sock` under the bmux runtime dir.
+pub fn scan_bmux_sessions() -> Vec<WebSessionInfo> needs { std.sys.Env, std.sys.Fs } {
+    scan_sessions_dir(web_sessions_dir())
+}
+
+/// Lists `*.sock` session files in `dir`, sorted by session name.
+pub fn scan_sessions_dir(dir: str) -> Vec<WebSessionInfo> needs { std.sys.Fs } {
+    let out: Vec<WebSessionInfo> = []
+    let ents = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return out
+    }
+    for e in ents {
+        if !e.name.ends_with(".sock") { continue }
+        if e.name.len() <= 5u64 { continue }
+        let name = e.name[0u64..e.name.len() - 5u64].clone()
+        out.push(WebSessionInfo { name, socket: "$dir/${e.name}" })
+    }
+    out.sort()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP response builders (pure; unit-tested)
+// ---------------------------------------------------------------------------
+
+priv fn http_head(status: str, ctype: str, body_len: u64, extra: str) -> str {
+    let out = ""
+    out.push("HTTP/1.1 $status\r\n")
+    out.push("Content-Type: $ctype\r\n")
+    out.push("Content-Length: $body_len\r\n")
+    out.push("Connection: close\r\n")
+    out.push("X-Bmux-Version: $BMUX_VERSION\r\n")
+    out.push(extra)
+    out.push("\r\n")
+    out
+}
+
+/// Builds a `text/plain` HTTP error response (`status` like `"404 Not Found"`).
+pub fn http_error_bytes(status: str, msg: str) -> std.bytes.Bytes {
+    let body = "$msg\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(http_head(status, "text/plain; charset=utf-8", body.len(), ""))
+    out.push_str(body)
+    out
+}
+
+/// Builds a static asset response with `Cache-Control: no-cache` + `nosniff`.
+pub fn http_asset_bytes(status: str, path: str, body: str) -> std.bytes.Bytes {
+    let ctype = web_content_type(path)
+    let extra = "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(http_head(status, ctype, body.len(), extra))
+    out.push_str(body)
+    out
+}
+
+/// Builds the RFC 6455 `101 Switching Protocols` handshake response.
+pub fn ws_handshake_bytes(accept: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nX-Bmux-Version: $BMUX_VERSION\r\n\r\n")
+    out
+}
+
+/// True when `header` contains the case-insensitive comma-separated token `want`.
+pub fn http_has_token(header: str, want: str) -> bool {
+    let lower = std.text.ascii_lower_str(header)
+    for part in lower.split(",") {
+        if part.trim() == want { return true }
+    }
+    false
+}

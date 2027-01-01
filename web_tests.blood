@@ -151,3 +151,107 @@ test "embedded assets match web_assets/ on disk" {
         assert WEB_ICON_SVG == std.sys.Fs.read_text("web_assets/icon.svg")?
     }
 }
+
+test "http request parsing and header lookup" {
+    let req_text = "GET /ws?session=dev HTTP/1.1\r\nHost: localhost:7680\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /next HTTP/1.1\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(req_text)
+    let parsed = parse_http_request(mut buf)
+    let .Parsed(req) = parsed else {
+        assert false
+        return
+    }
+    assert req.method == "GET"
+    assert req.target == "/ws?session=dev"
+    assert req.version == "HTTP/1.1"
+    assert (req.header("upgrade") ?? "") == "WebSocket"
+    assert (req.header("CONNECTION") ?? "") == "keep-alive, Upgrade"
+    assert (req.header("Sec-WebSocket-Key") ?? "") == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert req.header("Missing") is .None
+    assert (buf.to_str() ?? "") == "GET /next HTTP/1.1\r\n"
+
+    let part = std.bytes.Bytes.new()
+    part.push_str("GET / HTTP/1.1\r\nHost: x")
+    assert parse_http_request(mut part) is .Incomplete
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("GET /\r\n\r\n")
+    assert parse_http_request(mut bad) is .Malformed
+    let huge = std.bytes.Bytes.new()
+    let filler: [u8; 40_000] = [0x61u8; 40_000]
+    huge.push_bytes(filler)
+    assert parse_http_request(mut huge) is .TooLarge
+}
+
+test "http_path and web_query_param" {
+    assert http_path("/ws?session=a b") == "/ws"
+    assert http_path("/") == "/"
+    assert (web_query_param("/ws?session=dev&x=1", "session") ?? "") == "dev"
+    assert (web_query_param("/ws?x=1", "session") ?? "") == ""
+    assert web_query_param("/", "session") is .None
+    let decoded = web_query_param("/ws?session=my%20sess", "session") ?? ""
+    assert decoded == "my sess"
+}
+
+test "localhost Origin policy is strict" {
+    assert web_origin_allowed("http://localhost:7680", 7680u16)
+    assert web_origin_allowed("http://127.0.0.1:17680", 17680u16)
+    assert !web_origin_allowed("https://evil.example", 7680u16)
+    assert !web_origin_allowed("http://localhost:7681", 7680u16)
+    assert !web_origin_allowed("http://evil.local:7680", 7680u16)
+    assert !web_origin_allowed("", 7680u16)
+    assert !web_origin_allowed("null", 7680u16)
+}
+
+test "content types map to exact wire spec values" {
+    assert web_content_type("/index.html") == "text/html; charset=utf-8"
+    assert web_content_type("/app.js") == "text/javascript"
+    assert web_content_type("/app.css") == "text/css"
+    assert web_content_type("/manifest.webmanifest") == "application/manifest+json"
+    assert web_content_type("/sessions.json") == "application/json"
+    assert web_content_type("/icon.svg") == "image/svg+xml"
+    assert web_content_type("/icon-192.png") == "image/png"
+    assert web_content_type("/x.bin") == "application/octet-stream"
+}
+
+test "embedded asset lookup covers the PWA shell routes" {
+    assert (web_asset_body("/") ?? "").starts_with("<!doctype html>")
+    assert (web_asset_body("/index.html") ?? "") == (web_asset_body("/") ?? "")
+    assert (web_asset_body("/manifest.webmanifest") ?? "").contains("window-controls-overlay")
+    assert (web_asset_body("/sw.js") ?? "").contains("addEventListener")
+    assert (web_asset_body("/icon.svg") ?? "").starts_with("<svg")
+    assert web_asset_body("/nope.js") is .None
+}
+
+test "http response builders produce exact framing" {
+    let err = http_error_bytes("404 Not Found", "no such bmux web asset")
+    let text = err.to_str()?
+    assert text.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert text.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert text.contains("Content-Length: 23\r\n")
+    assert text.contains("X-Bmux-Version: $BMUX_VERSION\r\n")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\nno such bmux web asset\n")
+
+    let asset = http_asset_bytes("200 OK", "/icon.svg", WEB_ICON_SVG)
+    let atext = asset.to_str()?
+    assert atext.contains("Content-Type: image/svg+xml\r\n")
+    assert atext.contains("Cache-Control: no-cache\r\n")
+    assert atext.contains("X-Content-Type-Options: nosniff\r\n")
+    assert atext.contains("Content-Length: ${WEB_ICON_SVG.len()}\r\n")
+
+    let hs = ws_handshake_bytes("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let htext = hs.to_str()?
+    assert htext.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert htext.contains("Upgrade: websocket\r\n")
+    assert htext.contains("Connection: Upgrade\r\n")
+    assert htext.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert htext.ends_with("\r\n\r\n")
+}
+
+test "http_has_token matches comma-separated tokens case-insensitively" {
+    assert http_has_token("WebSocket", "websocket")
+    assert http_has_token("keep-alive, Upgrade", "upgrade")
+    assert http_has_token("upgrade", "upgrade")
+    assert !http_has_token("keep-alive", "upgrade")
+    assert !http_has_token("upgraded", "upgrade")
+}
