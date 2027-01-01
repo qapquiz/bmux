@@ -35,6 +35,13 @@ curl -fsSL https://raw.githubusercontent.com/qapquiz/bmux/main/install.sh | sh -
 
 Each release archive (`bmux-v<ver>-<target>.tar.gz`, published with `SHA256SUMS.txt` on [GitHub Releases](https://github.com/qapquiz/bmux/releases)) includes the `bmux` binary, `README.md`, and the bundled agent skill at `skills/bmux/SKILL.md`.
 
+To update an existing installation in place (SHA-256 verified, atomic replace):
+
+```sh
+bmux update            # download & install latest release if newer
+bmux update --check    # check for updates without installing
+```
+
 ### Build from Source
 
 - **Blood toolchain:** `v0.0.30+` (`blood --version`)
@@ -167,6 +174,7 @@ bmux events [--pane PANE] [--ws WS] [--type status_changed,pane_exited] [--count
 bmux attention [--json]
 bmux theme list [--json]
 bmux skill [show | install [--agents|--claude|--codex|--gemini|--project|--dir DIR|--path FILE]] [--json]
+bmux update [--check] [--force] [--version TAG] [--dir DIR] [--repo OWNER/REPO] [--json]
 bmux --version [--json]
 ```
 

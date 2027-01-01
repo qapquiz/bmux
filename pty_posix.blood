@@ -238,11 +238,20 @@ pub fn PosixPty.kill_and_close(mut p: PosixPty) needs { BmuxSys, std.sys.ProcSys
     }
 }
 
-pub fn chmod_path_quiet(path: str, mode: u32) needs { BmuxSys } {
+pub fn chmod_path(path: str, mode: u32) -> Result<(), str> needs { BmuxSys } {
     provide { std.mem.Arena } {
-        let c = std.ffi.CStr.from_str(path) catch { Malformed => return }
-        let _ = try BmuxSys.chmod(c, mode)
+        let c = std.ffi.CStr.from_str(path) catch {
+            Malformed => return .Err("invalid path for chmod: '$path'")
+        }
+        BmuxSys.chmod(c, mode) catch {
+            std.os.Errno { code } => return .Err("chmod failed on '$path' (errno $code)")
+        }
+        .Ok(())
     }
+}
+
+pub fn chmod_path_quiet(path: str, mode: u32) needs { BmuxSys } {
+    let _ = chmod_path(path, mode)
 }
 
 /// Spawns `exe_path` with `argv` in a detached background session with stdio redirected to `/dev/null`.

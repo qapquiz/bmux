@@ -39,6 +39,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("  attention")
     write_out_line("  theme list")
     write_out_line("  skill [show|install [--agents|--claude|--codex|--gemini|--project|--dir DIR|--path FILE]]")
+    write_out_line("  update [--check] [--force] [--version TAG] [--dir DIR] [--repo OWNER/REPO]")
     write_out_line("  kill-server")
     write_out_line("  version                      (or --version / -V)")
 }
@@ -374,6 +375,10 @@ pub fn run_cli(
     }
 
     let cmd = pos[0].clone()
+
+    if cmd == "update" {
+        return run_update(sock_path, pos.view_of(), 1u64, as_json)
+    }
 
     if cmd == "bridge" {
         return run_bridge(sock_path, sess_name)
@@ -1233,6 +1238,62 @@ priv fn run_skill(
                 write_out_line(std.json.encode(res))
             } else {
                 write_out_line("installed bmux skill to ${res.path}")
+            }
+            0u8
+        }
+        .Err(msg) => fail_msg(msg, as_json)
+    }
+}
+
+priv fn print_update_usage() needs { std.sys.Stdio } {
+    write_out_line("Usage: bmux update [--check] [--force] [--version TAG] [--dir DIR] [--repo OWNER/REPO] [--json]")
+    write_out_line("")
+    write_out_line("Options:")
+    write_out_line("  -c, --check          Check if a newer release is available without installing")
+    write_out_line("  -f, --force          Reinstall even if already on the target version")
+    write_out_line("  --version TAG        Install a specific release tag (default: latest)")
+    write_out_line("  --dir DIR            Install directory (default: replace current bmux binary)")
+    write_out_line("  --repo OWNER/REPO    GitHub repository (default: $DEFAULT_UPDATE_REPO)")
+    write_out_line("  --json               Emit machine-readable JSON output")
+}
+
+priv fn run_update(
+    sock_path: str,
+    args: [str],
+    start: u64,
+    as_json: bool,
+) -> u8 needs { BmuxSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opts = match parse_update_args(
+        args,
+        start,
+        std.sys.Env.var("BMUX_REPO"),
+        std.sys.Env.var("BMUX_INSTALL_DIR"),
+        std.sys.Env.var("BMUX_VERSION"),
+    ) {
+        .Ok(o) => o
+        .Err(msg) => return fail_msg(msg, as_json)
+    }
+    if opts.show_help {
+        print_update_usage()
+        return 0u8
+    }
+    match execute_update(opts, sock_path) {
+        .Ok(res) => {
+            if as_json {
+                write_out_line(std.json.encode(res))
+                return 0u8
+            }
+            if res.status == "up_to_date" {
+                write_out_line("bmux ${res.current_version} is already up to date (${res.path})")
+            } else if res.status == "update_available" {
+                write_out_line("update available: bmux ${res.current_version} -> ${res.target_version} (run `bmux update` to install)")
+            } else if res.current_version == res.target_version {
+                write_out_line("reinstalled bmux ${res.target_version} at ${res.path}")
+            } else {
+                write_out_line("updated bmux ${res.current_version} -> ${res.target_version} at ${res.path}")
+            }
+            if res.daemon_restart_recommended {
+                write_out_line("note: running daemon is on v${res.daemon_version}; restart with `bmux kill-server` when ready (active sessions will end)")
             }
             0u8
         }

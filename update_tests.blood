@@ -1,0 +1,81 @@
+/// Unit tests for `update.blood` (arg parsing, SHA256SUMS parsing, path resolution, atomic replace).
+namespace bmux
+
+test "parse_update_args handles defaults, env/flag precedence, and rejects unsafe values" {
+    let empty: Vec<str> = []
+    let .Ok(def) = parse_update_args(empty.view_of(), 0u64, .None, .None, .None) else { assert false; return }
+    assert !def.check_only && !def.force && def.version == "" && def.repo == DEFAULT_UPDATE_REPO && def.dir == ""
+
+    // CLI flags override env defaults, accept both `--flag val` and `--flag=val`, and normalize versions.
+    let cli_args: Vec<str> = ["update", "--check", "--force", "--version=0.1.19", "--dir=/usr/local/bin", "--repo", "qapquiz/bmux"]
+    let .Ok(over) = parse_update_args(cli_args.view_of(), 1u64, .Some("other/repo"), .Some("/tmp/old"), .Some("v0.1.10")) else {
+        assert false
+        return
+    }
+    assert over.check_only && over.force && over.version == "v0.1.19" && over.dir == "/usr/local/bin" && over.repo == "qapquiz/bmux"
+
+    // `latest` resets env-pinned version back to empty.
+    let latest_args: Vec<str> = ["--version", "latest"]
+    let .Ok(lat) = parse_update_args(latest_args.view_of(), 0u64, .None, .None, .Some("v0.1.10")) else { assert false; return }
+    assert lat.version == ""
+
+    // Global CLI parser preserves `--version` when `update` is the subcommand.
+    let raw: Vec<str> = ["--json", "update", "--version", "v0.1.20", "--check"]
+    let parsed = parse_cli_args(raw.view_of())
+    assert parsed.as_json && !parsed.show_version && parsed.pos == ["update", "--version", "v0.1.20", "--check"]
+
+    // Invalid repo slugs, traversal tags, missing values, and unknown options fail cleanly.
+    let bad1: Vec<str> = ["--repo", "../evil"]
+    let bad2: Vec<str> = ["--version", "../etc/passwd"]
+    let bad3: Vec<str> = ["--dir"]
+    let bad4: Vec<str> = ["--bogus"]
+    assert parse_update_args(bad1.view_of(), 0u64, .None, .None, .None) is .Err(_)
+    assert parse_update_args(bad2.view_of(), 0u64, .None, .None, .None) is .Err(_)
+    assert parse_update_args(bad3.view_of(), 0u64, .None, .None, .None) is .Err(_)
+    assert parse_update_args(bad4.view_of(), 0u64, .None, .None, .None) is .Err(_)
+}
+
+test "parse_sha256sums_for_target extracts matching archive, version, and lowercase digest" {
+    let h_x64 = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let h_arm = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sums = "$h_x64  bmux-v0.1.21-linux-x86_64.tar.gz\n$h_arm *bmux-v0.1.21-linux-arm64.tar.gz\n"
+
+    let .Ok(a64) = parse_sha256sums_for_target(sums, "linux-x86_64") else { assert false; return }
+    assert a64.archive == "bmux-v0.1.21-linux-x86_64.tar.gz"
+    assert a64.version == "0.1.21"
+    assert a64.sha256 == "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+    let .Ok(a_arm) = parse_sha256sums_for_target(sums, "linux-arm64") else { assert false; return }
+    assert a_arm.archive == "bmux-v0.1.21-linux-arm64.tar.gz" && a_arm.version == "0.1.21" && a_arm.sha256 == h_arm
+
+    // Missing target, path traversal filename, and malformed digest all fail cleanly.
+    assert parse_sha256sums_for_target(sums, "darwin-arm64") is .Err(_)
+    assert parse_sha256sums_for_target("$h_arm  bmux-v0.1.21/../evil-linux-arm64.tar.gz\n", "linux-arm64") is .Err(_)
+    assert parse_sha256sums_for_target("not-a-sha  bmux-v0.1.21-linux-arm64.tar.gz\n", "linux-arm64") is .Err(_)
+}
+
+test "resolve_update_target_path and stage_and_replace_binary handle deleted exe and atomic replace" {
+    assert resolve_update_target_path("/opt/bin", "/usr/bin/bmux") == .Ok("/opt/bin/bmux")
+    assert resolve_update_target_path("", "/home/u/.local/bin/bmux (deleted)") == .Ok("/home/u/.local/bin/bmux")
+    assert resolve_update_target_path("", "") is .Err(_)
+
+    provide { std.sys.Host, BmuxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bmux-update-test")?
+        let root = tmp.path()
+        defer { if (try std.r#test.TempDir.close(move tmp)) is .Err(_) { () } }
+        let src_v1 = std.path.join(root, "src-v1")
+        let src_v2 = std.path.join(root, "src-v2")
+        let install_dir = std.path.join(root, "nested/bin")
+        let dest = std.path.join(install_dir, "bmux")
+
+        std.sys.write_text(src_v1, "#!/bin/sh\necho v1\n")?
+        std.sys.write_text(src_v2, "#!/bin/sh\necho v2\n")?
+
+        assert stage_and_replace_binary(src_v1, dest) == .Ok(())
+        assert std.sys.Fs.read_text(dest)? == "#!/bin/sh\necho v1\n"
+
+        assert stage_and_replace_binary(src_v2, dest) == .Ok(())
+        assert std.sys.Fs.read_text(dest)? == "#!/bin/sh\necho v2\n"
+        assert std.sys.Fs.list(install_dir)?.len() == 1u64
+    }
+}

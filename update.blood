@@ -1,0 +1,388 @@
+/// Self-updater for `bmux update`: checks GitHub Releases `SHA256SUMS.txt`,
+/// verifies SHA-256 digests, extracts the matching platform archive, and atomically
+/// replaces the installed `bmux` binary.
+namespace bmux
+
+pub const DEFAULT_UPDATE_REPO: str = "qapquiz/bmux"
+
+@derive(Eq, Show)
+pub struct UpdateOptions {
+    pub check_only: bool = false,
+    pub force: bool = false,
+    pub show_help: bool = false,
+    pub version: str = "",
+    pub repo: str = "qapquiz/bmux",
+    pub dir: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ReleaseAsset {
+    pub archive: str,
+    pub version: str,
+    pub sha256: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateResult {
+    pub current_version: str,
+    pub target_version: str,
+    pub target: str,
+    pub repo: str,
+    pub path: str,
+    pub status: str,
+    pub updated: bool,
+    pub check_only: bool,
+    @std.Json(omit_empty) pub daemon_version: str = "",
+    pub daemon_restart_recommended: bool = false,
+}
+
+priv fn is_valid_token(s: str) -> bool {
+    if s.is_empty() || s == "." || s.contains("..") { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_hex_sha256(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() != 64u64 { return false }
+    for b in bytes.view_of() {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_repo_slug(repo: str) -> bool {
+    let slash = repo.find("/") catch { NotFound => return false }
+    if slash == 0u64 || slash + 1u64 >= repo.len() { return false }
+    is_valid_token(repo[0u64..slash]) && is_valid_token(repo[slash + 1u64..repo.len()])
+}
+
+priv fn normalize_release_tag(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() || std.text.eq_ignore_ascii_case(s, "latest") { return .Ok("") }
+    let first = std.bytes.of_str(s)[0u64]
+    let tag = if first >= '0' && first <= '9' { "v$s" } else { s }
+    if !is_valid_token(tag) { return .Err("invalid release version tag '$raw'") }
+    .Ok(tag)
+}
+
+/// Parses `bmux update` CLI options combined with `BMUX_REPO`, `BMUX_INSTALL_DIR`,
+/// and `BMUX_VERSION` environment defaults.
+pub fn parse_update_args(
+    args: [str],
+    start: u64,
+    env_repo: Option<str>,
+    env_dir: Option<str>,
+    env_version: Option<str>,
+) -> Result<UpdateOptions, str> {
+    let opts = UpdateOptions {}
+    if env_repo is .Some(r) && !r.trim().is_empty() { opts.repo = r.trim() }
+    if env_dir is .Some(d) && !d.trim().is_empty() { opts.dir = d.trim() }
+    if env_version is .Some(v) && !v.trim().is_empty() {
+        opts.version = match normalize_release_tag(v) {
+            .Ok(tag) => tag
+            .Err(msg) => return .Err(msg)
+        }
+    }
+
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" || a == "-c" {
+            opts.check_only = true
+            i += 1u64
+            continue
+        }
+        if a == "--force" || a == "-f" {
+            opts.force = true
+            i += 1u64
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return .Ok(opts)
+        }
+
+        let (flag, inline_val): (str, Option<str>) = match (try a.find("=")) {
+            .Ok(eq) => (a[0u64..eq].clone(), .Some(a[eq + 1u64..a.len()].clone()))
+            .Err(_) => (a.clone(), .None)
+        }
+        if flag == "--version" || flag == "--dir" || flag == "--repo" {
+            let val = match inline_val {
+                .Some(v) => v
+                .None => {
+                    if i + 1u64 >= args.len() { return .Err("$flag requires a value") }
+                    i += 1u64
+                    args[i].clone()
+                }
+            }
+            if val.trim().is_empty() { return .Err("$flag requires a non-empty value") }
+            if flag == "--version" {
+                opts.version = match normalize_release_tag(val) {
+                    .Ok(tag) => tag
+                    .Err(msg) => return .Err(msg)
+                }
+            } else if flag == "--dir" {
+                opts.dir = val
+            } else {
+                opts.repo = val.trim()
+            }
+        } else {
+            return .Err("unknown option '$a' for `bmux update`")
+        }
+        i += 1u64
+    }
+
+    if !is_valid_repo_slug(opts.repo) {
+        return .Err("invalid repository '${opts.repo}' (expected owner/repo)")
+    }
+    .Ok(opts)
+}
+
+/// Parses a GitHub Release `SHA256SUMS.txt` payload and extracts the matching archive
+/// filename, release version, and lowercase SHA-256 digest for `target`.
+pub fn parse_sha256sums_for_target(sums_text: str, target: str) -> Result<ReleaseAsset, str> {
+    let suffix = "-$target.tar.gz"
+    for raw_line in sums_text.split("\n") {
+        let parts: Vec<str> = []
+        for tok in raw_line.trim().split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { parts.push(t) }
+        }
+        if parts.len() < 2u64 { continue }
+        let digest = parts[0u64]
+        let raw_name = parts[1u64]
+        let fname = if raw_name.starts_with("*") { raw_name[1u64..raw_name.len()].clone() } else { raw_name.clone() }
+        if !fname.starts_with("bmux-") || !fname.ends_with(suffix) || fname.len() <= 5u64 + suffix.len() { continue }
+        if !is_valid_hex_sha256(digest) {
+            return .Err("invalid SHA-256 digest for '$fname' in SHA256SUMS.txt")
+        }
+        let ver_raw = fname[5u64..fname.len() - suffix.len()].clone()
+        if !is_valid_token(ver_raw) {
+            return .Err("invalid archive name in SHA256SUMS.txt: '$fname'")
+        }
+        let version = if ver_raw.len() > 1u64 && (ver_raw.starts_with("v") || ver_raw.starts_with("V")) {
+            ver_raw[1u64..ver_raw.len()].clone()
+        } else {
+            ver_raw
+        }
+        return .Ok(ReleaseAsset {
+            archive: fname,
+            version,
+            sha256: std.text.ascii_lower_str(digest),
+        })
+    }
+    .Err("release archive for '$target' not found in SHA256SUMS.txt")
+}
+
+/// Resolves the target `bmux` binary path from an optional `--dir` override or the
+/// current executable path (`/proc/self/exe`), stripping Linux's `" (deleted)"` suffix.
+pub fn resolve_update_target_path(dir_override: str, self_exe: str) -> Result<str, str> {
+    if !dir_override.trim().is_empty() {
+        return .Ok(std.path.join(dir_override.trim(), "bmux"))
+    }
+    let exe = self_exe.trim()
+    if exe.is_empty() {
+        return .Err("cannot determine bmux executable path; pass --dir <DIR>")
+    }
+    if exe.ends_with(" (deleted)") && exe.len() > 10u64 {
+        .Ok(exe[0u64..exe.len() - 10u64].clone())
+    } else {
+        .Ok(exe)
+    }
+}
+
+priv fn io_err_message(action: str, err: std.sys.IoError) -> str {
+    match err.kind {
+        .Denied | .NotPermitted => "$action: permission denied (${err.path}); retry with elevated privileges or pass --dir <DIR>"
+        .NotFound => "$action: path not found (${err.path})"
+        _ => "$action failed (${err.path})"
+    }
+}
+
+/// Copies `src_bin` to a sibling temp file next to `dest_path`, marks it `0755`,
+/// and atomically renames it into place.
+pub fn stage_and_replace_binary(
+    src_bin: str,
+    dest_path: str,
+) -> Result<(), str> needs { BmuxSys, std.sys.Fs } {
+    let parent = match (try std.path.parent(dest_path)) {
+        .Ok(p) => if p.is_empty() { "." } else { p }
+        .Err(_) => "."
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        err => return .Err(io_err_message("creating install directory", err))
+    }
+    let bin_bytes = std.sys.Fs.read(src_bin) catch {
+        err => return .Err(io_err_message("reading extracted binary", err))
+    }
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed("bmux-stage")
+    let stage_path = std.path.join(parent, ".bmux.update.$seed_pid.$seed_seq.tmp")
+    std.sys.Fs.write(stage_path, bin_bytes) catch {
+        err => return .Err(io_err_message("staging updated binary", err))
+    }
+    if chmod_path(stage_path, 493u32) is .Err(msg) {
+        if (try std.sys.Fs.remove(stage_path)) is .Err(_) { () }
+        return .Err(msg)
+    }
+    std.sys.Fs.rename(stage_path, dest_path) catch {
+        err => {
+            if (try std.sys.Fs.remove(stage_path)) is .Err(_) { () }
+            return .Err(io_err_message("replacing binary", err))
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_external_tool(
+    program: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = timeout_secs * 1_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => return .Err("required tool '$program' was not found in PATH")
+            .TimedOut => return .Err("'$program' timed out after ${timeout_secs}s")
+            _ => return .Err("failed to execute '$program'")
+        }
+    }
+    match out.status {
+        .Code { code: 0u8 } => .Ok(out.stdout)
+        .Code { code } => {
+            let raw = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+            let detail = match (try raw.find("\n")) {
+                .Ok(nl) => raw[0u64..nl].trim()
+                .Err(_) => raw
+            }
+            if detail.is_empty() {
+                .Err("'$program' exited with status $code")
+            } else {
+                .Err("'$program' failed (exit $code): $detail")
+            }
+        }
+        .Signal { number } => .Err("'$program' terminated by signal $number")
+        .Unknown => .Err("'$program' exited abnormally")
+    }
+}
+
+/// Executes the end-to-end `bmux update` check or installation workflow.
+pub fn execute_update(
+    opts: UpdateOptions,
+    sock_path: str,
+) -> Result<UpdateResult, str> needs { BmuxSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(arch) = std.os.host_arch() else {
+        return .Err("unsupported CPU architecture (supported: linux-x86_64, linux-arm64)")
+    }
+    let target = match arch {
+        .X86_64 => "linux-x86_64"
+        .Aarch64 => "linux-arm64"
+    }
+    let self_exe = if opts.dir.trim().is_empty() {
+        std.sys.Process.self_path() catch {
+            err => return .Err(io_err_message("locating current bmux binary", err))
+        }
+    } else {
+        ""
+    }
+    let dest_path = match resolve_update_target_path(opts.dir, self_exe) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(msg)
+    }
+
+    let base_url = if opts.version.is_empty() {
+        "https://github.com/${opts.repo}/releases/latest/download"
+    } else {
+        "https://github.com/${opts.repo}/releases/download/${opts.version}"
+    }
+    let sums_text = match run_external_tool(
+        "curl",
+        ["-fsSL", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "15", "--max-time", "60", "$base_url/SHA256SUMS.txt"],
+        70u64,
+    ) {
+        .Ok(s) => s
+        .Err(msg) => return .Err("failed fetching release manifest from ${opts.repo}: $msg")
+    }
+    let asset = match parse_sha256sums_for_target(sums_text, target) {
+        .Ok(a) => a
+        .Err(msg) => return .Err(msg)
+    }
+
+    let same_ver = BMUX_VERSION == asset.version
+    let daemon_ver = match ipc_call(sock_path, .Ping) {
+        .Ok(.Pong { version, .. }) => version
+        _ => ""
+    }
+    let res = UpdateResult {
+        current_version: BMUX_VERSION,
+        target_version: asset.version.clone(),
+        target,
+        repo: opts.repo.clone(),
+        path: dest_path.clone(),
+        status: if same_ver { "up_to_date" } else { "update_available" },
+        updated: false,
+        check_only: opts.check_only,
+        daemon_version: daemon_ver.clone(),
+        daemon_restart_recommended: !daemon_ver.is_empty() && daemon_ver != asset.version,
+    }
+    if opts.check_only || (same_ver && !opts.force) {
+        return .Ok(res)
+    }
+
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed("bmux-update")
+    let tmp_dir = std.path.join(if tmp_root.trim().is_empty() { "/tmp" } else { tmp_root.trim() }, "bmux-update-$seed_pid-$seed_seq")
+    std.sys.Fs.create_dir_mode(tmp_dir, 448u32) catch {
+        err => return .Err(io_err_message("creating temporary directory", err))
+    }
+    defer {
+        if (try std.sys.Fs.remove_tree(tmp_dir)) is .Err(_) { () }
+    }
+
+    let archive_path = std.path.join(tmp_dir, asset.archive)
+    if run_external_tool(
+        "curl",
+        ["-fsSL", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "15", "--max-time", "180", "$base_url/${asset.archive}", "-o", archive_path.clone()],
+        190u64,
+    ) is .Err(msg) {
+        return .Err("failed downloading ${asset.archive}: $msg")
+    }
+
+    let sha_out = match run_external_tool("sha256sum", [archive_path.clone()], 30u64) {
+        .Ok(s) => s
+        .Err(_) => match run_external_tool("shasum", ["-a", "256", archive_path.clone()], 30u64) {
+            .Ok(s) => s
+            .Err(msg) => return .Err("failed verifying SHA-256 checksum: $msg")
+        }
+    }
+    let trimmed_sha = sha_out.trim()
+    let actual_raw = match (try trimmed_sha.find(" ")) {
+        .Ok(sp) => trimmed_sha[0u64..sp].clone()
+        .Err(_) => trimmed_sha
+    }
+    let actual_sha = std.text.ascii_lower_str(actual_raw)
+    if actual_sha != asset.sha256 {
+        return .Err("SHA-256 checksum mismatch for ${asset.archive} (expected ${asset.sha256}, got $actual_sha)")
+    }
+
+    if run_external_tool("tar", ["-xzf", archive_path, "-C", tmp_dir.clone()], 60u64) is .Err(msg) {
+        return .Err("failed extracting ${asset.archive}: $msg")
+    }
+
+    let archive_stem = asset.archive[0u64..asset.archive.len() - 7u64].clone()
+    let extracted_bin = std.path.join(std.path.join(tmp_dir, archive_stem), "bmux")
+    if stage_and_replace_binary(extracted_bin, dest_path) is .Err(msg) {
+        return .Err(msg)
+    }
+
+    res.status = "updated"
+    res.updated = true
+    .Ok(res)
+}
