@@ -154,21 +154,21 @@ test "sidebar critters reserve 3 inline rows per workspace, draw Braille dots, a
         assert !(r is .WorkspaceCritter(_, _))
     }
 
-    // Opt-in enabled at 26 cols: row 2 = ws 1, rows 3..5 = ws 1 critter, row 6 = p1, row 7 = blank,
-    // row 8 = ws 2, rows 9..11 = ws 2 critter, row 12 = p2.
+    // Opt-in enabled at 26 cols: row 2 = ws 1, row 3 = p1, rows 4..6 = ws 1 critter, row 7 = blank,
+    // row 8 = ws 2, row 9 = p2, rows 10..12 = ws 2 critter.
     let (rows_on, _, _) = build_sidebar_rows_scrolled(frame, 21u64, 0u64, true)
     assert rows_on[2u64] == .Workspace(0u64)
-    assert rows_on[3u64] == .WorkspaceCritter(0u64, 0u8)
-    assert rows_on[4u64] == .WorkspaceCritter(0u64, 1u8)
-    assert rows_on[5u64] == .WorkspaceCritter(0u64, 2u8)
-    assert rows_on[6u64] == .PaneTitle(0u64)
+    assert rows_on[3u64] == .PaneTitle(0u64)
+    assert rows_on[4u64] == .WorkspaceCritter(0u64, 0u8)
+    assert rows_on[5u64] == .WorkspaceCritter(0u64, 1u8)
+    assert rows_on[6u64] == .WorkspaceCritter(0u64, 2u8)
     assert rows_on[8u64] == .Workspace(1u64)
-    assert rows_on[9u64] == .WorkspaceCritter(1u64, 0u8)
-    assert rows_on[10u64] == .WorkspaceCritter(1u64, 1u8)
-    assert rows_on[11u64] == .WorkspaceCritter(1u64, 2u8)
-    assert rows_on[12u64] == .PaneTitle(1u64)
+    assert rows_on[9u64] == .PaneTitle(1u64)
+    assert rows_on[10u64] == .WorkspaceCritter(1u64, 0u8)
+    assert rows_on[11u64] == .WorkspaceCritter(1u64, 1u8)
+    assert rows_on[12u64] == .WorkspaceCritter(1u64, 2u8)
 
-    // Render into offscreen grid and verify Braille dots + state accent bars.
+    // Render into offscreen grid and verify Braille dots without left accent bar.
     let tr = CritterTracker.new()
     tr.sync_and_advance(frame.session, 0.25)
     tr.sync_and_advance(frame.session, 0.25)
@@ -177,11 +177,15 @@ test "sidebar critters reserve 3 inline rows per workspace, draw Braille dots, a
     let dark = ThemePalette.dark()
     render_frame_into_grid(frame, router, "", 0u64, .None, .None, dark, 0u64, 0u64, mut grid, true, tr)
 
-    let spans: [(u64, u64); 2] = [(3u64, 5u64), (9u64, 11u64)]
-    for (r0, r1) in spans {
+    let spans: [(u64, u64, terminal.Color); 2] = [
+        (4u64, 6u64, dark.sidebar_bg),
+        (10u64, 12u64, dark.pane_hdr_blocked_bg),
+    ]
+    for (r0, r1, want_bg) in spans {
         let braille: u64 = 0u64
         for r in r0..=r1 {
-            assert terminal.cell_text(grid, 0u64, r) == "▎"
+            assert terminal.cell_text(grid, 0u64, r) != "▎"
+            assert terminal.cell_style(grid, 0u64, r).bg == want_bg
             for c in 1u64..25u64 {
                 let txt = terminal.cell_text(grid, c, r)
                 if !txt.is_empty() && txt != " " { braille += 1u64 }
@@ -190,11 +194,11 @@ test "sidebar critters reserve 3 inline rows per workspace, draw Braille dots, a
         assert braille >= 8u64
     }
 
-    // Clicking any of the 3 critter rows focuses that workspace.
+    // Clicking any of the 3 critter rows focuses that workspace; clicking the pane row focuses the pane.
     let mr = MouseRouter.new()
-    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 4u32, 0u8, false, 100u64, 0u64, true) == .FocusWorkspace(1u64)
-    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 10u32, 0u8, false, 200u64, 0u64, true) == .FocusWorkspace(2u64)
-    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 12u32, 0u8, false, 300u64, 0u64, true) == .FocusPane(2u64)
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 5u32, 0u8, false, 100u64, 0u64, true) == .FocusWorkspace(1u64)
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 11u32, 0u8, false, 200u64, 0u64, true) == .FocusWorkspace(2u64)
+    assert mr.handle(frame, terminal.MOUSE_PRESS, 0u8, 6u32, 9u32, 0u8, false, 300u64, 0u64, true) == .FocusPane(2u64)
 
     // Narrow sidebar (< 18 cols) hides critter rows cleanly.
     let narrow = frame

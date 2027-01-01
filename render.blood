@@ -202,11 +202,6 @@ priv fn build_sidebar_body_rows(frame: RenderFrame, critters_enabled: bool) -> V
         }
         let ws_id = frame.session.workspaces[wi].id
         body.push(.Workspace(wi))
-        if show_critters {
-            body.push(.WorkspaceCritter(wi, 0u8))
-            body.push(.WorkspaceCritter(wi, 1u8))
-            body.push(.WorkspaceCritter(wi, 2u8))
-        }
 
         for pi in 0u64..frame.session.panes.len() {
             if frame.session.panes[pi].workspace_id != ws_id { continue }
@@ -217,6 +212,11 @@ priv fn build_sidebar_body_rows(frame: RenderFrame, critters_enabled: bool) -> V
             if frame.session.panes[pi].status.progress is .Some(pct) {
                 body.push(.PaneProgress(pi, std.num.min(pct, 100u8)))
             }
+        }
+        if show_critters {
+            body.push(.WorkspaceCritter(wi, 0u8))
+            body.push(.WorkspaceCritter(wi, 1u8))
+            body.push(.WorkspaceCritter(wi, 2u8))
         }
     }
     body
@@ -414,20 +414,14 @@ priv fn render_sidebar(
             }
             .WorkspaceCritter(ws_index, sub_row) => {
                 let ws = frame.session.workspaces[ws_index]
-                let is_ws_active = frame.session.active_ws == .Some(ws.id)
                 let clock = critters.clock_for(ws.id)
                 clock.status = workspace_critter_status(frame.session, ws.id)
-                let (st_bg, bar): (terminal.Color, Option<terminal.Color>) = match clock.status {
-                    .Working => (theme.sidebar_bg, .Some(theme.state_working))
-                    .Blocked => (theme.pane_hdr_blocked_bg, .Some(theme.state_blocked))
-                    .Error => (theme.pane_hdr_error_bg, .Some(theme.state_error))
-                    .Done => (theme.sidebar_bg, .Some(theme.state_done))
-                    .Idle => (theme.sidebar_bg, if is_ws_active { .Some(theme.accent) } else { .None })
+                let st_bg = match clock.status {
+                    .Blocked => theme.pane_hdr_blocked_bg
+                    .Error => theme.pane_hdr_error_bg
+                    _ => theme.sidebar_bg
                 }
                 terminal.clear_rect(mut grid, terminal.rect(0u64, row, sb_w, 1u64), terminal.style_fg_bg(theme.fg, st_bg))
-                if bar is .Some(bc) {
-                    terminal.put_grapheme(mut grid, 0u64, row, "▎", terminal.style_fg_bg(legible_fg(bc, st_bg, theme.fg), st_bg))
-                }
                 let stage_cols = std.num.min(sb_w - 2u64, 30u64)
                 let stage_x = 1u64 + (sb_w - 2u64 - stage_cols) / 2u64
                 if cached_ws_id != ws.id || cached_critter is .None {
