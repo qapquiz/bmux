@@ -42,6 +42,7 @@ pub const WEB_INDEX_HTML: str = r##"<!doctype html>
   <span id="status-right"></span>
 </footer>
 <noscript><p style="padding:16px">bmux web requires JavaScript.</p></noscript>
+<textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
 </body>
 </html>
 "##
@@ -77,6 +78,7 @@ const SHELL = [
   '/',
   '/app.css',
   '/app.js',
+  '/keymap.js',
   '/renderer.js',
   '/theme.js',
   '/manifest.webmanifest',
@@ -242,6 +244,18 @@ body {
 .badge.st-done { color: var(--done); }
 .badge.st-exit { color: var(--error); }
 .block canvas { display: block; }
+
+/* ---- Hidden IME textarea (composition host, anchored at the cursor) ---- */
+#ime {
+  position: fixed;
+  width: 2px; height: 1em;
+  opacity: 0;
+  border: 0; padding: 0; margin: 0;
+  resize: none; outline: none;
+  background: transparent; color: transparent; caret-color: transparent;
+  pointer-events: none;
+  z-index: -1;
+}
 
 /* ---- Status bar ---- */
 #statusbar {
@@ -1052,7 +1066,7 @@ function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
 }
 "##
 
-/// WebSocket client state machine, Block seam, layout walker + SetPaneSizes, rAF frame coalescing.
+/// WebSocket client state machine, Block seam, layout walker + SetPaneSizes, keyboard/IME/paste input wiring, rAF frame coalescing.
 pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, connection state machine, and the
 // Block seam with the pixel layout walker. Zero-npm ES module served by
 // `bmux web`.
@@ -1065,6 +1079,7 @@ pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, conn
 
 import { applyTheme, systemPrefersDark, activePalette } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, FONT_STACK } from './renderer.js'
+import { KeyRouter } from './keymap.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -1073,7 +1088,7 @@ const PONG_TIMEOUT_MS = 5000
 
 const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
-const FONT_SIZE_CSS = 13 // P2.3 adds persistence + Ctrl+= zoom
+let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
 const BLINK_MS = 530
 
 const $ = (id) => document.getElementById(id)
@@ -1214,10 +1229,22 @@ export class BlockHost {
 
   measureCells() {
     this.dpr = window.devicePixelRatio || 1
-    const m = measureCellMetrics(FONT_SIZE_CSS, this.dpr)
+    const m = measureCellMetrics(fontSizeCss, this.dpr)
     this.cellW = m.cellW
     this.cellH = m.cellH
     this.fontPx = m.fontPx
+  }
+
+  activePaneId() {
+    const s = this.lastFrame && this.lastFrame.session
+    return s ? s.active_pane : null
+  }
+
+  activeKittyEvents() {
+    const id = this.activePaneId()
+    if (id == null || !this.lastFrame) return false
+    const p = this.lastFrame.panes.find((f) => f.pane_id === id)
+    return !!(p && p.kitty_event_types)
   }
 
   scheduleLayout() {
@@ -1326,6 +1353,21 @@ export class BlockHost {
     if (sizes.length && this.client && this.client.state === 'attached') {
       this.client.send({ SetPaneSizes: { sizes } })
     }
+
+    // Anchor the hidden IME textarea at the active pane's cursor cell so
+    // composition popups appear where the user is typing.
+    const activeId = this.activePaneId()
+    const block = activeId != null ? this.blocks.get(activeId) : null
+    const frame = activeId != null && this.lastFrame
+      ? this.lastFrame.panes.find((p) => p.pane_id === activeId)
+      : null
+    if (block && block.rect && frame) {
+      const x = block.rect.x + (frame.cursor_col * this.cellW) / this.dpr
+      const y = block.rect.y + HEADER_H + (frame.cursor_row * this.cellH) / this.dpr
+      const ime = document.getElementById('ime')
+      ime.style.left = `${Math.round(x)}px`
+      ime.style.top = `${Math.round(y)}px`
+    }
   }
 
   // Native layout: ignore WirePaneFrame.rect entirely (TUI fallback); derive
@@ -1398,7 +1440,6 @@ export class WebMuxClient {
 
   start() {
     applyTheme(systemPrefersDark() ? 'dark' : 'light')
-    $('reconnect-btn').addEventListener('click', () => this.connect())
     addEventListener('pagehide', () => this.detach())
     this.connect()
   }
@@ -1514,6 +1555,30 @@ export class WebMuxClient {
     }
   }
 
+  sendPaneKey(ev) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Key: { pane_id: null, ...ev } } } })
+    }
+  }
+
+  sendPaste(text) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Paste: { pane_id: null, text } } } })
+    }
+  }
+
+  sendPaneFocus(gained) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Focus: { pane_id: null, gained } } } })
+    }
+  }
+
+  sendRawInput(text) {
+    if (this.state === 'attached') {
+      this.send({ SendInput: { pane_id: null, data: text, enter: false } })
+    }
+  }
+
   setState(state, reasonText) {
     this.state = state
     const pill = $('state-pill')
@@ -1554,14 +1619,131 @@ export class WebMuxClient {
 const client = new WebMuxClient(null)
 const host = new BlockHost($('stage'), $('blocks'), client)
 
+async function toggleFullscreen() {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen()
+      // Keyboard Lock (Chromium, fullscreen only) passes Ctrl+W/N/T/Tab
+      // straight through to the terminal.
+      if (navigator.keyboard && navigator.keyboard.lock) {
+        await navigator.keyboard.lock(['KeyW', 'KeyN', 'KeyT', 'Tab'])
+      }
+    } else {
+      if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock()
+      await document.exitFullscreen()
+    }
+  } catch {
+    // Fullscreen may be denied (e.g. not user-triggered); ignore.
+  }
+}
+
+const actions = {
+  splitH: () => client.send({ SplitPane: { target_pane: null, axis: 'h', command: '', cwd: '', cols: 0, rows: 0 } }),
+  splitV: () => client.send({ SplitPane: { target_pane: null, axis: 'v', command: '', cwd: '', cols: 0, rows: 0 } }),
+  closePane: () => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ClosePane: { pane_id: id } })
+  },
+  toggleZoom: () => client.send({ ToggleZoomPane: { pane_id: null } }),
+  detach: () => client.detach(),
+  toggleSidebar: () => client.flash('sidebar lands in P2.1'),
+  nextAttention: () => client.send('"FocusNextAttention"'),
+  createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
+  nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
+  prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
+  focusWsIndex: (i) => client.send({ FocusWorkspaceIndex: { index: i } }),
+  focusDir: (dir) => client.send({ FocusDirection: { dir } }),
+  resize: (arg) => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ResizePane: { pane_id: id, axis: arg[0], delta_permille: arg[1] } })
+  },
+  pasteFromClipboard: async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) client.sendPaste(text)
+    } catch {
+      client.flash('clipboard read denied — paste with Ctrl+b " or the browser menu')
+    }
+  },
+  toggleFullscreen: () => toggleFullscreen(),
+  fontZoom: (delta) => {
+    fontSizeCss = delta === 0 ? 13 : Math.min(32, Math.max(6, fontSizeCss + delta))
+    host.measureCells()
+    host.scheduleLayout()
+    client.flash(`font ${fontSizeCss}px`)
+  },
+  deferred: (name) => client.flash(`${name} — not wired yet`),
+}
+
+const router = new KeyRouter({
+  sendKey: (ev) => client.sendPaneKey(ev),
+  sendRaw: (text) => client.sendRawInput(text),
+  action: (name, arg) => {
+    const fn = actions[name]
+    if (fn) fn(arg)
+  },
+})
+
+// IME: a hidden textarea anchored at the active cursor cell. While composing,
+// key events are suppressed; the committed string goes out as a single Key
+// press (one scalar) or a bracketed Paste (multi-char).
+const ime = $('ime')
+let composing = false
+ime.addEventListener('compositionstart', () => { composing = true })
+ime.addEventListener('compositionend', (e) => {
+  composing = false
+  const text = e.data || ''
+  if (!text) return
+  const chars = [...text]
+  if (chars.length === 1) {
+    const cp = chars[0].codePointAt(0)
+    client.sendPaneKey({ code: cp, mods: 0, kind: 1, key: cp, us_key: 0 })
+  } else {
+    client.sendPaste(text)
+  }
+})
+ime.addEventListener('paste', (e) => {
+  e.preventDefault()
+  const text = e.clipboardData.getData('text/plain')
+  if (text) client.sendPaste(text)
+})
+
+// The textarea must stay focused for IME + native paste; the stage steals
+// nothing (pointerdown preventDefault) and the router preventDefaults every
+// forwarded key so nothing is ever inserted into the textarea.
+$('stage').addEventListener('pointerdown', (e) => {
+  e.preventDefault()
+  ime.focus()
+})
+addEventListener('keydown', (e) => {
+  if (composing) return
+  if (router.keydown(e) !== 'ignored') e.preventDefault()
+})
+addEventListener('keyup', (e) => {
+  if (composing || !host.activeKittyEvents()) return
+  if (router.keyup(e) !== 'ignored') e.preventDefault()
+})
+addEventListener('focus', () => {
+  ime.focus()
+  client.sendPaneFocus(true)
+})
+addEventListener('blur', () => client.sendPaneFocus(false))
+$('reconnect-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  client.connect()
+})
+
 // Test/automation handle.
-window.__bmux = { client, host, BlockHost, TerminalBlock, BlockMeta, BlockKind, compareVersions }
+window.__bmux = { client, host, router, BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions }
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 }
 
 client.start()
+ime.focus()
 "##
 
 pub const WEB_ICON_192_PNG_B64: str = r##"iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAFJklEQVR42u3cPW7jVhSAUW5gACFtGi7BS2CfRlVqLkF1KpWpoiUIMxvgBgIIGCC1luAluEyZocb3Gc+yZFmOfki+I+DrLc495CUpTFVd+PPll19nfXVf09f2LfpWfV3fJnrse+r7T0X3FLOQ5qKLWVnE7DQxS7Nq6J9s8OfxBdbxhbbxJf2D6yM9xsx0MUOLmKlhQsgGfyd2GX+0odclMaxjttpBQchWnTT4Vhtdc1VKEH6uRvc+6z9kq87W4OtGELbZavRw86tBtucv48bF4OseEDYxg/ObXA2ys37rrK+BXQ3aq14N9oa/c4Orgd0od1dDsDf8Vh4NeSW6LIK94bfyaAwr0WUQGH4VjcDaoymsQ//nUWe64TX8GiOCdGNcf2b1mWdvdh1QjfXp0DpmeXbu6rOMXcqB1Jjbxiw/nLP6LOz9mtj9wOLkKhSrTxOXDcOvKSFYx2zPTp39rT6a8ipUv3f2b539NfGrQHvwKpCd/T310ZSfCr29Cuw99nT219SvAq8fi2ZPfuz+KuFe4PUToezJj/VHpbwca3IA6ScPDpBKqHt1M2z9UdFr0Jfn/4jI+qOS1qDVyxpk/VGha9A8Adg4ICqs9PugGQAqFcDzSzH7vwp+K9xU3v6q0LfCLwAcEJXYCgCV/iQIABV9IwyAAHAwBIAEgASABIAEgASABMDt+uPbv6PoUt/3r69/FxUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABMFYAAAEAAACAAABAAAAgAAAQAAAIAAAEAgAAAQAAAIAAAEAB+DFfoj9gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAEAgABwIASABIAEgASABIAEgATALfvt+z+acAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgCEBAAABAIAAAEAAACAA/BhOAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkAAACAAhvaH/f79T72TwQUAAAEAgAAAQAAAIAAAEAAACAAABAAAAgAAAQCAAABAfgwnASABIAEgAAAQAA6EAJAAkEqqA0Alt0oAnhwMFdZu5pcJwKMDosJ6zAFsHBAVeAO8A1ADoFIBLPpmVdwNOygq7QnQvNp94m7YfYBK2v+fnwAFgN2lYOvAqJC2MfN1AtBag1TY+tP+3P8DQNO3tgapkPVn/bL+BIDaGqQi158AMNvdEYcMb4U15be/65j1WZV/4iqwtAapgLe/dbX/iatA6yqgiZ/92zdn/wNXAfcCmuLuf/jsv3cVaFwFNNGzf3P07H/gidAGAk1k+DdvnvycQPBgFdLEVp+H6qOfvceingpp7C+95idXnyOrUPqJhFVIY1x90k8e6uozn1iFWvcDGune3561+hxZhRKCLQQayfBv0/CfvfpAIMP/PgLrkAa/9lxs+I8g6Dwd0sCe9nRXG/4jCNZWIg1k5VlfffgPPCKdxwsGK5HuufIsYxbr6paf7GqwcDXQnc76i5ud9U9cDZqQmN4cg6BrDH56s7uMmaurIXziapDeHC+zK4IbZV3iBnebDX4bszarhvbJIMyz1aiDQZ8c+i5bdeaDHfx3IDQhdvcFVvGFNpFVSflqk+aii1lZxOw0oxn8D2BIV4Zl1j4MlVEa9HwW0pl+3EN/BgipuffA/wCykav7etvtfgAAAABJRU5ErkJggg=="##

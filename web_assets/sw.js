@@ -8,6 +8,7 @@ const SHELL = [
   '/',
   '/app.css',
   '/app.js',
+  '/keymap.js',
   '/renderer.js',
   '/theme.js',
   '/manifest.webmanifest',

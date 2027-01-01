@@ -105,6 +105,18 @@ body {
 .badge.st-exit { color: var(--error); }
 .block canvas { display: block; }
 
+/* ---- Hidden IME textarea (composition host, anchored at the cursor) ---- */
+#ime {
+  position: fixed;
+  width: 2px; height: 1em;
+  opacity: 0;
+  border: 0; padding: 0; margin: 0;
+  resize: none; outline: none;
+  background: transparent; color: transparent; caret-color: transparent;
+  pointer-events: none;
+  z-index: -1;
+}
+
 /* ---- Status bar ---- */
 #statusbar {
   flex: none;

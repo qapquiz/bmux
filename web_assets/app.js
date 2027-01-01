@@ -10,6 +10,7 @@
 
 import { applyTheme, systemPrefersDark, activePalette } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, FONT_STACK } from './renderer.js'
+import { KeyRouter } from './keymap.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -18,7 +19,7 @@ const PONG_TIMEOUT_MS = 5000
 
 const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
-const FONT_SIZE_CSS = 13 // P2.3 adds persistence + Ctrl+= zoom
+let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
 const BLINK_MS = 530
 
 const $ = (id) => document.getElementById(id)
@@ -159,10 +160,22 @@ export class BlockHost {
 
   measureCells() {
     this.dpr = window.devicePixelRatio || 1
-    const m = measureCellMetrics(FONT_SIZE_CSS, this.dpr)
+    const m = measureCellMetrics(fontSizeCss, this.dpr)
     this.cellW = m.cellW
     this.cellH = m.cellH
     this.fontPx = m.fontPx
+  }
+
+  activePaneId() {
+    const s = this.lastFrame && this.lastFrame.session
+    return s ? s.active_pane : null
+  }
+
+  activeKittyEvents() {
+    const id = this.activePaneId()
+    if (id == null || !this.lastFrame) return false
+    const p = this.lastFrame.panes.find((f) => f.pane_id === id)
+    return !!(p && p.kitty_event_types)
   }
 
   scheduleLayout() {
@@ -271,6 +284,21 @@ export class BlockHost {
     if (sizes.length && this.client && this.client.state === 'attached') {
       this.client.send({ SetPaneSizes: { sizes } })
     }
+
+    // Anchor the hidden IME textarea at the active pane's cursor cell so
+    // composition popups appear where the user is typing.
+    const activeId = this.activePaneId()
+    const block = activeId != null ? this.blocks.get(activeId) : null
+    const frame = activeId != null && this.lastFrame
+      ? this.lastFrame.panes.find((p) => p.pane_id === activeId)
+      : null
+    if (block && block.rect && frame) {
+      const x = block.rect.x + (frame.cursor_col * this.cellW) / this.dpr
+      const y = block.rect.y + HEADER_H + (frame.cursor_row * this.cellH) / this.dpr
+      const ime = document.getElementById('ime')
+      ime.style.left = `${Math.round(x)}px`
+      ime.style.top = `${Math.round(y)}px`
+    }
   }
 
   // Native layout: ignore WirePaneFrame.rect entirely (TUI fallback); derive
@@ -343,7 +371,6 @@ export class WebMuxClient {
 
   start() {
     applyTheme(systemPrefersDark() ? 'dark' : 'light')
-    $('reconnect-btn').addEventListener('click', () => this.connect())
     addEventListener('pagehide', () => this.detach())
     this.connect()
   }
@@ -459,6 +486,30 @@ export class WebMuxClient {
     }
   }
 
+  sendPaneKey(ev) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Key: { pane_id: null, ...ev } } } })
+    }
+  }
+
+  sendPaste(text) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Paste: { pane_id: null, text } } } })
+    }
+  }
+
+  sendPaneFocus(gained) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Focus: { pane_id: null, gained } } } })
+    }
+  }
+
+  sendRawInput(text) {
+    if (this.state === 'attached') {
+      this.send({ SendInput: { pane_id: null, data: text, enter: false } })
+    }
+  }
+
   setState(state, reasonText) {
     this.state = state
     const pill = $('state-pill')
@@ -499,11 +550,128 @@ export class WebMuxClient {
 const client = new WebMuxClient(null)
 const host = new BlockHost($('stage'), $('blocks'), client)
 
+async function toggleFullscreen() {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen()
+      // Keyboard Lock (Chromium, fullscreen only) passes Ctrl+W/N/T/Tab
+      // straight through to the terminal.
+      if (navigator.keyboard && navigator.keyboard.lock) {
+        await navigator.keyboard.lock(['KeyW', 'KeyN', 'KeyT', 'Tab'])
+      }
+    } else {
+      if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock()
+      await document.exitFullscreen()
+    }
+  } catch {
+    // Fullscreen may be denied (e.g. not user-triggered); ignore.
+  }
+}
+
+const actions = {
+  splitH: () => client.send({ SplitPane: { target_pane: null, axis: 'h', command: '', cwd: '', cols: 0, rows: 0 } }),
+  splitV: () => client.send({ SplitPane: { target_pane: null, axis: 'v', command: '', cwd: '', cols: 0, rows: 0 } }),
+  closePane: () => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ClosePane: { pane_id: id } })
+  },
+  toggleZoom: () => client.send({ ToggleZoomPane: { pane_id: null } }),
+  detach: () => client.detach(),
+  toggleSidebar: () => client.flash('sidebar lands in P2.1'),
+  nextAttention: () => client.send('"FocusNextAttention"'),
+  createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
+  nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
+  prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
+  focusWsIndex: (i) => client.send({ FocusWorkspaceIndex: { index: i } }),
+  focusDir: (dir) => client.send({ FocusDirection: { dir } }),
+  resize: (arg) => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ResizePane: { pane_id: id, axis: arg[0], delta_permille: arg[1] } })
+  },
+  pasteFromClipboard: async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) client.sendPaste(text)
+    } catch {
+      client.flash('clipboard read denied — paste with Ctrl+b " or the browser menu')
+    }
+  },
+  toggleFullscreen: () => toggleFullscreen(),
+  fontZoom: (delta) => {
+    fontSizeCss = delta === 0 ? 13 : Math.min(32, Math.max(6, fontSizeCss + delta))
+    host.measureCells()
+    host.scheduleLayout()
+    client.flash(`font ${fontSizeCss}px`)
+  },
+  deferred: (name) => client.flash(`${name} — not wired yet`),
+}
+
+const router = new KeyRouter({
+  sendKey: (ev) => client.sendPaneKey(ev),
+  sendRaw: (text) => client.sendRawInput(text),
+  action: (name, arg) => {
+    const fn = actions[name]
+    if (fn) fn(arg)
+  },
+})
+
+// IME: a hidden textarea anchored at the active cursor cell. While composing,
+// key events are suppressed; the committed string goes out as a single Key
+// press (one scalar) or a bracketed Paste (multi-char).
+const ime = $('ime')
+let composing = false
+ime.addEventListener('compositionstart', () => { composing = true })
+ime.addEventListener('compositionend', (e) => {
+  composing = false
+  const text = e.data || ''
+  if (!text) return
+  const chars = [...text]
+  if (chars.length === 1) {
+    const cp = chars[0].codePointAt(0)
+    client.sendPaneKey({ code: cp, mods: 0, kind: 1, key: cp, us_key: 0 })
+  } else {
+    client.sendPaste(text)
+  }
+})
+ime.addEventListener('paste', (e) => {
+  e.preventDefault()
+  const text = e.clipboardData.getData('text/plain')
+  if (text) client.sendPaste(text)
+})
+
+// The textarea must stay focused for IME + native paste; the stage steals
+// nothing (pointerdown preventDefault) and the router preventDefaults every
+// forwarded key so nothing is ever inserted into the textarea.
+$('stage').addEventListener('pointerdown', (e) => {
+  e.preventDefault()
+  ime.focus()
+})
+addEventListener('keydown', (e) => {
+  if (composing) return
+  if (router.keydown(e) !== 'ignored') e.preventDefault()
+})
+addEventListener('keyup', (e) => {
+  if (composing || !host.activeKittyEvents()) return
+  if (router.keyup(e) !== 'ignored') e.preventDefault()
+})
+addEventListener('focus', () => {
+  ime.focus()
+  client.sendPaneFocus(true)
+})
+addEventListener('blur', () => client.sendPaneFocus(false))
+$('reconnect-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  client.connect()
+})
+
 // Test/automation handle.
-window.__bmux = { client, host, BlockHost, TerminalBlock, BlockMeta, BlockKind, compareVersions }
+window.__bmux = { client, host, router, BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions }
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 }
 
 client.start()
+ime.focus()
