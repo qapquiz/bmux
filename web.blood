@@ -479,3 +479,670 @@ pub fn http_has_token(header: str, want: str) -> bool {
     }
     false
 }
+
+// ---------------------------------------------------------------------------
+// CLI arguments (pure; unit-tested)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct WebArgs {
+    pub session: str = "",
+    pub socket: str = "",
+    pub host: str = "",
+    pub port: u16 = 0u16,
+    pub dev_dir: str = "",
+    pub open: bool = false,
+    pub show_help: bool = false,
+}
+
+/// Parses `bmux web` flags from `args` starting at `start` (skipping the `web` verb).
+pub fn parse_web_args(args: [str], start: u64) -> Result<WebArgs, str> {
+    let out = WebArgs {}
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--open" {
+            out.open = true
+        } else if a == "--help" || a == "-h" {
+            out.show_help = true
+        } else if (a == "-s" || a == "--session") && i + 1u64 < args.len() {
+            out.session = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--socket" && i + 1u64 < args.len() {
+            out.socket = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            out.host = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .Err("invalid --port '${args[i + 1u64]}'")
+                std.Overflow { .. } => return .Err("invalid --port '${args[i + 1u64]}'")
+            }
+            if p == 0u64 || p > 65_535u64 {
+                return .Err("--port must be 1..=65535")
+            }
+            out.port = p.to_u16()
+            i += 1u64
+        } else if a == "--dev-dir" && i + 1u64 < args.len() {
+            out.dev_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else {
+            return .Err("unknown bmux web argument '$a' (see bmux web -h)")
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Parses `--host` (loopback only), returning the bind address.
+pub fn web_host_addr(text: str) -> Result<std.sys.Ipv4Addr, str> {
+    let t = if text.is_empty() { "127.0.0.1" } else { text }
+    if t == "localhost" {
+        return .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    }
+    let ip = std.sys.Ipv4Addr.parse(t) catch {
+        std.Malformed { .. } => return .Err("invalid --host '$t'")
+    }
+    let o = ip.octets()
+    if o[0u64] != 127u8 {
+        return .Err("refusing non-loopback --host '$t' (bind 127.0.0.1 only)")
+    }
+    .Ok(ip)
+}
+
+/// Resolves the effective listen port: `--port` > `$BMUX_WEB_PORT` > `7680`.
+pub fn web_resolve_port(explicit: u16) -> u16 needs { std.sys.Env } {
+    if explicit != 0u16 { return explicit }
+    if std.sys.Env.var("BMUX_WEB_PORT") is .Some(raw) {
+        let p = std.num.parse_u64(raw.trim()) catch {
+            std.Malformed { .. } => return 7680u16
+            std.Overflow { .. } => return 7680u16
+        }
+        if p >= 1u64 && p <= 65_535u64 {
+            return p.to_u16()
+        }
+    }
+    7680u16
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+priv struct WebClient {
+    pub id: u64,
+    pub fd: i32,
+    pub fd_mask: u32,
+    pub in_buf: std.bytes.Bytes,
+    pub out_buf: std.bytes.Bytes,
+    pub decoder: WsDecoder,
+    pub upgraded: bool,
+    pub sock_fd: i32,
+    pub sock_mask: u32,
+    pub sock_in: std.bytes.Bytes,
+    pub sock_out: std.bytes.Bytes,
+    pub sock_eof: bool,
+    pub close_queued: bool,
+    pub draining: bool,
+    pub drain_deadline_ns: u64,
+    pub closing: bool,
+}
+
+priv struct WebServer {
+    pub sock_path: str,
+    pub session_name: str,
+    pub port: u16,
+    pub dev_dir: str,
+    pub listener_fd: i32,
+    pub ep_fd: i32,
+    pub arch: std.os.CpuArch,
+    pub clients: Vec<WebClient>,
+    pub next_id: u64,
+}
+
+priv fn WebServer.find_client(ws: WebServer, id: u64) -> Option<u64> {
+    for i in 0u64..ws.clients.len() {
+        if ws.clients[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn WebServer.epoll_add(ws: WebServer, fd: i32, events: u32, tag: u64) needs { std.os.EpollSys } {
+    if fd < 0i32 { return }
+    let _ = std.os.ep_ctl(ws.ep_fd, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(ws.arch, events, tag))
+}
+
+priv fn WebServer.epoll_mod(ws: WebServer, fd: i32, tag: u64, mut cur: u32, want: u32) needs { std.os.EpollSys } {
+    if fd < 0i32 || cur == want { return }
+    let _ = std.os.ep_ctl(ws.ep_fd, std.os.EPOLL_CTL_MOD, fd, std.os.ep_entry_for(ws.arch, want, tag))
+    cur = want
+}
+
+priv fn web_new_client(id: u64, fd: i32) -> WebClient {
+    WebClient {
+        id,
+        fd,
+        fd_mask: 0u32,
+        in_buf: std.bytes.Bytes.new(),
+        out_buf: std.bytes.Bytes.new(),
+        decoder: WsDecoder.new(),
+        upgraded: false,
+        sock_fd: -1i32,
+        sock_mask: 0u32,
+        sock_in: std.bytes.Bytes.new(),
+        sock_out: std.bytes.Bytes.new(),
+        sock_eof: false,
+        close_queued: false,
+        draining: false,
+        drain_deadline_ns: 0u64,
+        closing: false,
+    }
+}
+
+priv fn web_read_into(fd: i32, mut buf: std.bytes.Bytes, limit: u64) -> bool needs { std.os.Libc } {
+    let scratch: [u8; 16_384] = [0u8; 16_384]
+    while buf.len() < limit {
+        let n = std.os.Libc.read(fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+                return true
+            }
+        }
+        if n <= 0i64 { return true }
+        buf.push_bytes(scratch[0u64..n.to_u64()])
+    }
+    false
+}
+
+/// Drains `buf` to `fd`; `true` means fatal error (close), `false` means drained or EAGAIN.
+priv fn web_write_nonblock(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    while buf.len() > 0u64 {
+        let n = std.os.Libc.write(fd, buf.view_of()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+                return true
+            }
+        }
+        if n <= 0i64 { return true }
+        buf.consume(n.to_u64())
+    }
+    false
+}
+
+priv fn web_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+/// Flushes one client's browser-side buffer; marks the client for close on fatal errors.
+priv fn WebServer.flush_client(mut ws: WebServer, ci: u64) needs { std.os.Libc } {
+    if ws.clients[ci].closing { return }
+    let fd = ws.clients[ci].fd
+    if web_write_nonblock(fd, mut ws.clients[ci].out_buf) {
+        ws.clients[ci].closing = true
+        return
+    }
+    // Upgraded clients must NOT close here: `reap_closed` transitions them to the
+    // graceful drain (FIN + absorb remaining peer bytes) once the frame is out.
+    if ws.clients[ci].out_buf.len() == 0u64 && ws.clients[ci].close_queued && !ws.clients[ci].upgraded {
+        ws.clients[ci].closing = true
+    }
+}
+
+/// Flushes one client's daemon-side buffer; marks the client for close on fatal errors.
+priv fn WebServer.flush_sock(mut ws: WebServer, ci: u64) needs { std.os.Libc } {
+    if ws.clients[ci].closing { return }
+    let fd = ws.clients[ci].sock_fd
+    if fd < 0i32 { return }
+    if web_write_nonblock(fd, mut ws.clients[ci].sock_out) {
+        ws.clients[ci].closing = true
+    }
+}
+
+/// Runs the `bmux web` HTTP/WebSocket server until killed (`Ctrl+C`) or a fatal
+/// listen error. The daemon and its sessions always outlive this process.
+pub fn run_web(socket_path: str, session_name: str, args: WebArgs) -> u8 needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+
+    let port = web_resolve_port(args.port)
+    let host = match web_host_addr(args.host) {
+        .Ok(ip) => ip
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bmux web: $msg")
+            return 1u8
+        }
+    }
+    let (use_sock, use_sess) = resolve_socket_path(
+        args.socket,
+        if args.session.is_empty() { session_name } else { args.session },
+    )
+
+    let listener = std.os.tcp_listen_with(
+        .V4 { ip: host, port },
+        std.sys.ListenOptions { reuse_addr: true, backlog: WEB_BACKLOG },
+    ) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bmux web: cannot listen on 127.0.0.1:$port (errno $code)")
+            return 1u8
+        }
+    }
+    let _ = try std.os.set_nonblocking(listener)
+    let listener_fd = std.os.into_raw(move listener)
+
+    let ep_fd = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bmux web: epoll_create1 failed (errno $code)")
+            web_close_fd(listener_fd)
+            return 1u8
+        }
+    }
+    let arch = std.os.host_cpu()
+    let layout = std.os.epoll_layout(arch)
+    let ws = WebServer {
+        sock_path: use_sock,
+        session_name: use_sess,
+        port,
+        dev_dir: args.dev_dir.clone(),
+        listener_fd,
+        ep_fd,
+        arch,
+        clients: [],
+        next_id: 1u64,
+    }
+    ws.epoll_add(ws.listener_fd, std.os.EPOLLIN, 0u64)
+
+    std.sys.Stdio.eprintln("bmux web: serving http://127.0.0.1:$port for session '${ws.session_name}' (${ws.sock_path})")
+    if args.open {
+        let url = "http://127.0.0.1:$port"
+        let ok = try {
+            std.sys.Process.run(std.sys.command("xdg-open $url"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.sys.Nonzero { .. } => false
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("bmux web: could not launch a browser (open $url manually)")
+        }
+    }
+
+    let evs = std.os.EpollEvents { words: [0u32; 256] }
+
+    while true {
+        ws.service_buffers()
+        // Reap before arming/waiting: a closing client has no armed events, so an
+        // indefinite wait here would starve its bounded drain + close.
+        ws.reap_closed()
+        ws.arm_masks()
+
+        let ready = std.os.EpollSys.epoll_wait(ws.ep_fd, mut evs, 128i32, 1000i32) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { 0i32 } else { break }
+            }
+        }
+        let ei: i32 = 0i32
+        while ei < ready {
+            let idx = ei.to_u64()
+            let flags = std.os.ep_event_flags(evs, layout, idx)
+            let tag = std.os.ep_event_data(evs, layout, idx)
+            let kind = tag >> WEB_TAG_KIND_SHIFT
+            let id = tag & WEB_TAG_ID_MASK
+            if tag == 0u64 {
+                if (flags & std.os.EPOLLIN) != 0u32 {
+                    ws.accept_clients()
+                }
+            } else {
+                let .Some(ci) = ws.find_client(id) else { ei += 1i32; continue }
+                if kind == WEB_TAG_KIND_SOCK {
+                    ws.on_sock_event(ci, flags)
+                } else {
+                    ws.on_client_event(ci, flags)
+                }
+            }
+            ei += 1i32
+        }
+    }
+
+    0u8
+}
+
+/// Opportunistic non-blocking flush + connection-state maintenance.
+priv fn WebServer.service_buffers(mut ws: WebServer) needs { std.os.Libc, std.sys.Clock } {
+    let ci: u64 = 0u64
+    while ci < ws.clients.len() {
+        if ws.clients[ci].draining {
+            web_drain_fd(ws.clients[ci].fd)
+            if std.sys.Clock.now() >= ws.clients[ci].drain_deadline_ns {
+                ws.clients[ci].closing = true
+            }
+            ci += 1u64
+            continue
+        }
+        ws.flush_client(ci)
+        ws.flush_sock(ci)
+        if ws.clients[ci].closing { ci += 1u64; continue }
+        if ws.clients[ci].sock_eof && ws.clients[ci].sock_out.len() == 0u64 && !ws.clients[ci].close_queued {
+            // Daemon hung up (KillServer / crash / detach reply): tell the browser.
+            ws_push_close(mut ws.clients[ci].out_buf, 1000u16, "bmux daemon disconnected")
+            ws.clients[ci].close_queued = true
+        }
+        ci += 1u64
+    }
+}
+
+/// Arms epoll interest masks with backpressure pauses (256 KiB per direction).
+priv fn WebServer.arm_masks(mut ws: WebServer) needs { std.os.EpollSys } {
+    let ci: u64 = 0u64
+    while ci < ws.clients.len() {
+        let draining = ws.clients[ci].draining
+        let client_paused = draining || ws.clients[ci].sock_out.len() > WEB_HIGH_WATER
+        let sock_paused = draining || ws.clients[ci].out_buf.len() > WEB_HIGH_WATER
+        let closing = ws.clients[ci].closing || ws.clients[ci].close_queued
+        let want_fd: u32 = if draining {
+            // Absorb the peer's remaining bytes while the close handshake drains.
+            std.os.EPOLLIN
+        } else {
+            (if !client_paused && !closing { std.os.EPOLLIN } else { 0u32 })
+                | (if ws.clients[ci].out_buf.len() > 0u64 { std.os.EPOLLOUT } else { 0u32 })
+        }
+        let want_sock: u32 = (if !sock_paused && !ws.clients[ci].sock_eof && !closing { std.os.EPOLLIN } else { 0u32 })
+            | (if ws.clients[ci].sock_out.len() > 0u64 { std.os.EPOLLOUT } else { 0u32 })
+        let fd = ws.clients[ci].fd
+        let sfd = ws.clients[ci].sock_fd
+        let id = ws.clients[ci].id
+        let cur_fd = ws.clients[ci].fd_mask
+        let cur_sock = ws.clients[ci].sock_mask
+        ws.epoll_mod(fd, web_client_tag(id), mut cur_fd, want_fd)
+        ws.clients[ci].fd_mask = cur_fd
+        ws.epoll_mod(sfd, web_sock_tag(id), mut cur_sock, want_sock)
+        ws.clients[ci].sock_mask = cur_sock
+        ci += 1u64
+    }
+}
+
+priv fn WebServer.accept_clients(mut ws: WebServer) needs { std.os.Libc, std.os.EpollSys } {
+    while true {
+        let listener = std.os.from_raw(ws.listener_fd)
+        let accepted = std.os.accept_nonblocking(listener) catch {
+            std.os.Errno { code } => {
+                let _ = code
+                let _ = std.os.into_raw(move listener)
+                return
+            }
+        }
+        let _ = std.os.into_raw(move listener)
+        std.os.set_nonblocking(accepted) catch {
+            std.os.Errno { code } => {
+                let _ = code
+                std.os.close_quiet(move accepted)
+                continue
+            }
+        }
+        let fd = std.os.into_raw(move accepted)
+        let id = ws.next_id
+        ws.next_id += 1u64
+        ws.epoll_add(fd, std.os.EPOLLIN, web_client_tag(id))
+        ws.clients.push(web_new_client(id, fd))
+    }
+}
+
+/// Fully flushed closing connections: half-close write side, then absorb the
+/// peer's remaining bytes until EOF or a short deadline so the close frame is
+/// not followed by a TCP RST mid-send (RFC 6455 graceful close).
+priv fn WebServer.reap_closed(mut ws: WebServer) needs { std.os.Libc, std.sys.Clock } {
+    let i: u64 = ws.clients.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ws.clients[i].closing {
+            web_close_fd(ws.clients[i].fd)
+            web_close_fd(ws.clients[i].sock_fd)
+            let _ = ws.clients.try_remove(i)
+        } else if ws.clients[i].upgraded && ws.clients[i].close_queued && ws.clients[i].out_buf.len() == 0u64 && !ws.clients[i].draining {
+            let fd = ws.clients[i].fd
+            let s = std.os.from_raw(fd)
+            std.os.shutdown_write(s) catch {
+                std.os.Errno { code } => { let _ = code }
+            }
+            let _ = std.os.into_raw(move s)
+            ws.clients[i].draining = true
+            ws.clients[i].drain_deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+        }
+    }
+}
+
+priv fn web_drain_fd(fd: i32) needs { std.os.Libc } {
+    let scratch: [u8; 65_536] = [0u8; 65_536]
+    let drained: u64 = 0u64
+    while drained < 16_777_216u64 {
+        let n = std.os.Libc.read(fd, mut scratch) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return
+            }
+        }
+        if n <= 0i64 { return }
+        drained += n.to_u64()
+    }
+}
+
+priv fn WebServer.on_client_event(mut ws: WebServer, ci: u64, flags: u32) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+    if ws.clients[ci].draining {
+        web_drain_fd(ws.clients[ci].fd)
+        if (flags & (std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+            ws.clients[ci].closing = true
+        }
+        return
+    }
+    // WS relay reads may carry full-size IPC frames; the small cap is for HTTP heads only.
+    let read_limit: u64 = if ws.clients[ci].upgraded { MAX_IPC_FRAME_BYTES + 64u64 } else { WEB_MAX_HEADER_BYTES + 64u64 }
+    if (flags & std.os.EPOLLIN) != 0u32 {
+        if web_read_into(ws.clients[ci].fd, mut ws.clients[ci].in_buf, read_limit) {
+            ws.clients[ci].closing = true
+            return
+        }
+    }
+    if (flags & std.os.EPOLLOUT) != 0u32 {
+        ws.flush_client(ci)
+    }
+    if (flags & (std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+        ws.clients[ci].closing = true
+    }
+    if ws.clients[ci].closing || ws.clients[ci].close_queued { return }
+    if ws.clients[ci].in_buf.len() == 0u64 { return }
+    if ws.clients[ci].upgraded {
+        ws.pump_ws_messages(ci)
+    } else {
+        ws.dispatch_request(ci)
+    }
+}
+
+priv fn WebServer.on_sock_event(mut ws: WebServer, ci: u64, flags: u32) needs { std.os.Libc } {
+    if (flags & std.os.EPOLLIN) != 0u32 || (flags & (std.os.EPOLLHUP | std.os.EPOLLERR)) != 0u32 {
+        if web_read_into(ws.clients[ci].sock_fd, mut ws.clients[ci].sock_in, MAX_IPC_FRAME_BYTES + 16u64) {
+            ws.clients[ci].sock_eof = true
+        }
+        // Drain pending replies even when EOF arrived together with final bytes,
+        // so `Detach -> Ok` is relayed before the closing handshake.
+        ws.drain_daemon_lines(ci)
+    }
+    if (flags & std.os.EPOLLOUT) != 0u32 {
+        ws.flush_sock(ci)
+    }
+}
+
+/// Decodes buffered WebSocket client messages and forwards JSON requests to the daemon.
+/// Oversized text (frames above `MAX_IPC_FRAME_BYTES`) already fails `.TooLarge` in the
+/// decoder; a daemon-side line cap closes the connection if one ever slips through.
+priv fn WebServer.pump_ws_messages(mut ws: WebServer, ci: u64) {
+    while !ws.clients[ci].close_queued {
+        let ev = ws.clients[ci].decoder.decode(mut ws.clients[ci].in_buf)
+        match ev {
+            .NeedMore => return
+            .Text(msg) => {
+                ws.clients[ci].sock_out.push_str(msg)
+                ws.clients[ci].sock_out.push_byte('\n')
+            }
+            .Ping(payload) => ws_push_pong(mut ws.clients[ci].out_buf, payload)
+            .Pong(_) => ()
+            .Close { code } => {
+                let reply: u16 = if code == 1005u16 || code == 0u16 { 1000u16 } else { code }
+                ws_push_close(mut ws.clients[ci].out_buf, reply, "")
+                ws.clients[ci].close_queued = true
+            }
+            .ProtocolError(msg) => {
+                ws_push_close(mut ws.clients[ci].out_buf, 1002u16, msg)
+                ws.clients[ci].close_queued = true
+            }
+            .TooLarge => {
+                ws_push_close(mut ws.clients[ci].out_buf, 1009u16, "message too large")
+                ws.clients[ci].close_queued = true
+            }
+        }
+    }
+}
+
+/// Extracts newline-delimited daemon IPC responses and forwards each as one TEXT frame.
+priv fn WebServer.drain_daemon_lines(mut ws: WebServer, ci: u64) needs { std.os.Libc } {
+    while ws.clients[ci].out_buf.len() <= WEB_HIGH_WATER {
+        let line = take_line_frame(mut ws.clients[ci].sock_in)
+        let .Some(line) = line else { break }
+        if line.len() > MAX_IPC_FRAME_BYTES {
+            ws.clients[ci].closing = true
+            return
+        }
+        let lv = line.view_of()
+        let text = std.text.from_utf8_slice(lv) catch {
+            std.Malformed { .. } => {
+                ws.clients[ci].closing = true
+                return
+            }
+        }
+        ws_push_text(mut ws.clients[ci].out_buf, text)
+    }
+}
+
+/// Parses one complete HTTP request from the browser and routes it
+/// (static assets, `/api/sessions`, `/ws` upgrade).
+priv fn WebServer.dispatch_request(mut ws: WebServer, ci: u64) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.EpollSys } {
+    match parse_http_request(mut ws.clients[ci].in_buf) {
+        .Incomplete => return
+        .TooLarge => ws.respond_bytes(ci, http_error_bytes("431 Request Header Fields Too Large", "request head too large"))
+        .Malformed => ws.respond_bytes(ci, http_error_bytes("400 Bad Request", "malformed HTTP request"))
+        .Parsed(req) => ws.route_request(ci, req)
+    }
+}
+
+priv fn WebServer.route_request(mut ws: WebServer, ci: u64, req: HttpRequest) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.EpollSys } {
+    if req.method != "GET" {
+        ws.respond_bytes(ci, http_error_bytes("405 Method Not Allowed", "only GET is supported"))
+        return
+    }
+    let path = http_path(req.target)
+    if !path.starts_with("/") {
+        ws.respond_bytes(ci, http_error_bytes("404 Not Found", "no such bmux web asset"))
+        return
+    }
+    let served_path = if path == "/" { "/index.html" } else { path }
+
+    // Same-origin guard: any present Origin on /api or /ws must be exactly our own.
+    let origin = req.header("Origin") ?? ""
+    if !origin.is_empty() && !web_origin_allowed(origin, ws.port) {
+        ws.respond_bytes(ci, http_error_bytes("403 Forbidden", "cross-origin request rejected"))
+        return
+    }
+
+    if path == "/ws" {
+        ws.upgrade_ws(ci, req)
+        return
+    }
+
+    if path == "/api/sessions" {
+        let resp = WebSessionsResponse { sessions: scan_bmux_sessions() }
+        ws.respond_bytes(ci, http_asset_bytes("200 OK", "/sessions.json", std.json.encode(resp)))
+        return
+    }
+
+    if !ws.dev_dir.is_empty() && ws.try_dev_dir(ci, served_path) { return }
+
+    match web_asset_body(served_path) {
+        .Some(body) => ws.respond_bytes(ci, http_asset_bytes("200 OK", served_path, body))
+        .None => ws.respond_bytes(ci, http_error_bytes("404 Not Found", "no such bmux web asset"))
+    }
+}
+
+priv fn WebServer.respond_bytes(mut ws: WebServer, ci: u64, bytes: std.bytes.Bytes) {
+    ws.clients[ci].out_buf.push_bytes(bytes.view_of())
+    ws.clients[ci].close_queued = true
+}
+
+/// `--dev-dir` support: serve one file from disk. Returns `true` when fully handled here.
+/// `path` is always root-relative here (`route_request` rejects anything else).
+priv fn WebServer.try_dev_dir(mut ws: WebServer, ci: u64, path: str) -> bool needs { std.sys.Fs } {
+    if path.contains("..") {
+        ws.respond_bytes(ci, http_error_bytes("404 Not Found", "no such bmux web asset"))
+        return true
+    }
+    let full = std.path.join(ws.dev_dir, path[1u64..path.len()].clone())
+    let body = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    ws.respond_bytes(ci, http_asset_bytes("200 OK", path, body))
+    true
+}
+
+/// Validates the handshake, connects (or auto-starts) the daemon, and sends `101`.
+priv fn WebServer.upgrade_ws(mut ws: WebServer, ci: u64, req: HttpRequest) needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.EpollSys } {
+    if !http_has_token(req.header("Upgrade") ?? "", "websocket") {
+        ws.respond_bytes(ci, http_error_bytes("400 Bad Request", "missing Upgrade: websocket"))
+        return
+    }
+    if !http_has_token(req.header("Connection") ?? "", "upgrade") {
+        ws.respond_bytes(ci, http_error_bytes("400 Bad Request", "missing Connection: Upgrade"))
+        return
+    }
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    if key.is_empty() {
+        ws.respond_bytes(ci, http_error_bytes("400 Bad Request", "missing Sec-WebSocket-Key"))
+        return
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        ws.respond_bytes(ci, http_error_bytes("400 Bad Request", "unsupported Sec-WebSocket-Version (need 13)"))
+        return
+    }
+    // Origin is mandatory for upgrades (fail-closed CSRF protection).
+    if !web_origin_allowed(req.header("Origin") ?? "", ws.port) {
+        ws.respond_bytes(ci, http_error_bytes("403 Forbidden", "websocket Origin rejected (must be http://localhost:<port>)"))
+        return
+    }
+
+    // Resolve the target session: `?session=<name>` overrides the CLI default.
+    let sess_param = web_query_param(req.target, "session") ?? ""
+    let (use_sock, use_sess) = if !sess_param.is_empty() {
+        resolve_socket_path("", sess_param)
+    } else {
+        (ws.sock_path.clone(), ws.session_name.clone())
+    }
+
+    // Auto-start the daemon if needed, then connect (local Unix socket: fast).
+    if ensure_daemon_running(use_sock, use_sess) is .Err(msg) {
+        ws.respond_bytes(ci, http_error_bytes("502 Bad Gateway", "bmux daemon: $msg"))
+        return
+    }
+    let dsock = std.os.unix_connect(use_sock) catch {
+        std.os.Errno { code } => {
+            ws.respond_bytes(ci, http_error_bytes("502 Bad Gateway", "cannot connect to bmux daemon (errno $code)"))
+            return
+        }
+    }
+    let _ = try std.os.set_nonblocking(dsock)
+    let sfd = std.os.into_raw(move dsock)
+
+    let accept = ws_accept_key(key)
+    ws.clients[ci].out_buf.push_bytes(ws_handshake_bytes(accept).view_of())
+    ws.clients[ci].upgraded = true
+    ws.clients[ci].sock_fd = sfd
+    ws.epoll_add(sfd, std.os.EPOLLIN, web_sock_tag(ws.clients[ci].id))
+}

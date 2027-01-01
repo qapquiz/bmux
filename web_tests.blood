@@ -255,3 +255,93 @@ test "http_has_token matches comma-separated tokens case-insensitively" {
     assert !http_has_token("keep-alive", "upgrade")
     assert !http_has_token("upgraded", "upgrade")
 }
+
+test "sessions scan lists only sock files sorted by name" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bmux-web-sessions")?
+        let dir = t.keep()
+        std.sys.write_text("$dir/zeta.sock", "")?
+        std.sys.write_text("$dir/alpha.sock", "")?
+        std.sys.write_text("$dir/notasock.txt", "")?
+        std.sys.write_text("$dir/.sock", "")?
+        let found = scan_sessions_dir(dir)
+        assert found.len() == 2u64
+        assert found[0u64].name == "alpha"
+        assert found[1u64].name == "zeta"
+        assert found[0u64].socket.ends_with("/alpha.sock")
+    }
+}
+
+test "sessions response JSON keeps the wire shape" {
+    let resp = WebSessionsResponse {
+        sessions: [WebSessionInfo { name: "main", socket: "/run/bmux/main.sock" }],
+    }
+    let text = std.json.encode(resp)
+    assert text == "{\"sessions\":[{\"name\":\"main\",\"socket\":\"/run/bmux/main.sock\"}]}"
+}
+
+test "parse_web_args accepts the full flag set" {
+    let args: Vec<str> = [
+        "web",
+        "-s",
+        "dev",
+        "--socket",
+        "/tmp/x.sock",
+        "--host",
+        "127.0.0.2",
+        "--port",
+        "17680",
+        "--dev-dir",
+        "/assets",
+        "--open",
+    ]
+    let .Ok(a) = parse_web_args(args.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert a.session == "dev"
+    assert a.socket == "/tmp/x.sock"
+    assert a.host == "127.0.0.2"
+    assert a.port == 17680u16
+    assert a.dev_dir == "/assets"
+    assert a.open
+    assert !a.show_help
+
+    let empty: Vec<str> = ["web"]
+    let .Ok(d) = parse_web_args(empty.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert d.port == 0u16 && !d.open
+
+    let bad: Vec<str> = ["web", "--turbo"]
+    assert parse_web_args(bad.view_of(), 1u64) is .Err
+    let badport: Vec<str> = ["web", "--port", "0"]
+    assert parse_web_args(badport.view_of(), 1u64) is .Err
+    let bigport: Vec<str> = ["web", "--port", "99999"]
+    assert parse_web_args(bigport.view_of(), 1u64) is .Err
+    let help: Vec<str> = ["web", "-h"]
+    let .Ok(h) = parse_web_args(help.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert h.show_help
+}
+
+test "web_host_addr refuses non-loopback binds" {
+    assert web_host_addr("") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("localhost") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("127.0.0.1") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("127.8.8.8") is .Ok
+    assert web_host_addr("0.0.0.0") is .Err
+    assert web_host_addr("192.168.1.10") is .Err
+    assert web_host_addr("::1") is .Err
+    assert web_host_addr("nope") is .Err
+}
+
+test "web_resolve_port prefers explicit flag then env then default" {
+    provide { std.sys.Host } {
+        assert web_resolve_port(17680u16) == 17680u16
+        assert web_resolve_port(0u16) == 7680u16
+    }
+}
