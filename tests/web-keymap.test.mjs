@@ -174,6 +174,8 @@ test('browser shortcuts: paste, fullscreen, font zoom, escape hatch', () => {
   const { calls, r } = router()
   assert.equal(r.keydown(ev({ key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true })), 'consumed')
   assert.deepEqual(calls.at(-1), ['action', 'pasteFromClipboard', undefined])
+  assert.equal(r.keydown(ev({ key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true })), 'consumed')
+  assert.deepEqual(calls.at(-1), ['action', 'copySelection', undefined])
   assert.equal(r.keydown(ev({ key: 'f', code: 'KeyF', ctrlKey: true, shiftKey: true })), 'consumed')
   assert.deepEqual(calls.at(-1), ['action', 'toggleFullscreen', undefined])
   assert.equal(r.keydown(ev({ key: 'w', code: 'KeyW', ctrlKey: true, shiftKey: true })), 'consumed')

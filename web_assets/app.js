@@ -309,8 +309,9 @@ export class BlockHost {
       ? this.lastFrame.panes.find((p) => p.pane_id === activeId)
       : null
     if (block && block.rect && frame) {
-      const x = block.rect.x + (frame.cursor_col * this.cellW) / this.dpr
-      const y = block.rect.y + HEADER_H + (frame.cursor_row * this.cellH) / this.dpr
+      const crect = block.canvas.getBoundingClientRect()
+      const x = crect.left + (frame.cursor_col * this.cellW) / this.dpr
+      const y = crect.top + (frame.cursor_row * this.cellH) / this.dpr
       const ime = $('ime')
       ime.style.left = `${Math.round(x)}px`
       ime.style.top = `${Math.round(y)}px`
@@ -343,7 +344,7 @@ export class BlockHost {
       cellH: this.cellH,
       fontPx: this.fontPx,
       blinkOn: this.blinkOn,
-      focused: this.focused,
+      focused: this.focused && block.meta.active,
       selectionEpoch: this.selectionEpoch,
       paletteEpoch: this.paletteEpoch,
       selection,
@@ -482,6 +483,15 @@ export class BlockHost {
     canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
     canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
     canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+    block.header.addEventListener('pointerdown', () => this.focusIfInactive(block))
+  }
+
+  // Clicks on an unfocused pane canvas/header must also move daemon focus,
+  // not just start a local selection drag.
+  focusIfInactive(block) {
+    if (block.meta.id !== this.activePaneId()) {
+      this.client.send({ FocusPane: { pane_id: block.meta.id } })
+    }
   }
 
   // 0-based pane cell from a pointer event, clamped to the pane's grid.
@@ -520,6 +530,7 @@ export class BlockHost {
     if (e.button === 0 && (this.bypassMouse(e) || (tracking === 0 && !altScreen))) {
       e.preventDefault()
       canvasCapture(block, e)
+      this.focusIfInactive(block)
       const now = Date.now()
       const same = this.lastClick.cell && this.lastClick.cell.col === cell.col && this.lastClick.cell.row === cell.row
       const count = same && now - this.lastClick.time < 400 ? this.lastClick.count + 1 : 1
@@ -583,8 +594,9 @@ export class BlockHost {
     if (this.dragSelecting) {
       this.dragSelecting = false
       const sel = this.selection
-      if (sel && sel.kind === SEL_KIND.CHAR && (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1])) {
-        this.sendYankSelection()
+      if (sel && sel.kind === SEL_KIND.CHAR) {
+        if (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1]) this.sendYankSelection()
+        else this.clearSelection() // plain single click: drop the stray 1-cell highlight
       }
       return
     }
@@ -954,7 +966,9 @@ const actions = {
     client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
   },
   nextAttention: () => client.send('"FocusNextAttention"'),
-  triage: () => triage.show(host.lastFrame?.session, spinTick),
+  triage: () => {
+    if (host.lastFrame?.session) triage.show(host.lastFrame.session, spinTick)
+  },
   createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
   nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
   prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
@@ -970,8 +984,12 @@ const actions = {
       const text = await navigator.clipboard.readText()
       if (text) client.sendPaste(text)
     } catch {
-      client.flash('clipboard read denied — paste with Ctrl+b " or the browser menu')
+      client.flash('clipboard read denied — paste with Ctrl+V or the browser paste menu')
     }
+  },
+  copySelection: () => {
+    if (host.selection) host.sendYankSelection()
+    else client.flash('no selection')
   },
   toggleFullscreen: () => toggleFullscreen(),
   fontZoom: (delta) => {
@@ -985,7 +1003,7 @@ const actions = {
     const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
     applyTheme(next)
     themePinned = true
-    client.send({ SetColorScheme: { light: !activePalette().isLight } })
+    client.send({ SetColorScheme: { light: activePalette().isLight } })
     host.paletteEpoch++
     host.scheduleLayout()
     client.flash(`theme: ${next}`)
@@ -1044,6 +1062,9 @@ ime.addEventListener('paste', (e) => {
 // nothing (pointerdown preventDefault) and the router preventDefaults every
 // forwarded key so nothing is ever inserted into the textarea.
 $('stage').addEventListener('pointerdown', (e) => {
+  // Leave text selection / native controls alone inside the connection card
+  // and any interactive element.
+  if (e.target.closest('#conn-card, button, a, input, select, textarea')) return
   e.preventDefault()
   ime.focus()
 })
@@ -1053,7 +1074,9 @@ addEventListener('keydown', (e) => {
     e.preventDefault()
     return
   }
-  if (router.keydown(e) !== 'ignored') e.preventDefault()
+  const routed = router.keydown(e)
+  if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
+  if (routed !== 'ignored') e.preventDefault()
   statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
 })
 addEventListener('keyup', (e) => {

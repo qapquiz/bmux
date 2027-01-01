@@ -139,15 +139,11 @@ export class KeyRouter {
 
     // Browser-only shortcuts.
     if (mods & MOD.CTRL && mods & MOD.SHIFT && !(mods & MOD.ALT)) {
-      if (printableScalar(e.key) === 'V'.codePointAt(0) || e.code === 'KeyV') {
-        this.handlers.action('pasteFromClipboard')
-        return 'consumed'
-      }
-      if (printableScalar(e.key) === 'F'.codePointAt(0) || e.code === 'KeyF') {
-        this.handlers.action('toggleFullscreen')
-        return 'consumed'
-      }
-      if (printableScalar(e.key) === 'W'.codePointAt(0) || e.code === 'KeyW') {
+      const k = e.key.toUpperCase()
+      if (k === 'V' || e.code === 'KeyV') return this.act('pasteFromClipboard')
+      if (k === 'C' || e.code === 'KeyC') return this.act('copySelection')
+      if (k === 'F' || e.code === 'KeyF') return this.act('toggleFullscreen')
+      if (k === 'W' || e.code === 'KeyW') {
         // Windowed browsers may still swallow this; Ctrl+b w always works.
         this.handlers.sendRaw('\x17')
         return 'consumed'

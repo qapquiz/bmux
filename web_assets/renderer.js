@@ -462,7 +462,6 @@ function drawDecorations(ctx, attrs, startCol, endCell, rowY, cellW, cellH, fg) 
 function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
   if (!frame.cursor_visible) return
   const shape = frame.cursor_shape | 0
-  if ((shape === 1 || shape === 3 || shape === 5) && !env.blinkOn) return
   const x = frame.cursor_col * cellW
   if (!env.focused) {
     ctx.strokeStyle = pal.termFg
@@ -471,6 +470,7 @@ function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
     ctx.lineWidth = 0
     return
   }
+  if ((shape === 1 || shape === 3 || shape === 5) && !env.blinkOn) return
   ctx.fillStyle = pal.cursorBg
   if (shape === 3 || shape === 4) {
     const h = Math.max(2, Math.round(cellH / 6))
@@ -500,7 +500,6 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
   ctx.fillRect(c0 * cellW, rowY, (c1 - c0 + 1) * cellW, cellH)
   const fgSel = pal.selectionFg
   const baseline = rowY + cellH / 2
-  let cell = 0
   let chunk = ''
   let chunkStart = -1
   const flushChunk = () => {
@@ -509,6 +508,9 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
     chunkStart = -1
   }
   for (const run of row.runs || []) {
+    // Cells advance within each run from its own start column; resetting per
+    // run keeps sparse/indented rows aligned with the painted columns.
+    let cell = run.start_col
     ctx.fillStyle = fgSel
     ctx.font = `${run.attrs & ATTR.BOLD ? 700 : 400} ${run.attrs & ATTR.ITALIC ? 'italic ' : ''}${env.fontPx}px ${FONT_STACK}`
     for (const ch of run.text) {
@@ -524,8 +526,8 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
       }
       cell += wCells
     }
+    flushChunk()
   }
-  flushChunk()
 }
 
 // Finds the OSC 8 hyperlink span covering 0-based (col, row), if any.

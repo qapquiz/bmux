@@ -1310,15 +1310,11 @@ export class KeyRouter {
 
     // Browser-only shortcuts.
     if (mods & MOD.CTRL && mods & MOD.SHIFT && !(mods & MOD.ALT)) {
-      if (printableScalar(e.key) === 'V'.codePointAt(0) || e.code === 'KeyV') {
-        this.handlers.action('pasteFromClipboard')
-        return 'consumed'
-      }
-      if (printableScalar(e.key) === 'F'.codePointAt(0) || e.code === 'KeyF') {
-        this.handlers.action('toggleFullscreen')
-        return 'consumed'
-      }
-      if (printableScalar(e.key) === 'W'.codePointAt(0) || e.code === 'KeyW') {
+      const k = e.key.toUpperCase()
+      if (k === 'V' || e.code === 'KeyV') return this.act('pasteFromClipboard')
+      if (k === 'C' || e.code === 'KeyC') return this.act('copySelection')
+      if (k === 'F' || e.code === 'KeyF') return this.act('toggleFullscreen')
+      if (k === 'W' || e.code === 'KeyW') {
         // Windowed browsers may still swallow this; Ctrl+b w always works.
         this.handlers.sendRaw('\x17')
         return 'consumed'
@@ -1904,7 +1900,6 @@ function drawDecorations(ctx, attrs, startCol, endCell, rowY, cellW, cellH, fg) 
 function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
   if (!frame.cursor_visible) return
   const shape = frame.cursor_shape | 0
-  if ((shape === 1 || shape === 3 || shape === 5) && !env.blinkOn) return
   const x = frame.cursor_col * cellW
   if (!env.focused) {
     ctx.strokeStyle = pal.termFg
@@ -1913,6 +1908,7 @@ function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
     ctx.lineWidth = 0
     return
   }
+  if ((shape === 1 || shape === 3 || shape === 5) && !env.blinkOn) return
   ctx.fillStyle = pal.cursorBg
   if (shape === 3 || shape === 4) {
     const h = Math.max(2, Math.round(cellH / 6))
@@ -1942,7 +1938,6 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
   ctx.fillRect(c0 * cellW, rowY, (c1 - c0 + 1) * cellW, cellH)
   const fgSel = pal.selectionFg
   const baseline = rowY + cellH / 2
-  let cell = 0
   let chunk = ''
   let chunkStart = -1
   const flushChunk = () => {
@@ -1951,6 +1946,9 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
     chunkStart = -1
   }
   for (const run of row.runs || []) {
+    // Cells advance within each run from its own start column; resetting per
+    // run keeps sparse/indented rows aligned with the painted columns.
+    let cell = run.start_col
     ctx.fillStyle = fgSel
     ctx.font = `${run.attrs & ATTR.BOLD ? 700 : 400} ${run.attrs & ATTR.ITALIC ? 'italic ' : ''}${env.fontPx}px ${FONT_STACK}`
     for (const ch of run.text) {
@@ -1966,8 +1964,8 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
       }
       cell += wCells
     }
+    flushChunk()
   }
-  flushChunk()
 }
 
 // Finds the OSC 8 hyperlink span covering 0-based (col, row), if any.
@@ -2293,8 +2291,9 @@ export class BlockHost {
       ? this.lastFrame.panes.find((p) => p.pane_id === activeId)
       : null
     if (block && block.rect && frame) {
-      const x = block.rect.x + (frame.cursor_col * this.cellW) / this.dpr
-      const y = block.rect.y + HEADER_H + (frame.cursor_row * this.cellH) / this.dpr
+      const crect = block.canvas.getBoundingClientRect()
+      const x = crect.left + (frame.cursor_col * this.cellW) / this.dpr
+      const y = crect.top + (frame.cursor_row * this.cellH) / this.dpr
       const ime = $('ime')
       ime.style.left = `${Math.round(x)}px`
       ime.style.top = `${Math.round(y)}px`
@@ -2327,7 +2326,7 @@ export class BlockHost {
       cellH: this.cellH,
       fontPx: this.fontPx,
       blinkOn: this.blinkOn,
-      focused: this.focused,
+      focused: this.focused && block.meta.active,
       selectionEpoch: this.selectionEpoch,
       paletteEpoch: this.paletteEpoch,
       selection,
@@ -2466,6 +2465,15 @@ export class BlockHost {
     canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
     canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
     canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+    block.header.addEventListener('pointerdown', () => this.focusIfInactive(block))
+  }
+
+  // Clicks on an unfocused pane canvas/header must also move daemon focus,
+  // not just start a local selection drag.
+  focusIfInactive(block) {
+    if (block.meta.id !== this.activePaneId()) {
+      this.client.send({ FocusPane: { pane_id: block.meta.id } })
+    }
   }
 
   // 0-based pane cell from a pointer event, clamped to the pane's grid.
@@ -2504,6 +2512,7 @@ export class BlockHost {
     if (e.button === 0 && (this.bypassMouse(e) || (tracking === 0 && !altScreen))) {
       e.preventDefault()
       canvasCapture(block, e)
+      this.focusIfInactive(block)
       const now = Date.now()
       const same = this.lastClick.cell && this.lastClick.cell.col === cell.col && this.lastClick.cell.row === cell.row
       const count = same && now - this.lastClick.time < 400 ? this.lastClick.count + 1 : 1
@@ -2567,8 +2576,9 @@ export class BlockHost {
     if (this.dragSelecting) {
       this.dragSelecting = false
       const sel = this.selection
-      if (sel && sel.kind === SEL_KIND.CHAR && (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1])) {
-        this.sendYankSelection()
+      if (sel && sel.kind === SEL_KIND.CHAR) {
+        if (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1]) this.sendYankSelection()
+        else this.clearSelection() // plain single click: drop the stray 1-cell highlight
       }
       return
     }
@@ -2938,7 +2948,9 @@ const actions = {
     client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
   },
   nextAttention: () => client.send('"FocusNextAttention"'),
-  triage: () => triage.show(host.lastFrame?.session, spinTick),
+  triage: () => {
+    if (host.lastFrame?.session) triage.show(host.lastFrame.session, spinTick)
+  },
   createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
   nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
   prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
@@ -2954,8 +2966,12 @@ const actions = {
       const text = await navigator.clipboard.readText()
       if (text) client.sendPaste(text)
     } catch {
-      client.flash('clipboard read denied — paste with Ctrl+b " or the browser menu')
+      client.flash('clipboard read denied — paste with Ctrl+V or the browser paste menu')
     }
+  },
+  copySelection: () => {
+    if (host.selection) host.sendYankSelection()
+    else client.flash('no selection')
   },
   toggleFullscreen: () => toggleFullscreen(),
   fontZoom: (delta) => {
@@ -2969,7 +2985,7 @@ const actions = {
     const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
     applyTheme(next)
     themePinned = true
-    client.send({ SetColorScheme: { light: !activePalette().isLight } })
+    client.send({ SetColorScheme: { light: activePalette().isLight } })
     host.paletteEpoch++
     host.scheduleLayout()
     client.flash(`theme: ${next}`)
@@ -3028,6 +3044,9 @@ ime.addEventListener('paste', (e) => {
 // nothing (pointerdown preventDefault) and the router preventDefaults every
 // forwarded key so nothing is ever inserted into the textarea.
 $('stage').addEventListener('pointerdown', (e) => {
+  // Leave text selection / native controls alone inside the connection card
+  // and any interactive element.
+  if (e.target.closest('#conn-card, button, a, input, select, textarea')) return
   e.preventDefault()
   ime.focus()
 })
@@ -3037,7 +3056,9 @@ addEventListener('keydown', (e) => {
     e.preventDefault()
     return
   }
-  if (router.keydown(e) !== 'ignored') e.preventDefault()
+  const routed = router.keydown(e)
+  if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
+  if (routed !== 'ignored') e.preventDefault()
   statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
 })
 addEventListener('keyup', (e) => {
