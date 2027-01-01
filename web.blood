@@ -393,6 +393,9 @@ pub fn web_asset_bytes(path: str) -> Option<std.bytes.Bytes> {
     if path == "/manifest.webmanifest" { return web_text_asset(WEB_MANIFEST_JSON) }
     if path == "/sw.js" { return web_text_asset(WEB_SW_JS) }
     if path == "/icon.svg" { return web_text_asset(WEB_ICON_SVG) }
+    if path == "/app.css" { return web_text_asset(WEB_APP_CSS) }
+    if path == "/app.js" { return web_text_asset(WEB_APP_JS) }
+    if path == "/theme.js" { return web_text_asset(WEB_THEME_JS) }
     .None
 }
 

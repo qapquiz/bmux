@@ -1,49 +1,60 @@
-/// Embedded PWA assets served by `bmux web` at `/`, `/manifest.webmanifest`, `/sw.js`,
-/// and `/icon.svg`. Source of truth is the `web_assets/` directory; `web_tests.blood`
-/// verifies the embedded copies match disk byte-for-byte.
+/// Embedded PWA assets served by `bmux web`. Source of truth is the
+/// `web_assets/` directory; `web_tests.blood` verifies the embedded copies
+/// match disk byte-for-byte (PNG icons are embedded base64-encoded).
 namespace bmux
 
+/// App shell: Window Controls Overlay titlebar, stage, status bar, connection card.
 pub const WEB_INDEX_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bmux web</title>
-<style>
-  :root { color-scheme: dark; }
-  html, body { height: 100%; }
-  body { background: #0d121b; color: #e7effa; font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; margin: 24px; }
-  h1 { font-size: 15px; margin: 0 0 8px; color: #7aa2f7; }
-  p { margin: 0 0 8px; color: #8ea1bc; }
-  #log { white-space: pre-wrap; margin: 0; }
-</style>
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0d121b">
+<meta name="description" content="bmux — agent-aware terminal multiplexer desktop client">
+<title>bmux</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
 </head>
 <body>
-<h1>bmux web</h1>
-<p>WebSocket relay smoke test — the installable PWA shell arrives in Phase 1.2.</p>
-<p id="state">connecting…</p>
-<pre id="log"></pre>
-<script>
-  const log = document.getElementById('log')
-  const state = document.getElementById('state')
-  try {
-    const ws = new WebSocket('ws://' + location.host + '/ws')
-    ws.onopen = () => { state.textContent = 'websocket open'; ws.send('"Ping"') }
-    ws.onmessage = (e) => { log.textContent += e.data + '\n' }
-    ws.onclose = (e) => { state.textContent = 'websocket closed (code ' + e.code + ')' }
-    ws.onerror = () => { state.textContent = 'websocket error' }
-  } catch (err) {
-    state.textContent = 'error: ' + err
-  }
-</script>
+<header id="titlebar">
+  <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
+  <div id="session-chip" class="chip" hidden></div>
+  <div class="spacer"></div>
+  <span id="state-pill" class="pill connecting">connecting</span>
+</header>
+<main id="stage">
+  <section id="conn-card">
+    <h1 id="conn-title">Connecting…</h1>
+    <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
+    <pre id="conn-hint" hidden>Start the server with:  bmux web</pre>
+    <button id="reconnect-btn" hidden>Reconnect</button>
+  </section>
+  <section id="blocks" hidden>
+    <p id="stage-workspaces" class="stage-note"></p>
+    <p id="stage-panes" class="stage-note"></p>
+  </section>
+</main>
+<footer id="statusbar">
+  <span id="mode-pill" class="pill">NORMAL</span>
+  <span id="status-msg"></span>
+  <span class="spacer"></span>
+  <span id="status-right"></span>
+</footer>
+<noscript><p style="padding:16px">bmux web requires JavaScript.</p></noscript>
 </body>
 </html>
 "##
 
+/// Installable PWA manifest (standalone + window-controls-overlay).
 pub const WEB_MANIFEST_JSON: str = r##"{
   "name": "bmux",
   "short_name": "bmux",
   "description": "Agent-aware terminal multiplexer desktop client",
+  "id": "bmux-web",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -51,18 +62,79 @@ pub const WEB_MANIFEST_JSON: str = r##"{
   "background_color": "#0d121b",
   "theme_color": "#0d121b",
   "icons": [
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
   ]
 }
 "##
 
-pub const WEB_SW_JS: str = r##"// bmux web service worker — placeholder passthrough.
-// Phase 1.2 replaces this with full shell precaching + offline reconnect view.
-self.addEventListener('install', () => self.skipWaiting())
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
-self.addEventListener('fetch', (e) => e.respondWith(fetch(e.request)))
+/// Offline precache service worker with reconnect-first navigation fallback.
+pub const WEB_SW_JS: str = r##"// bmux web service worker — precaches the PWA shell so the installed app
+// launches cleanly even when `bmux web` is not running (the page then shows
+// its Disconnected card with reconnect polling). Static assets themselves are
+// served with Cache-Control: no-cache; this cache is the freshness layer.
+const CACHE = 'bmux-shell-v1'
+const SHELL = [
+  '/',
+  '/app.css',
+  '/app.js',
+  '/theme.js',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+]
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  )
+})
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  )
+})
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request
+  if (req.method !== 'GET' || !req.url.startsWith('http')) return
+  const url = new URL(req.url)
+  if (url.pathname === '/ws') return // WebSocket upgrade — never intercept
+
+  e.respondWith((async () => {
+    if (req.mode === 'navigate') {
+      // Network-first for the document; offline launches fall back to the
+      // cached shell (which renders its own Disconnected card).
+      try {
+        return await fetch(req)
+      } catch {
+        return (await caches.match('/')) || Response.error()
+      }
+    }
+    const cached = await caches.match(req)
+    if (cached) return cached
+    try {
+      const resp = await fetch(req)
+      if (resp.ok && SHELL.includes(url.pathname)) {
+        const c = await caches.open(CACHE)
+        c.put(req, resp.clone())
+      }
+      return resp
+    } catch {
+      return Response.error()
+    }
+  })())
+})
 "##
 
+/// Vector app icon.
 pub const WEB_ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="12" fill="#0d121b"/>
   <rect x="12" y="14" width="14" height="12" fill="#7aa2f7"/>
@@ -71,6 +143,528 @@ pub const WEB_ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <rect x="12" y="36" width="40" height="4" fill="#4bc2c5"/>
   <rect x="12" y="46" width="24" height="4" fill="#56c288"/>
 </svg>
+"##
+
+/// Shell chrome styles (dark defaults; theme.js applies the active palette).
+pub const WEB_APP_CSS: str = r##"/* bmux web PWA shell — Window Controls Overlay titlebar, stage, status bar.
+   Dark tokens are the defaults here so there is no flash before app.js/theme.js
+   apply the active palette. */
+
+:root {
+  --term-bg: #0f1520; --term-fg: #e7effa; --bg: #0d121b;
+  --panel: #18202e; --panel-hi: #223048; --border: #2a364c;
+  --fg: #e7effa; --dim: #8ea1bc; --accent: #7aa2f7;
+  --working: #4bc2c5; --blocked: #f0a830; --error: #e85d6b;
+  --done: #56c288; --idle: #5c6f8c;
+  --status-bg: #0d121b; --status-fg: #8ea1bc;
+  color-scheme: dark light;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: var(--bg); color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  overscroll-behavior: none;
+  user-select: none;
+}
+.spacer { flex: 1; }
+
+/* ---- Titlebar (drags the window under Window Controls Overlay) ---- */
+#titlebar {
+  flex: none;
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 10px;
+  padding-left: max(10px, env(titlebar-area-x, 0px));
+  width: env(titlebar-area-width, 100%);
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag; app-region: drag;
+  white-space: nowrap;
+}
+#brand { display: flex; align-items: center; gap: 7px; font-weight: 600; letter-spacing: 0.2px; }
+#brand img { border-radius: 4px; display: block; }
+.chip {
+  background: var(--panel-hi); color: var(--dim);
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+}
+.pill {
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace; font-weight: 600;
+}
+.pill.connecting { color: var(--working); background: color-mix(in srgb, var(--working) 16%, transparent); }
+.pill.attached { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
+.pill.disconnected { color: var(--error); background: color-mix(in srgb, var(--error) 16%, transparent); }
+
+/* ---- Stage ---- */
+#stage { flex: 1; position: relative; background: var(--term-bg); overflow: hidden; }
+#conn-card {
+  position: absolute; inset: 0; margin: auto;
+  width: fit-content; height: fit-content;
+  max-width: min(440px, 92%); text-align: center;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 22px 28px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+#conn-title { margin: 0 0 6px; font-size: 15px; }
+#conn-sub { margin: 0 0 12px; color: var(--dim); }
+#conn-hint {
+  margin: 0 0 12px; padding: 8px 10px; text-align: left;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace;
+  user-select: text;
+}
+#reconnect-btn {
+  -webkit-app-region: no-drag; app-region: no-drag;
+  background: var(--accent); color: var(--term-bg);
+  border: 0; border-radius: 6px; padding: 6px 18px;
+  font: 600 12px system-ui, sans-serif; cursor: pointer;
+}
+#reconnect-btn:hover { filter: brightness(1.1); }
+
+#blocks { position: absolute; inset: 0; padding: 14px; overflow: auto; }
+.stage-note {
+  color: var(--dim); margin: 0 0 4px;
+  font: 12px ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+.block {
+  position: absolute;
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+  background: var(--term-bg);
+}
+.block-header {
+  flex: none; height: 22px;
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: var(--panel); color: var(--fg);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+.block canvas { display: block; }
+
+/* ---- Status bar ---- */
+#statusbar {
+  flex: none;
+  display: flex; align-items: center; gap: 10px;
+  height: 26px; padding: 0 10px;
+  background: var(--status-bg); color: var(--status-fg);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+#mode-pill { color: var(--fg); background: var(--panel-hi); }
+"##
+
+/// Palette tokens mirrored from theme.blood + CSS variable application.
+pub const WEB_THEME_JS: str = r##"// bmux web theme tokens — mirrored from bmux's built-in `dark` / `light` presets
+// (theme.blood). P1.2 seeds CSS custom properties + <meta name="theme-color">;
+// live preset cycling and `theme = "auto"` sync land in P2.4.
+
+export const THEMES = {
+  dark: {
+    isLight: false,
+    termBg: '#0f1520', termFg: '#e7effa',
+    bg: '#0d121b', panel: '#18202e', panelHi: '#223048',
+    border: '#2a364c', fg: '#e7effa', dim: '#8ea1bc', accent: '#7aa2f7',
+    working: '#4bc2c5', blocked: '#f0a830', error: '#e85d6b', done: '#56c288', idle: '#5c6f8c',
+    statusBg: '#0d121b', statusFg: '#8ea1bc',
+    cursorBg: '#7aa2f7', cursorFg: '#0f1520', selection: '#3460a8',
+  },
+  light: {
+    isLight: true,
+    termBg: '#f8fafc', termFg: '#1a2434',
+    bg: '#edf1f7', panel: '#e4eaf3', panelHi: '#dae5f7',
+    border: '#c5d1e2', fg: '#1a2434', dim: '#4c5e78', accent: '#2e64d6',
+    working: '#0f7e83', blocked: '#b86f00', error: '#c73244', done: '#1f8750', idle: '#7788a1',
+    statusBg: '#dde5f0', statusFg: '#4c5e78',
+    cursorBg: '#2e64d6', cursorFg: '#ffffff', selection: '#2e64d6',
+  },
+}
+
+let mode = 'dark'
+
+export function currentTheme() {
+  return mode
+}
+
+export function systemPrefersDark() {
+  return matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+export function applyTheme(next) {
+  mode = THEMES[next] ? next : 'dark'
+  const t = THEMES[mode]
+  const s = document.documentElement.style
+  const vars = {
+    '--term-bg': t.termBg, '--term-fg': t.termFg, '--bg': t.bg,
+    '--panel': t.panel, '--panel-hi': t.panelHi, '--border': t.border,
+    '--fg': t.fg, '--dim': t.dim, '--accent': t.accent,
+    '--working': t.working, '--blocked': t.blocked, '--error': t.error,
+    '--done': t.done, '--idle': t.idle,
+    '--status-bg': t.statusBg, '--status-fg': t.statusFg,
+    '--cursor-bg': t.cursorBg, '--cursor-fg': t.cursorFg, '--selection': t.selection,
+  }
+  for (const k in vars) s.setProperty(k, vars[k])
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.statusBg)
+  document.documentElement.dataset.theme = mode
+}
+"##
+
+/// WebSocket client state machine, Block/BlockMeta/TerminalBlock seam, rAF frame coalescing.
+pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, connection state machine, and the
+// minimal Block seam. Zero-npm ES module served by `bmux web`.
+//
+// P1.2 scope: Connecting/Attached/Disconnected state machine with the
+// Ping -> Pong.version handshake, Attach { native_layout: true },
+// SetColorScheme, latest-frame coalescing on requestAnimationFrame, and the
+// Block/BlockMeta/BlockKind.Terminal(TerminalBlock) seam. The pixel layout
+// walker and WireRow canvas renderer inside TerminalBlock land in P1.3.
+
+import { applyTheme, systemPrefersDark } from './theme.js'
+
+const MIN_DAEMON_VERSION = '0.1.15'
+const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
+const RECONNECT_MAX_MS = 5000
+const PONG_TIMEOUT_MS = 5000
+
+const $ = (id) => document.getElementById(id)
+
+function setText(id, text) {
+  const el = $(id)
+  if (el.textContent !== text) el.textContent = text
+}
+
+function show(el, on) {
+  el.hidden = !on
+}
+
+// Numeric-aware semver compare ("0.1.9" < "0.1.15").
+export function compareVersions(a, b) {
+  const pa = String(a).split('.')
+  const pb = String(b).split('.')
+  for (let i = 0; i < 3; i++) {
+    const d = (Number(pa[i]) || 0) - (Number(pb[i]) || 0)
+    if (d) return d
+  }
+  return 0
+}
+
+// ---------------------------------------------------------------------------
+// Block seam — the shell owns chrome & pixel layout; each Block owns its
+// content rect. Only BlockKind.Terminal exists today; future dynamic UI blocks
+// (approvals, diffs, viewers) plug into the same workspace/zoom/focus system.
+// ---------------------------------------------------------------------------
+
+export const BlockKind = Object.freeze({ Terminal: 'terminal' })
+
+export class BlockMeta {
+  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, status = null }) {
+    this.id = id
+    this.workspaceId = workspaceId
+    this.title = title
+    this.subtitle = subtitle
+    this.alive = alive
+    this.zoomed = zoomed
+    this.status = status
+  }
+}
+
+export class TerminalBlock {
+  constructor(meta) {
+    this.kind = BlockKind.Terminal
+    this.meta = meta
+    this.root = document.createElement('div')
+    this.root.className = 'block'
+    this.header = document.createElement('div')
+    this.header.className = 'block-header'
+    this.canvas = document.createElement('canvas')
+    this.root.append(this.header, this.canvas)
+    this.contentRect = null
+  }
+
+  // The shell assigns each visible block its pixel content rect (below the
+  // block header); TerminalBlock renders and measures inside it.
+  layout(contentRect) {
+    this.contentRect = contentRect
+    const s = this.root.style
+    s.position = 'absolute'
+    s.left = `${contentRect.x}px`
+    s.top = `${contentRect.y}px`
+    s.width = `${contentRect.width}px`
+    s.height = `${contentRect.height}px`
+  }
+
+  render() {
+    const m = this.meta
+    const title = m.title || `pane ${m.id}`
+    const zoomTag = m.zoomed ? ' [Z]' : ''
+    const statusTag = m.status && m.status.needs_attention ? ` ◆ ${m.status.state.toLowerCase()}` : ''
+    setTextish(this.header, `${m.alive ? '●' : '○'} ${title}${zoomTag}${m.subtitle ? ' — ' + m.subtitle : ''}${statusTag}`)
+
+    // P1.3 replaces this with the dirty-row WireBgSpan/WireRun blitter.
+    const w = Math.max(1, Math.floor(this.contentRect ? this.contentRect.width : 300))
+    const h = Math.max(1, Math.floor(this.contentRect ? this.contentRect.height : 80) - 22)
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w
+      this.canvas.height = h
+    }
+    const ctx = this.canvas.getContext('2d')
+    const cs = getComputedStyle(document.documentElement)
+    ctx.fillStyle = cs.getPropertyValue('--term-bg').trim() || '#0f1520'
+    ctx.fillRect(0, 0, w, h)
+    ctx.fillStyle = cs.getPropertyValue('--dim').trim() || '#8ea1bc'
+    ctx.font = '12px ui-monospace, Menlo, Consolas, monospace'
+    ctx.fillText(`TerminalBlock ${m.id} — WireRow canvas renderer lands in P1.3`, 8, 20)
+  }
+}
+
+function setTextish(el, text) {
+  if (el.textContent !== text) el.textContent = text
+}
+
+export class BlockHost {
+  constructor(stageEl) {
+    this.stage = stageEl
+    this.blocks = new Map() // pane id -> TerminalBlock
+  }
+
+  // Syncs BlockMeta set + placeholder rendering from one RenderFrame payload.
+  // P1.3: walk frame.layout_tree (or zoomed_pane) into pixel rects, assign
+  // contentRects, size canvases from DPR-snapped cell metrics, and report
+  // SetPaneSizes when any pane's (cols, rows) changes.
+  renderFrame(f0) {
+    const sess = f0.session
+    const active = sess.workspaces.find((w) => w.id === sess.active_ws) || null
+    const activeIds = new Set(active ? active.pane_ids : [])
+
+    for (const [id, block] of this.blocks) {
+      if (!activeIds.has(id)) {
+        block.root.remove()
+        this.blocks.delete(id)
+      }
+    }
+    for (const p of sess.panes) {
+      if (!activeIds.has(p.id)) continue
+      let block = this.blocks.get(p.id)
+      if (!block) {
+        block = new TerminalBlock(new BlockMeta({ id: p.id, workspaceId: p.workspace_id }))
+        this.blocks.set(p.id, block)
+      }
+      const m = block.meta
+      m.title = p.name || p.title || p.command || `pane ${p.id}`
+      m.subtitle = p.status && p.status.app ? p.status.app : ''
+      m.alive = p.alive
+      m.zoomed = active != null && active.zoomed_pane === p.id
+      m.status = p.status
+    }
+
+    let wsLine = ''
+    for (const w of sess.workspaces) {
+      wsLine += `${w.id === sess.active_ws ? '▸' : ' '} ${w.name}${w.zoomed_pane != null ? '  [Z]' : ''}\n`
+    }
+    setText('stage-workspaces', wsLine)
+    const attention = sess.attention_pane != null ? ` · ◆ attention pane ${sess.attention_pane}` : ''
+    setText('stage-panes',
+      `${sess.workspaces.length} workspace(s) · ${sess.panes.length} pane(s) · ` +
+      `${this.blocks.size} terminal block(s) — pixel layout + WireRow canvas renderer land in P1.3${attention}`)
+    setText('status-right', `seq ${f0.seq} · ${f0.panes.length} pane${f0.panes.length === 1 ? '' : 's'} · v${this.versionText()}`)
+  }
+
+  versionText() {
+    return this.client ? this.client.session.version : '?'
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket client — Connecting -> Attached -> Disconnected with backoff
+// reconnect. While attached, mutations stream without waiting for Ok; the
+// daemon pushes urgent Frames instead.
+// ---------------------------------------------------------------------------
+
+export class WebMuxClient {
+  constructor(host) {
+    this.host = host
+    host.client = this
+    this.state = 'disconnected'
+    this.ws = null
+    this.session = null // Pong payload {pid, session, version}
+    this.backoffIdx = 0
+    this.reconnectTimer = 0
+    this.pongTimer = 0
+    this.latestFrame = null
+    this.frameRaf = 0
+    this.detaching = false
+    this.statusTimer = 0
+  }
+
+  start() {
+    applyTheme(systemPrefersDark() ? 'dark' : 'light')
+    $('reconnect-btn').addEventListener('click', () => this.connect())
+    addEventListener('pagehide', () => this.detach())
+    this.connect()
+  }
+
+  connect() {
+    clearTimeout(this.reconnectTimer)
+    this.setState('connecting')
+    const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
+    this.ws = ws
+    ws.onopen = () => {
+      this.sendRaw('"Ping"')
+      clearTimeout(this.pongTimer)
+      this.pongTimer = setTimeout(() => this.fail('handshake timeout'), PONG_TIMEOUT_MS)
+    }
+    ws.onmessage = (e) => this.onMessage(e)
+    ws.onclose = (e) => this.onClose(e)
+    ws.onerror = () => {}
+  }
+
+  sessionQuery() {
+    const q = new URLSearchParams(location.search).get('session')
+    return q ? `?session=${encodeURIComponent(q)}` : ''
+  }
+
+  sendRaw(text) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(text)
+  }
+
+  send(obj) {
+    this.sendRaw(JSON.stringify(obj))
+  }
+
+  onMessage(e) {
+    let msg
+    try {
+      msg = JSON.parse(e.data)
+    } catch {
+      return
+    }
+    if (msg === 'Ok') return // detached mutation ack; nothing to do while streaming
+    if (!msg || typeof msg !== 'object') return
+    if (msg.Pong) return this.onPong(msg.Pong)
+    if (msg.Frame) return this.onFrame(msg.Frame['0'])
+    if (msg.Error) return this.flash(`daemon: ${msg.Error.message}`)
+    if (msg.Yanked) return // clipboard bridge lands in P2.3
+    // Session / Event / PaneText / StatusList replies are unused in P1.2.
+  }
+
+  onPong(pong) {
+    clearTimeout(this.pongTimer)
+    if (!pong.version || compareVersions(pong.version, MIN_DAEMON_VERSION) < 0) {
+      this.fail(`bmux daemon ${pong.version || '(unknown)'} is too old — need >= ${MIN_DAEMON_VERSION}`)
+      return
+    }
+    this.session = pong
+    this.backoffIdx = 0
+    const chip = $('session-chip')
+    chip.textContent = pong.session
+    chip.hidden = false
+    // Enter streaming mode; mutations below intentionally do not await acks.
+    this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true } })
+    this.send({ SetColorScheme: { light: !systemPrefersDark() } })
+    this.setState('attached')
+  }
+
+  onFrame(f0) {
+    // Coalesce bursts: keep only the latest frame per animation frame.
+    this.latestFrame = f0
+    if (this.frameRaf) return
+    this.frameRaf = requestAnimationFrame(() => {
+      this.frameRaf = 0
+      const frame = this.latestFrame
+      this.latestFrame = null
+      if (frame) this.host.renderFrame(frame)
+    })
+  }
+
+  onClose() {
+    clearTimeout(this.pongTimer)
+    this.ws = null
+    if (this.detaching) {
+      this.detaching = false
+      this.setState('disconnected', 'Detached')
+      return
+    }
+    const wasAttached = this.state === 'attached'
+    this.setState('disconnected', wasAttached ? 'Connection lost' : 'Could not reach bmux web')
+    this.scheduleReconnect()
+  }
+
+  fail(reason) {
+    // Fatal (no auto-reconnect): unsupported daemon, malformed handshake.
+    try { this.ws && this.ws.close() } catch {}
+    this.ws = null
+    this.setState('disconnected', reason)
+    show($('reconnect-btn'), true)
+    show($('conn-hint'), true)
+  }
+
+  scheduleReconnect() {
+    const delay = this.backoffIdx < RECONNECT_DELAYS_MS.length
+      ? RECONNECT_DELAYS_MS[this.backoffIdx]
+      : RECONNECT_MAX_MS
+    this.backoffIdx++
+    this.reconnectTimer = setTimeout(() => this.connect(), delay)
+    this.flash(`reconnecting in ${delay / 1000}s…`)
+  }
+
+  detach() {
+    if (this.state === 'attached') {
+      this.detaching = true
+      this.sendRaw('"Detach"')
+    }
+  }
+
+  setState(state, reasonText) {
+    this.state = state
+    const pill = $('state-pill')
+    pill.className = `pill ${state}`
+    pill.textContent = state
+    const card = $('conn-card')
+    const blocks = $('blocks')
+    if (state === 'attached') {
+      show(card, false)
+      show(blocks, true)
+      this.flash('')
+      return
+    }
+    show(card, true)
+    show(blocks, false)
+    setText('conn-title', state === 'connecting' ? 'Connecting…' : reasonText || 'Disconnected')
+    setText('conn-sub', state === 'connecting'
+      ? 'Reaching the bmux daemon over its Unix socket.'
+      : 'The session keeps running — panes and PTYs survive disconnects.')
+    const retryable = state === 'disconnected' && !reasonText?.includes('too old')
+    show($('conn-hint'), retryable)
+    show($('reconnect-btn'), retryable)
+  }
+
+  flash(text) {
+    setText('status-msg', text)
+    clearTimeout(this.statusTimer)
+    if (text) {
+      this.statusTimer = setTimeout(() => setText('status-msg', ''), 2500)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+const host = new BlockHost($('stage'))
+const client = new WebMuxClient(host)
+
+// Test/automation handle.
+window.__bmux = { client, host, BlockHost, TerminalBlock, BlockMeta, BlockKind, compareVersions }
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {})
+}
+
+client.start()
 "##
 
 pub const WEB_ICON_192_PNG_B64: str = r##"iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAFJklEQVR42u3cPW7jVhSAUW5gACFtGi7BS2CfRlVqLkF1KpWpoiUIMxvgBgIIGCC1luAluEyZocb3Gc+yZFmOfki+I+DrLc495CUpTFVd+PPll19nfXVf09f2LfpWfV3fJnrse+r7T0X3FLOQ5qKLWVnE7DQxS7Nq6J9s8OfxBdbxhbbxJf2D6yM9xsx0MUOLmKlhQsgGfyd2GX+0odclMaxjttpBQchWnTT4Vhtdc1VKEH6uRvc+6z9kq87W4OtGELbZavRw86tBtucv48bF4OseEDYxg/ObXA2ys37rrK+BXQ3aq14N9oa/c4Orgd0od1dDsDf8Vh4NeSW6LIK94bfyaAwr0WUQGH4VjcDaoymsQ//nUWe64TX8GiOCdGNcf2b1mWdvdh1QjfXp0DpmeXbu6rOMXcqB1Jjbxiw/nLP6LOz9mtj9wOLkKhSrTxOXDcOvKSFYx2zPTp39rT6a8ipUv3f2b539NfGrQHvwKpCd/T310ZSfCr29Cuw99nT219SvAq8fi2ZPfuz+KuFe4PUToezJj/VHpbwca3IA6ScPDpBKqHt1M2z9UdFr0Jfn/4jI+qOS1qDVyxpk/VGha9A8Adg4ICqs9PugGQAqFcDzSzH7vwp+K9xU3v6q0LfCLwAcEJXYCgCV/iQIABV9IwyAAHAwBIAEgASABIAEgASABMDt+uPbv6PoUt/3r69/FxUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABMFYAAAEAAACAAABAAAAgAAAQAAAIAAAEAgAAAQAAAIAAAEAB+DFfoj9gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAEAgABwIASABIAEgASABIAEgATALfvt+z+acAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgCEBAAABAIAAAEAAACAA/BhOAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkAAACAAhvaH/f79T72TwQUAAAEAgAAAQAAAIAAAEAAACAAABAAAAgAAAQCAAABAfgwnASABIAEgAAAQAA6EAJAAkEqqA0Alt0oAnhwMFdZu5pcJwKMDosJ6zAFsHBAVeAO8A1ADoFIBLPpmVdwNOygq7QnQvNp94m7YfYBK2v+fnwAFgN2lYOvAqJC2MfN1AtBag1TY+tP+3P8DQNO3tgapkPVn/bL+BIDaGqQi158AMNvdEYcMb4U15be/65j1WZV/4iqwtAapgLe/dbX/iatA6yqgiZ/92zdn/wNXAfcCmuLuf/jsv3cVaFwFNNGzf3P07H/gidAGAk1k+DdvnvycQPBgFdLEVp+H6qOfvceingpp7C+95idXnyOrUPqJhFVIY1x90k8e6uozn1iFWvcDGune3561+hxZhRKCLQQayfBv0/CfvfpAIMP/PgLrkAa/9lxs+I8g6Dwd0sCe9nRXG/4jCNZWIg1k5VlfffgPPCKdxwsGK5HuufIsYxbr6paf7GqwcDXQnc76i5ud9U9cDZqQmN4cg6BrDH56s7uMmaurIXziapDeHC+zK4IbZV3iBnebDX4bszarhvbJIMyz1aiDQZ8c+i5bdeaDHfx3IDQhdvcFVvGFNpFVSflqk+aii1lZxOw0oxn8D2BIV4Zl1j4MlVEa9HwW0pl+3EN/BgipuffA/wCykav7etvtfgAAAABJRU5ErkJggg=="##

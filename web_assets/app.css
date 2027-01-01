@@ -1,0 +1,109 @@
+/* bmux web PWA shell — Window Controls Overlay titlebar, stage, status bar.
+   Dark tokens are the defaults here so there is no flash before app.js/theme.js
+   apply the active palette. */
+
+:root {
+  --term-bg: #0f1520; --term-fg: #e7effa; --bg: #0d121b;
+  --panel: #18202e; --panel-hi: #223048; --border: #2a364c;
+  --fg: #e7effa; --dim: #8ea1bc; --accent: #7aa2f7;
+  --working: #4bc2c5; --blocked: #f0a830; --error: #e85d6b;
+  --done: #56c288; --idle: #5c6f8c;
+  --status-bg: #0d121b; --status-fg: #8ea1bc;
+  color-scheme: dark light;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: var(--bg); color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  overscroll-behavior: none;
+  user-select: none;
+}
+.spacer { flex: 1; }
+
+/* ---- Titlebar (drags the window under Window Controls Overlay) ---- */
+#titlebar {
+  flex: none;
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 10px;
+  padding-left: max(10px, env(titlebar-area-x, 0px));
+  width: env(titlebar-area-width, 100%);
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag; app-region: drag;
+  white-space: nowrap;
+}
+#brand { display: flex; align-items: center; gap: 7px; font-weight: 600; letter-spacing: 0.2px; }
+#brand img { border-radius: 4px; display: block; }
+.chip {
+  background: var(--panel-hi); color: var(--dim);
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+}
+.pill {
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace; font-weight: 600;
+}
+.pill.connecting { color: var(--working); background: color-mix(in srgb, var(--working) 16%, transparent); }
+.pill.attached { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
+.pill.disconnected { color: var(--error); background: color-mix(in srgb, var(--error) 16%, transparent); }
+
+/* ---- Stage ---- */
+#stage { flex: 1; position: relative; background: var(--term-bg); overflow: hidden; }
+#conn-card {
+  position: absolute; inset: 0; margin: auto;
+  width: fit-content; height: fit-content;
+  max-width: min(440px, 92%); text-align: center;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 22px 28px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+#conn-title { margin: 0 0 6px; font-size: 15px; }
+#conn-sub { margin: 0 0 12px; color: var(--dim); }
+#conn-hint {
+  margin: 0 0 12px; padding: 8px 10px; text-align: left;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace;
+  user-select: text;
+}
+#reconnect-btn {
+  -webkit-app-region: no-drag; app-region: no-drag;
+  background: var(--accent); color: var(--term-bg);
+  border: 0; border-radius: 6px; padding: 6px 18px;
+  font: 600 12px system-ui, sans-serif; cursor: pointer;
+}
+#reconnect-btn:hover { filter: brightness(1.1); }
+
+#blocks { position: absolute; inset: 0; padding: 14px; overflow: auto; }
+.stage-note {
+  color: var(--dim); margin: 0 0 4px;
+  font: 12px ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+.block {
+  position: absolute;
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+  background: var(--term-bg);
+}
+.block-header {
+  flex: none; height: 22px;
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: var(--panel); color: var(--fg);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+.block canvas { display: block; }
+
+/* ---- Status bar ---- */
+#statusbar {
+  flex: none;
+  display: flex; align-items: center; gap: 10px;
+  height: 26px; padding: 0 10px;
+  background: var(--status-bg); color: var(--status-fg);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+#mode-pill { color: var(--fg); background: var(--panel-hi); }

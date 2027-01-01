@@ -149,6 +149,9 @@ test "embedded assets match web_assets/ on disk" {
         assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/manifest.webmanifest")?
         assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/sw.js")?
         assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/icon.svg")?
+        assert (web_asset_bytes("/app.css") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/app.css")?
+        assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/theme.js")?
+        assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/app.js")?
         let png_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
         assert png_192.view_of() == (std.sys.Fs.read("web_assets/icon-192.png")?).view_of()
         let png_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
@@ -224,6 +227,9 @@ test "embedded asset lookup covers the PWA shell routes" {
     assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()?.contains("window-controls-overlay")
     assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()?.contains("addEventListener")
     assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()?.starts_with("<svg")
+    assert (web_asset_bytes("/app.css") ?? std.bytes.Bytes.new()).to_str()?.starts_with("/* bmux web")
+    assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export const THEMES")
+    assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()?.contains("class WebMuxClient")
     let icon_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
     let icon_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
     // PNG magic + exact embedded byte lengths of the generated icons.
