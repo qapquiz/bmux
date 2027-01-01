@@ -741,7 +741,7 @@ export class WebMuxClient {
 
   connect() {
     clearTimeout(this.reconnectTimer)
-    this.stopCountdown()
+    clearTimeout(this.countdownTimer)
     this.setState('connecting')
     const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
     this.ws = ws
@@ -845,7 +845,7 @@ export class WebMuxClient {
   }
 
   startCountdown(secs) {
-    this.stopCountdown()
+    clearTimeout(this.countdownTimer)
     let left = secs
     const tick = () => {
       this.flash(`reconnecting in ${left}s…`)
@@ -855,11 +855,6 @@ export class WebMuxClient {
       }
     }
     tick()
-  }
-
-  stopCountdown() {
-    clearTimeout(this.countdownTimer)
-    this.countdownTimer = 0
   }
 
   detach() {
@@ -962,15 +957,11 @@ setInterval(() => {
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
   statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
-  updateAttentionChrome(f0.session)
-}
-
-// Tab title + taskbar badge: surface attention when the window is hidden.
-function updateAttentionChrome(session) {
-  const c = attentionCounts(session)
+  // Tab title + taskbar badge: surface attention when the window is hidden.
+  const c = attentionCounts(f0.session)
   const n = c.blocked + c.error
   const prefix = c.blocked ? `◆ ${c.blocked} ` : c.error ? `✕ ${c.error} ` : ''
-  document.title = `${prefix}bmux — ${session.session_name || ''}`
+  document.title = `${prefix}bmux — ${f0.session.session_name || ''}`
   try {
     if (n > 0) navigator.setAppBadge?.(n)
     else navigator.clearAppBadge?.()
