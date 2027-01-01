@@ -76,16 +76,14 @@ body {
 }
 #reconnect-btn:hover { filter: brightness(1.1); }
 
-#blocks { position: absolute; inset: 0; padding: 14px; overflow: auto; }
-.stage-note {
-  color: var(--dim); margin: 0 0 4px;
-  font: 12px ui-monospace, Menlo, Consolas, monospace;
-  white-space: pre;
+#blocks {
+  position: absolute; inset: 0;
+  background: var(--border); /* crisp DIVIDER_PX gaps between pane blocks */
+  overflow: hidden;
 }
 .block {
   position: absolute;
   display: flex; flex-direction: column;
-  border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
   background: var(--term-bg);
 }
 .block-header {
@@ -95,6 +93,16 @@ body {
   font: 11px ui-monospace, Menlo, Consolas, monospace;
   white-space: nowrap; overflow: hidden;
 }
+.block-header.attention { background: color-mix(in srgb, var(--error) 22%, var(--panel)); }
+.dot { color: var(--idle); }
+.dot.active { color: var(--accent); }
+.block-header .title { overflow: hidden; text-overflow: ellipsis; }
+.badge { margin-left: auto; color: var(--idle); }
+.badge.st-working { color: var(--working); }
+.badge.st-blocked { color: var(--blocked); }
+.badge.st-error { color: var(--error); }
+.badge.st-done { color: var(--done); }
+.badge.st-exit { color: var(--error); }
 .block canvas { display: block; }
 
 /* ---- Status bar ---- */

@@ -1,12 +1,14 @@
-// bmux web service worker — precaches the PWA shell so the installed app
-// launches cleanly even when `bmux web` is not running (the page then shows
-// its Disconnected card with reconnect polling). Static assets themselves are
-// served with Cache-Control: no-cache; this cache is the freshness layer.
+// bmux web service worker — network-first shell cache with offline fallback.
+// `bmux web` serves assets with Cache-Control: no-cache, so every reload gets
+// the current binary's assets; the cache exists so an installed PWA launched
+// while `bmux web` is down still boots to its Disconnected card instead of a
+// blank screen.
 const CACHE = 'bmux-shell-v1'
 const SHELL = [
   '/',
   '/app.css',
   '/app.js',
+  '/renderer.js',
   '/theme.js',
   '/manifest.webmanifest',
   '/icon.svg',
@@ -37,17 +39,6 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname === '/ws') return // WebSocket upgrade — never intercept
 
   e.respondWith((async () => {
-    if (req.mode === 'navigate') {
-      // Network-first for the document; offline launches fall back to the
-      // cached shell (which renders its own Disconnected card).
-      try {
-        return await fetch(req)
-      } catch {
-        return (await caches.match('/')) || Response.error()
-      }
-    }
-    const cached = await caches.match(req)
-    if (cached) return cached
     try {
       const resp = await fetch(req)
       if (resp.ok && SHELL.includes(url.pathname)) {
@@ -56,7 +47,9 @@ self.addEventListener('fetch', (e) => {
       }
       return resp
     } catch {
-      return Response.error()
+      // Offline: serve the precached shell; offline navigations get `/` so the
+      // app boots to its Disconnected card.
+      return (await caches.match(req)) || (await caches.match('/')) || Response.error()
     }
   })())
 })

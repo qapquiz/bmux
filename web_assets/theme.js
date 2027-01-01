@@ -11,6 +11,8 @@ export const THEMES = {
     working: '#4bc2c5', blocked: '#f0a830', error: '#e85d6b', done: '#56c288', idle: '#5c6f8c',
     statusBg: '#0d121b', statusFg: '#8ea1bc',
     cursorBg: '#7aa2f7', cursorFg: '#0f1520', selection: '#3460a8',
+    ansi: ['#1a2232', '#e85d6b', '#56c288', '#f0a830', '#7aa2f7', '#bb9af7', '#4bc2c5', '#c8d6eb',
+      '#5c6f8c', '#ff7a87', '#76dda5', '#facc15', '#99bbff', '#d2b8ff', '#73dfe2', '#f5f9ff'],
   },
   light: {
     isLight: true,
@@ -20,6 +22,8 @@ export const THEMES = {
     working: '#0f7e83', blocked: '#b86f00', error: '#c73244', done: '#1f8750', idle: '#7788a1',
     statusBg: '#dde5f0', statusFg: '#4c5e78',
     cursorBg: '#2e64d6', cursorFg: '#ffffff', selection: '#2e64d6',
+    ansi: ['#1a2434', '#c73244', '#1f8750', '#b86f00', '#2e64d6', '#7c3aed', '#0f7e83', '#4c5e78',
+      '#64748b', '#dc2626', '#16a34a', '#ca8a04', '#2563eb', '#9333ea', '#0891b2', '#0f172a'],
   },
 }
 
@@ -27,6 +31,10 @@ let mode = 'dark'
 
 export function currentTheme() {
   return mode
+}
+
+export function activePalette() {
+  return THEMES[mode] || THEMES.dark
 }
 
 export function systemPrefersDark() {
