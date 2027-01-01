@@ -218,7 +218,7 @@ copy_cursor_bg = "#facc15"
 
 Custom themes can also be placed at `~/.config/bmux/themes/<name>.toml` with an optional `base = "<preset>"`, `light = true|false`, and any color token overrides.
 
-**Sidebar critters** (`critters = true` under `[ui]`): Opt-in inline 3-row Braille mascot stages assigned per workspace (`dog`, `octopus`, `t. rex`, `crab`, `ostrich`, `chameleon`, `monkey`, `kangaroo`, `beaver`, `cat`, `elephant`, `penguin`) that animate while an agent in that workspace is working, celebrate on completion, and pause when blocked. Ported from [`benjilx/cli-kit`](https://github.com/benjilx/cli-kit) by Ben Gordon (MIT license).
+**Sidebar critters** (`critters = true` under `[ui]`): Opt-in inline 3-row Braille mascot stages randomly assigned per new workspace without repeats across active workspaces (`dog`, `octopus`, `t. rex`, `crab`, `ostrich`, `chameleon`, `monkey`, `kangaroo`, `beaver`, `cat`, `elephant`, `penguin`) that animate while an agent in that workspace is working, celebrate on completion, and pause when blocked. Ported from [`benjilx/cli-kit`](https://github.com/benjilx/cli-kit) by Ben Gordon (MIT license).
 
 ## Agent Skill
 

@@ -175,7 +175,7 @@ pub fn run_attach(
     let rev: u64 = 0u64
     let spin_tick: u64 = 0u64
     let last_spin_ns: u64 = std.sys.Clock.now()
-    let critters = CritterTracker.new()
+    let critters = CritterTracker.seeded(last_spin_ns)
     let last_critter_ns: u64 = last_spin_ns
     let needs_redraw = false
     let running = true

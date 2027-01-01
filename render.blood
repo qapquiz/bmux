@@ -426,7 +426,7 @@ priv fn render_sidebar(
                 let stage_x = 1u64 + (sb_w - 2u64 - stage_cols) / 2u64
                 if cached_ws_id != ws.id || cached_critter is .None {
                     cached_ws_id = ws.id
-                    cached_critter = .Some(render_critter_frame(critter_for_workspace(ws.id), clock, stage_cols, theme.is_light))
+                    cached_critter = .Some(render_critter_frame(critters.kind_for(ws.id), clock, stage_cols, theme.is_light))
                 }
                 if cached_critter is .Some(cf) {
                     let sr = sub_row.to_u64()

@@ -108,18 +108,59 @@ priv fn WsCritterClock.idle() -> WsCritterClock {
     }
 }
 
-/// Tracks per-workspace critter animation clocks across live `RenderFrame` updates.
+/// Tracks per-workspace critter assignments and animation clocks across live `RenderFrame` updates.
 pub struct CritterTracker {
     pub clocks: Map<u64, WsCritterClock>,
+    pub kinds: Map<u64, CritterKind>,
+    pub rng: std.rand.Rng,
 }
 
 pub fn CritterTracker.new() -> CritterTracker {
-    CritterTracker { clocks: Map.new<u64, WsCritterClock>() }
+    CritterTracker.seeded(0u64)
 }
 
-/// Syncs workspace clocks with `snap` and advances active animations by `dt_secs`.
+pub fn CritterTracker.seeded(seed: u64) -> CritterTracker {
+    CritterTracker {
+        clocks: Map.new<u64, WsCritterClock>(),
+        kinds: Map.new<u64, CritterKind>(),
+        rng: std.rand.seeded(seed),
+    }
+}
+
+/// Syncs workspace critter assignments and animation clocks with `snap`, advancing active
+/// animations by `dt_secs`. Newly appearing workspaces receive a random least-used critter.
 pub fn CritterTracker.sync_and_advance(mut tr: CritterTracker, snap: SessionSnapshot, dt_secs: f64) {
     let dt = std.f64.clamp(dt_secs, 0.0, 0.25)
+    let next_kinds = Map.new<u64, CritterKind>()
+    let counts: [u64; 12] = [0u64; 12]
+    for ws in snap.workspaces {
+        if tr.kinds.lookup(ws.id) is .Some(k) {
+            next_kinds.insert(ws.id, k)
+            counts[k.index()] += 1u64
+        }
+    }
+    for ws in snap.workspaces {
+        if !next_kinds.contains(ws.id) {
+            let cands: [u64; 12] = [0u64; 12]
+            let n: u64 = 0u64
+            let min_c = counts[0]
+            for i in 0u64..12u64 {
+                if counts[i] < min_c {
+                    min_c = counts[i]
+                    cands[0] = i
+                    n = 1u64
+                } else if counts[i] == min_c {
+                    cands[n] = i
+                    n += 1u64
+                }
+            }
+            let chosen = cands[if n > 1u64 { tr.rng.below(n) } else { 0u64 }]
+            counts[chosen] += 1u64
+            next_kinds.insert(ws.id, critter_for_workspace(chosen + 1u64))
+        }
+    }
+    tr.kinds = move next_kinds
+
     let next_clocks = Map.new<u64, WsCritterClock>()
     for ws in snap.workspaces {
         let st = workspace_critter_status(snap, ws.id)
@@ -156,6 +197,11 @@ pub fn CritterTracker.sync_and_advance(mut tr: CritterTracker, snap: SessionSnap
         next_clocks.insert(ws.id, cur)
     }
     tr.clocks = move next_clocks
+}
+
+/// Returns the assigned critter for `ws_id`, falling back to `critter_for_workspace(ws_id)`.
+pub fn CritterTracker.kind_for(tr: CritterTracker, ws_id: u64) -> CritterKind {
+    tr.kinds.lookup(ws_id) ?? critter_for_workspace(ws_id)
 }
 
 /// Returns `true` when at least one workspace critter is actively animating (working or celebrating).

@@ -208,3 +208,38 @@ test "sidebar critters reserve 3 inline rows per workspace, draw Braille dots, a
         assert !(r is .WorkspaceCritter(_, _))
     }
 }
+
+test "CritterTracker randomly assigns unique critters to new workspaces and reuses freed slots" {
+    let tr = CritterTracker.seeded(7501u64)
+    let snap = SessionSnapshot {
+        session_name: "rand", pid: 1u32, active_ws: .None, active_pane: .None,
+        attention_pane: .None, outer_osc7501: "", workspaces: [], panes: [],
+    }
+    let seen: Vec<CritterKind> = []
+    for i in 1u64..=12u64 {
+        snap.workspaces.push(WorkspaceView { id: i, name: "w$i", active_pane: .Some(i), pane_ids: [i] })
+        tr.sync_and_advance(snap, 0.0)
+        let k = tr.kind_for(i)
+        assert !seen.contains(k)
+        seen.push(k)
+        for j in 1u64..i {
+            assert tr.kind_for(j) == seen[j - 1u64]
+        }
+    }
+
+    // Different seeds randomize the very first workspace's critter.
+    let first_kinds: Vec<CritterKind> = []
+    for seed in 1u64..=24u64 {
+        let t2 = CritterTracker.seeded(seed)
+        t2.sync_and_advance(critter_test_snapshot(.Idle, .Idle), 0.0)
+        let k1 = t2.kind_for(1u64)
+        if !first_kinds.contains(k1) { first_kinds.push(k1) }
+    }
+    assert first_kinds.len() >= 6u64
+
+    // Closing workspace 4 frees its critter so workspace 13 reuses it.
+    let _ = snap.workspaces.try_remove(3u64)
+    snap.workspaces.push(WorkspaceView { id: 13u64, name: "w13", active_pane: .Some(13u64), pane_ids: [13u64] })
+    tr.sync_and_advance(snap, 0.0)
+    assert tr.kind_for(13u64) == seen[3]
+}
