@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
   BLOOD_CPU: "generic"
 
 jobs:
@@ -34,7 +34,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify Clang 16+
+      - name: Verify Clang 16+ (18+ on arm64)
         run: |
           set -euo pipefail
           if ! command -v clang >/dev/null 2>&1; then

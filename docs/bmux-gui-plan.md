@@ -1,6 +1,6 @@
 # `bmux-gui` — Native GPU Desktop Client Plan & Wire Protocol Spec
 
-> **Self-contained handoff spec.** Everything needed to build `bmux-gui` on Windows (or Linux) from scratch against an existing `bmux` (`v0.1.15+`) daemon without inspecting the `bmux` source tree. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.28`) and live `./bmux bridge` captures.
+> **Self-contained handoff spec.** Everything needed to build `bmux-gui` on Windows (or Linux) from scratch against an existing `bmux` (`v0.1.15+`) daemon without inspecting the `bmux` source tree. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.30`) and live `./bmux bridge` captures.
 
 ---
 
@@ -539,10 +539,10 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 
 ## 4. Windows Blood GPU Stack & Build Notes
 
-### Blood `v0.0.28` Windows Prerequisites
+### Blood `v0.0.30` Windows Prerequisites
 - **OS:** Windows 10/11 x86-64-v3.
 - **Toolchain:** Clang 16+ (`clang` / `lld-link`), MSVC C++ Build Tools (Desktop development with C++), and Windows 10/11 SDK (`d3d12.lib`, `dxgi.lib`, `dwrite.lib`, `user32.lib`, `gdi32.lib`, `dwmapi.lib`, `imm32.lib`, `ole32.lib`, `shell32.lib`).
-- **Blood install:** Download the latest `v0.0.28+` Windows ZIP from `anomalyco/blood` releases (or run `install.ps1`), verify `blood --version` reports `0.0.28+`.
+- **Blood install:** Download the latest `v0.0.30+` Windows ZIP from `anomalyco/blood` releases (or run `install.ps1`), verify `blood --version` reports `0.0.30+`.
 
 ### Reusing Blood `pkg/ui` / `switchblade` `libs/ui/win`
 `bmux-gui` can build directly on the existing Blood native GPU UI stack (`pkg/ui` / `switchblade` `libs/ui/win`):

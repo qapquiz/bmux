@@ -4,7 +4,7 @@
 
 ## Vision & Requirements
 
-`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.28+`).
+`bmux` is an **agent-aware, client-server terminal multiplexer** written in **Blood** (`v0.0.30+`).
 
 ### Locked Requirements
 - **Architecture:** Background client-server daemon over a Unix domain socket (`$BMUX_SOCKET` -> `$XDG_RUNTIME_DIR/bmux/<session>.sock` -> `/tmp/bmux-<uid>/<session>.sock`), `0700` dir / `0600` socket, same-UID `std.os.unix_peer` verification. Auto-started on demand; sessions survive client detach.
@@ -266,3 +266,7 @@
     4. `layout.blood`: `LayoutTree.compute` (`split_span`) didn't reserve subtree `min_span`, allowing extreme `set_split_ratio`/`resize` on nested same-axis splits in small terminals to crush a nested pane to `0` height/width and drop its divider (caught & shrunk to 9 draws by `verify.property`; fixed with `LayoutTree.min_span` + `split_span_min`).
     5. `render.blood`: `build_sidebar_rows_scrolled` at `main_h == 2` (`body_cap == 0`) computed `max_sc = body.len()` instead of `0`, disagreeing with `sidebar_max_scroll` and rendering a phantom `▲` scroll indicator when `scroll > 0` (caught by `ReachTracker` `always("scroll_bounds_accurate")`).
   - Verified with `blood check`, `blood test` (`76 passed, 0 failed, 0 refused`), `blood lint verify_tests.blood` (`0 lint findings`), `blood lint --dead` (`0 dead`, `0 only tests use it`, `0 warnings/errors` across all source modules), and `blood build -o ./bmux`.
+- **2027-01-01 (Blood `v0.0.30` toolchain & lockfile upgrade):**
+  - Upgraded to Blood `0.0.30`, ran `blood pkg update` (`ansi`, `terminal`, `toml`, `ui.tokens`, `verify`, `vt` → `c28f09053cb2`), reviewed `blood rewrite --to 0.0.30 --from 0.0.28` (`0` edits required; all `std.os.from_raw` and scoped `std.ffi.CStr` call sites already complied), and replaced the `Clock.sleep` poll loop in `pty_posix_tests.blood` with event-driven `epoll_wait` to clear `warning lint[sleep_in_test]`.
+  - Bumped `BLOOD_VERSION` to `0.0.30` in `.github/workflows/release.yml` and updated version and Linux arm64 Clang 18+ references in `README.md`, `PLAN.md`, and `docs/bmux-gui-plan.md`.
+  - `blood check`, `blood test` (`76 passed, 0 failed`), `blood lint --dead` (`0 warnings/errors`, `0 dead`, `0 only tests use it` across the entire repo), and `blood build -o ./bmux` (`bmux 0.1.18` + `SKILL.md` sync check): **all passed**.

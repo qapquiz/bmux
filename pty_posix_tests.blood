@@ -2,7 +2,7 @@
 namespace bmux
 
 test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Terminal" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, BmuxSys } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.EpollSys, BmuxSys } {
         let extras: [(str, str); 2] = [
             ("BMUX_SESSION", "unit-test"),
             ("BMUX_PANE", "42"),
@@ -10,6 +10,12 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
         let cmd = "printf 'pane=%s\\n\\033]7501;state=working:progress=60:app=agent\\033\\\\' \"$$BMUX_PANE\""
         let p = PosixPty.spawn(cmd, "", "", 80u16, 24u16, extras)?
         defer p.kill_and_close()
+
+        let ep_fd = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+        defer std.os.close_quiet(std.os.from_raw(ep_fd))
+        let arch = std.os.host_cpu()
+        let pty_armed = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_ADD, p.master_fd, std.os.ep_entry_for(arch, std.os.EPOLLIN, 1u64)) == 0i32
+        let ep_evs = std.os.EpollEvents { words: [0u32; 256] }
 
         let term = vt.Terminal.new(24u64, 80u64)
         let tracker = StatusTracker.new()
@@ -30,7 +36,13 @@ test "PosixPty spawns child, exports env vars, and streams OSC 7501 into vt.Term
             }
             let _ = p.try_wait()
             if p.eof && p.exited { break }
-            std.sys.Clock.sleep(std.time.millis(10i64))
+            if p.eof && pty_armed {
+                let _ = std.os.ep_ctl(ep_fd, std.os.EPOLL_CTL_DEL, p.master_fd, std.os.ep_entry_for(arch, 0u32, 0u64))
+                pty_armed = false
+            }
+            let _ = std.os.EpollSys.epoll_wait(ep_fd, mut ep_evs, 4i32, 50i32) catch {
+                std.os.Errno { .. } => 0i32
+            }
         }
 
         assert term.row_text(0u64).contains("pane=42")
