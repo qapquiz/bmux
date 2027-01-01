@@ -2,7 +2,7 @@
 namespace bmux
 
 /// Keep in sync with `version` in `package.blood` (enforced by CI).
-pub const BMUX_VERSION: str = "0.1.23"
+pub const BMUX_VERSION: str = "0.1.24"
 
 priv fn write_out_line(s: str) needs { std.sys.Stdio } {
     let line = "$s\n"
@@ -26,6 +26,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out_line("Commands:")
     write_out_line("  attach [--no-sidebar]        (default when run with no command)")
     write_out_line("  bridge                       (raw stdio <-> daemon Unix socket IPC relay)")
+    write_out_line("  web [-s NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]")
     write_out_line("  new [--name WS] [--pane-name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...")
     write_out_line("  ls [--tag K=V]... [--children-of PANE] [--state S1,S2]")
     write_out_line("  ws new|ls|focus|rename|close ...")
@@ -382,6 +383,22 @@ pub fn run_cli(
 
     if cmd == "bridge" {
         return run_bridge(sock_path, sess_name)
+    }
+
+    if cmd == "web" {
+        match parse_web_args(pos.view_of(), 1u64) {
+            .Ok(args) => {
+                if args.show_help {
+                    write_out_line("Usage: bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]")
+                    write_out_line("")
+                    write_out_line("Serves the installable bmux PWA and bridges /ws WebSocket JSON frames 1:1 to the daemon Unix socket.")
+                    write_out_line("Loopback-only bind; strict Origin check; auto-starts the daemon on first /ws upgrade.")
+                    return 0u8
+                }
+                return run_web(sock_path, sess_name, args)
+            }
+            .Err(msg) => return fail_msg(msg, as_json)
+        }
     }
 
     if cmd == "attach" || cmd == "a" {
