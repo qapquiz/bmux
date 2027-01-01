@@ -1,0 +1,257 @@
+/// `bmux web` — embedded localhost HTTP/1.1 + RFC 6455 WebSocket server that serves the
+/// installable desktop PWA and bridges browser WebSocket JSON frames 1:1 to the `bmux`
+/// daemon Unix socket (zero-ConPTY transport for Windows/WSL2, Linux, and SSH clients).
+namespace bmux
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WEB_HIGH_WATER: u64 = 262_144u64
+priv const WEB_MAX_HEADER_BYTES: u64 = 32_768u64
+priv const WEB_BACKLOG: i32 = 64i32
+priv const WS_MAX_CONTROL_PAYLOAD: u64 = 125u64
+
+priv const WEB_TAG_KIND_CLIENT: u64 = 1u64
+priv const WEB_TAG_KIND_SOCK: u64 = 2u64
+priv const WEB_TAG_KIND_SHIFT: u64 = 56u64
+priv const WEB_TAG_ID_MASK: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+priv fn web_client_tag(id: u64) -> u64 {
+    (WEB_TAG_KIND_CLIENT << WEB_TAG_KIND_SHIFT) | (id & WEB_TAG_ID_MASK)
+}
+
+priv fn web_sock_tag(id: u64) -> u64 {
+    (WEB_TAG_KIND_SOCK << WEB_TAG_KIND_SHIFT) | (id & WEB_TAG_ID_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 WebSocket codec (pure; unit-tested)
+// ---------------------------------------------------------------------------
+
+priv const WS_OP_CONT: u8 = 0x00u8
+priv const WS_OP_TEXT: u8 = 0x01u8
+priv const WS_OP_BINARY: u8 = 0x02u8
+priv const WS_OP_CLOSE: u8 = 0x08u8
+priv const WS_OP_PING: u8 = 0x09u8
+priv const WS_OP_PONG: u8 = 0x0Au8
+
+/// Computes the `Sec-WebSocket-Accept` value for a client handshake key
+/// (`base64(SHA-1(key + RFC 6455 GUID))`).
+pub fn ws_accept_key(client_key: str) -> str {
+    let material = client_key.clone()
+    material.push(WS_GUID)
+    let digest = std.crypto.sha1(std.bytes.of_str(material).view_of())
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// One fully-assembled WebSocket event decoded from the client byte stream.
+@derive(std.Eq, std.Show)
+pub enum WsEvent {
+    /// Complete text message (fragmentation assembled); payload is valid UTF-8.
+    Text(str),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close { code: u16, reason: str },
+    NeedMore,
+    ProtocolError(str),
+    TooLarge,
+}
+
+/// Streaming RFC 6455 frame decoder holding open-fragmentation state across calls.
+pub struct WsDecoder {
+    priv frag_op: u8,
+    priv frag: std.bytes.Bytes,
+}
+
+pub fn WsDecoder.new() -> WsDecoder {
+    WsDecoder { frag_op: 0u8, frag: std.bytes.Bytes.new() }
+}
+
+@derive(Copy)
+priv struct WsFrameHead {
+    fin: bool,
+    opcode: u8,
+    masked: bool,
+    payload_len: u64,
+    header_len: u64,
+}
+
+priv fn ws_parse_header(v: [u8]) -> Option<WsFrameHead> {
+    if v.len() < 2u64 { return .None }
+    let b0 = v[0u64]
+    let b1 = v[1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let ext: u64 = 0u64
+    let payload_len: u64 = len7
+    if len7 == 126u64 {
+        if v.len() < 4u64 { return .None }
+        payload_len = (v[2u64].to_u64() << 8) | v[3u64].to_u64()
+        ext = 2u64
+    } else if len7 == 127u64 {
+        if v.len() < 10u64 { return .None }
+        payload_len = 0u64
+        let i: u64 = 2u64
+        while i < 10u64 {
+            payload_len = (payload_len << 8) | v[i].to_u64()
+            i += 1u64
+        }
+        ext = 8u64
+    }
+    let header_len = 2u64 + ext + (if masked { 4u64 } else { 0u64 })
+    .Some(WsFrameHead { fin, opcode, masked, payload_len, header_len })
+}
+
+/// Decodes one complete WebSocket event from `buf`, consuming the bytes it used.
+/// Returns `.NeedMore` when `buf` holds an incomplete frame or message.
+pub fn WsDecoder.decode(mut d: WsDecoder, mut buf: std.bytes.Bytes) -> WsEvent {
+    loop {
+        let .Some(h) = ws_parse_header(buf.view_of()) else { return .NeedMore }
+        if (buf.view_of()[0u64] & 0x70u8) != 0u8 {
+            return .ProtocolError("reserved RSV bits set (no extensions negotiated)")
+        }
+        if h.payload_len > MAX_IPC_FRAME_BYTES {
+            return .TooLarge
+        }
+        let is_control = (h.opcode & 0x08u8) != 0u8
+        if is_control && (!h.fin || h.payload_len > WS_MAX_CONTROL_PAYLOAD) {
+            return .ProtocolError("invalid control frame")
+        }
+        if buf.len() < h.header_len + h.payload_len {
+            return .NeedMore
+        }
+        if !h.masked {
+            return .ProtocolError("client frames must be masked")
+        }
+        let v = buf.view_of()
+        let m0 = v[h.header_len - 4u64]
+        let m1 = v[h.header_len - 3u64]
+        let m2 = v[h.header_len - 2u64]
+        let m3 = v[h.header_len - 1u64]
+        let body = std.bytes.Bytes.with_capacity(h.payload_len)
+        let i: u64 = 0u64
+        while i < h.payload_len {
+            let mask = match i % 4u64 {
+                0u64 => m0
+                1u64 => m1
+                2u64 => m2
+                _ => m3
+            }
+            body.push_byte(v[h.header_len + i] ^ mask)
+            i += 1u64
+        }
+        buf.consume(h.header_len + h.payload_len)
+
+        if is_control {
+            let payload = std.bytes.Bytes.into_vec(move body)
+            if h.opcode == WS_OP_PING {
+                return .Ping(payload)
+            }
+            if h.opcode == WS_OP_PONG {
+                return .Pong(payload)
+            }
+            let pv = payload.view_of()
+            let code: u16 = if pv.len() >= 2u64 {
+                ((pv[0u64].to_u64() << 8) | pv[1u64].to_u64()).to_u16()
+            } else {
+                1005u16
+            }
+            // RFC 6455 close reasons are advisory; replace invalid UTF-8 with U+FFFD
+            // instead of failing the close handshake over the reason text.
+            let reason = if pv.len() > 2u64 {
+                std.text.from_utf8_lossy(pv[2u64..pv.len()])
+            } else {
+                ""
+            }
+            return .Close { code, reason }
+        }
+
+        match h.opcode {
+            WS_OP_CONT => {
+                if d.frag_op == 0u8 {
+                    return .ProtocolError("continuation without initial fragment")
+                }
+                if d.frag.len() + body.len() > MAX_IPC_FRAME_BYTES {
+                    return .TooLarge
+                }
+                d.frag.push_bytes(body.view_of())
+                if !h.fin { continue }
+                d.frag_op = 0u8
+                let all = std.bytes.Bytes.into_vec(move d.frag)
+                d.frag = std.bytes.Bytes.new()
+                return ws_text_event(all)
+            }
+            WS_OP_TEXT => {
+                if d.frag_op != 0u8 {
+                    return .ProtocolError("new data frame during fragmented message")
+                }
+                let payload = std.bytes.Bytes.into_vec(move body)
+                if h.fin {
+                    return ws_text_event(payload)
+                }
+                d.frag_op = WS_OP_TEXT
+                d.frag.push_bytes(payload.view_of())
+                continue
+            }
+            WS_OP_BINARY => {
+                return .ProtocolError("binary frames are not supported (JSON text only)")
+            }
+            _ => {
+                return .ProtocolError("unknown opcode")
+            }
+        }
+    }
+}
+
+priv fn ws_text_event(payload: Vec<u8>) -> WsEvent {
+    let pv = payload.view_of()
+    let s = std.text.from_utf8_slice(pv) catch {
+        std.Malformed { .. } => return .ProtocolError("invalid UTF-8 in text message")
+    }
+    .Text(s)
+}
+
+priv fn ws_push_frame_header(mut out: std.bytes.Bytes, opcode: u8, len: u64) {
+    out.push_byte(0x80u8 | opcode)
+    if len <= 125u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65_535u64 {
+        out.push_byte(126u8)
+        out.push_byte((len >> 8).to_u8())
+        out.push_byte(len.to_u8())
+    } else {
+        out.push_byte(127u8)
+        let shift: u64 = 56u64
+        while true {
+            out.push_byte((len >> shift).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+    }
+}
+
+/// Appends one unmasked RFC 6455 TEXT frame carrying `msg`.
+pub fn ws_push_text(mut out: std.bytes.Bytes, msg: str) {
+    let bs = std.bytes.of_str(msg)
+    ws_push_frame_header(mut out, WS_OP_TEXT, bs.len())
+    out.push_bytes(bs.view_of())
+}
+
+/// Appends one unmasked CLOSE frame.
+pub fn ws_push_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let bs = std.bytes.of_str(reason)
+    let cap: u64 = bs.len()
+    if cap > 123u64 { cap = 123u64 }
+    ws_push_frame_header(mut out, WS_OP_CLOSE, 2u64 + cap)
+    out.push_byte((code.to_u64() >> 8).to_u8())
+    out.push_byte(code.to_u8())
+    out.push_bytes(bs.view_of()[0u64..cap])
+}
+
+/// Appends one unmasked PONG frame replying with up to 125 bytes of `payload`.
+pub fn ws_push_pong(mut out: std.bytes.Bytes, payload: Vec<u8>) {
+    let cap: u64 = payload.len()
+    if cap > WS_MAX_CONTROL_PAYLOAD { cap = WS_MAX_CONTROL_PAYLOAD }
+    ws_push_frame_header(mut out, WS_OP_PONG, cap)
+    out.push_bytes(payload.view_of()[0u64..cap])
+}
