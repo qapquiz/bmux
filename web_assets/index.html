@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bmux web</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { height: 100%; }
+  body { background: #0d121b; color: #e7effa; font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; margin: 24px; }
+  h1 { font-size: 15px; margin: 0 0 8px; color: #7aa2f7; }
+  p { margin: 0 0 8px; color: #8ea1bc; }
+  #log { white-space: pre-wrap; margin: 0; }
+</style>
+</head>
+<body>
+<h1>bmux web</h1>
+<p>WebSocket relay smoke test — the installable PWA shell arrives in Phase 1.2.</p>
+<p id="state">connecting…</p>
+<pre id="log"></pre>
+<script>
+  const log = document.getElementById('log')
+  const state = document.getElementById('state')
+  try {
+    const ws = new WebSocket('ws://' + location.host + '/ws')
+    ws.onopen = () => { state.textContent = 'websocket open'; ws.send('"Ping"') }
+    ws.onmessage = (e) => { log.textContent += e.data + '\n' }
+    ws.onclose = (e) => { state.textContent = 'websocket closed (code ' + e.code + ')' }
+    ws.onerror = () => { state.textContent = 'websocket error' }
+  } catch (err) {
+    state.textContent = 'error: ' + err
+  }
+</script>
+</body>
+</html>
