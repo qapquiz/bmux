@@ -6,7 +6,7 @@
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
-import { Sidebar, StatusBar, TriageOverlay, Toast } from './chrome.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -17,7 +17,7 @@ const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
 const PAD_X = 6         // terminal canvas inner padding, CSS px (keep in sync with .block canvas margins in app.css)
 const PAD_Y = 4
-let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
+let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persisted in bmux.web.prefs
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
 
@@ -34,6 +34,19 @@ function setText(id, text) {
 
 function show(el, on) {
   el.hidden = !on
+}
+
+// --- persisted UI prefs (single localStorage key, best-effort) ---
+const PREFS_KEY = 'bmux.web.prefs'
+let prefs = loadPrefs()
+
+function loadPrefs() {
+  try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {} } catch { return {} }
+}
+
+function savePrefs(patch) {
+  prefs = { ...prefs, ...patch }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch {}
 }
 
 // Numeric-aware semver compare ("0.1.9" < "0.1.15").
@@ -56,7 +69,7 @@ export function compareVersions(a, b) {
 export const BlockKind = Object.freeze({ Terminal: 'terminal' })
 
 export class BlockMeta {
-  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, active = false, status = null }) {
+  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, active = false, status = null, exitCode = null }) {
     this.id = id
     this.workspaceId = workspaceId
     this.title = title
@@ -65,6 +78,7 @@ export class BlockMeta {
     this.zoomed = zoomed
     this.active = active
     this.status = status
+    this.exitCode = exitCode
   }
 }
 
@@ -113,7 +127,7 @@ export class TerminalBlock {
     this.titleEl.textContent = `${m.title || `pane ${m.id}`}${zoomTag}${scrollTag}${m.subtitle ? ' — ' + m.subtitle : ''}`
     const st = m.status
     let badge = ''
-    if (!m.alive) badge = `exit ${st?.exitCode ?? '?'}`
+    if (!m.alive) badge = `exit ${m.exitCode ?? '?'}`
     else if (st && st.state === 'Blocked') badge = `◆ ${st.kind || st.state.toLowerCase()}`
     else if (st && st.state === 'Error') badge = '✕ err'
     else if (st && st.state === 'Done' && st.needs_attention) badge = '✓ done'
@@ -121,6 +135,7 @@ export class TerminalBlock {
     this.badgeEl.textContent = badge
     this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
     this.header.classList.toggle('active', m.active)
+    this.root.classList.toggle('active', m.active)
     this.header.classList.toggle('blocked', m.alive && st?.state === 'Blocked')
     this.header.classList.toggle('error', !m.alive || (st?.state === 'Error' && st.needs_attention))
   }
@@ -238,12 +253,13 @@ export class BlockHost {
         this.wireBlockMouse(block)
       }
       const m = block.meta
-      m.title = p.name || p.title || p.command || `pane ${p.id}`
-      m.subtitle = p.status && p.status.app ? p.status.app : ''
+      m.title = paneDisplayName(p)
+      m.subtitle = p.status && p.status.app && p.status.app !== m.title ? p.status.app : ''
       m.alive = p.alive
       m.zoomed = active != null && active.zoomed_pane === p.id
       m.active = sess.active_pane === p.id
       m.status = p.status
+      m.exitCode = p.exit_code
       m.scrollOffset = f0.panes.find((pf) => pf.pane_id === p.id)?.scroll_offset ?? 0
     }
 
@@ -677,10 +693,6 @@ export class BlockHost {
       },
     })
   }
-
-  versionText() {
-    return this.client ? this.client.session.version : '?'
-  }
 }
 
 function canvasCapture(block, e) {
@@ -715,6 +727,8 @@ export class WebMuxClient {
     this.frameRaf = 0
     this.detaching = false
     this.statusTimer = 0
+    this.countdownTimer = 0
+    this.hasEverAttached = false
     this.onFlash = null
     this.onYanked = null
   }
@@ -727,6 +741,7 @@ export class WebMuxClient {
 
   connect() {
     clearTimeout(this.reconnectTimer)
+    this.stopCountdown()
     this.setState('connecting')
     const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
     this.ws = ws
@@ -782,7 +797,7 @@ export class WebMuxClient {
     chip.hidden = false
     // Enter streaming mode; mutations below intentionally do not await acks.
     this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true } })
-    this.send({ SetColorScheme: { light: !systemPrefersDark() } })
+    this.send({ SetColorScheme: { light: activePalette().isLight } })
     this.setState('attached')
   }
 
@@ -826,7 +841,25 @@ export class WebMuxClient {
       : RECONNECT_MAX_MS
     this.backoffIdx++
     this.reconnectTimer = setTimeout(() => this.connect(), delay)
-    this.flash(`reconnecting in ${delay / 1000}s…`)
+    this.startCountdown(Math.round(delay / 1000))
+  }
+
+  startCountdown(secs) {
+    this.stopCountdown()
+    let left = secs
+    const tick = () => {
+      this.flash(`reconnecting in ${left}s…`)
+      if (left > 0) {
+        left--
+        this.countdownTimer = setTimeout(tick, 1000)
+      }
+    }
+    tick()
+  }
+
+  stopCountdown() {
+    clearTimeout(this.countdownTimer)
+    this.countdownTimer = 0
   }
 
   detach() {
@@ -868,13 +901,27 @@ export class WebMuxClient {
     const card = $('conn-card')
     const blocks = $('blocks')
     if (state === 'attached') {
+      this.hasEverAttached = true
       show(card, false)
       show(blocks, true)
       this.flash('')
       return
     }
+    // A reconnect attempt keeps the disconnected card (with its reason) on
+    // screen — only the very first connect shows "Connecting…".
+    if (state === 'connecting' && this.hasEverAttached) return
     show(card, true)
     show(blocks, false)
+    // Drop stale live-state chrome: the session survives, but nothing on
+    // screen should pretend it is still streaming (the card says so).
+    sidebar.el.textContent = ''
+    sidebar.sig = ''
+    statusBar.counts.textContent = ''
+    statusBar.sessionChip.textContent = ''
+    statusBar.sig = ''
+    host.lastFrame = null
+    document.title = 'bmux'
+    try { navigator.clearAppBadge?.() } catch {}
     setText('conn-title', state === 'connecting' ? 'Connecting…' : reasonText || 'Disconnected')
     setText('conn-sub', state === 'connecting'
       ? 'Reaching the bmux daemon over its Unix socket.'
@@ -915,6 +962,19 @@ setInterval(() => {
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
   statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
+  updateAttentionChrome(f0.session)
+}
+
+// Tab title + taskbar badge: surface attention when the window is hidden.
+function updateAttentionChrome(session) {
+  const c = attentionCounts(session)
+  const n = c.blocked + c.error
+  const prefix = c.blocked ? `◆ ${c.blocked} ` : c.error ? `✕ ${c.error} ` : ''
+  document.title = `${prefix}bmux — ${session.session_name || ''}`
+  try {
+    if (n > 0) navigator.setAppBadge?.(n)
+    else navigator.clearAppBadge?.()
+  } catch {}
 }
 
 client.onFlash = (text) => {
@@ -930,11 +990,11 @@ client.onYanked = async (yanked) => {
   if (ok) client.flash(`copied ${yanked.text.length} chars`)
 }
 
-// Live OS appearance sync (theme = "auto" behavior).
+// Live OS appearance sync (theme = "system" behavior; a pinned pref wins).
 const darkMq = matchMedia('(prefers-color-scheme: dark)')
-let themePinned = false
+const themePinned = () => prefs.theme != null && prefs.theme !== 'system'
 darkMq.addEventListener('change', () => {
-  if (themePinned) return
+  if (themePinned()) return
   applyTheme(darkMq.matches ? 'dark' : 'light')
   client.send({ SetColorScheme: { light: !darkMq.matches } })
   host.paletteEpoch++
@@ -972,6 +1032,7 @@ const actions = {
   toggleSidebar: () => {
     const visible = sidebar.toggle()
     if (!visible) host.clearSelection()
+    savePrefs({ sidebarVisible: visible })
     client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
   },
   nextAttention: () => client.send('"FocusNextAttention"'),
@@ -1005,20 +1066,21 @@ const actions = {
     fontSizeCss = delta === 0 ? 13 : Math.min(32, Math.max(6, fontSizeCss + delta))
     host.measureCells()
     host.scheduleLayout()
+    savePrefs({ fontSize: fontSizeCss })
     client.flash(`font ${fontSizeCss}px`)
   },
   cycleTheme: () => {
     const idx = THEME_NAMES.indexOf(currentTheme())
     const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
     applyTheme(next)
-    themePinned = true
+    savePrefs({ theme: next })
     client.send({ SetColorScheme: { light: activePalette().isLight } })
     host.paletteEpoch++
     host.scheduleLayout()
     client.flash(`theme: ${next}`)
   },
   resetTheme: () => {
-    themePinned = false
+    savePrefs({ theme: 'system' })
     applyTheme(darkMq.matches ? 'dark' : 'light')
     client.send({ SetColorScheme: { light: !darkMq.matches } })
     host.paletteEpoch++
@@ -1086,7 +1148,9 @@ addEventListener('keydown', (e) => {
   const routed = router.keydown(e)
   if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
   if (routed !== 'ignored') e.preventDefault()
-  statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
+  if (client.state === 'attached') {
+    statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
+  }
 })
 addEventListener('keyup', (e) => {
   if (composing || !host.activeKittyEvents()) return
@@ -1101,7 +1165,8 @@ $('sidebar-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   actions.toggleSidebar()
 })
-$('status-counts').addEventListener('click', () => actions.triage())
+actAsButton($('status-counts'), () => actions.triage())
+$('conn-cmd').addEventListener('click', () => toast.deliver('bmux web'))
 $('fullscreen-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   toggleFullscreen()
@@ -1109,6 +1174,31 @@ $('fullscreen-btn').addEventListener('click', (e) => {
 $('reconnect-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   client.connect()
+})
+
+// Sidebar width drag: same pointer-capture pattern as pane dividers.
+const sbResizer = $('sb-resizer')
+let sbDrag = null
+sbResizer.addEventListener('pointerdown', (e) => {
+  e.preventDefault()
+  try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+  sbDrag = { pointerId: e.pointerId, startX: e.clientX, startW: sidebar.el.offsetWidth }
+  sbResizer.classList.add('dragging')
+})
+addEventListener('pointermove', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  const w = Math.max(160, Math.min(480, sbDrag.startW + e.clientX - sbDrag.startX))
+  sidebar.el.style.width = `${w}px`
+})
+addEventListener('pointerup', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  sbResizer.classList.remove('dragging')
+  savePrefs({ sidebarWidth: sidebar.el.offsetWidth })
+  sbDrag = null
+})
+addEventListener('pointercancel', () => {
+  sbResizer.classList.remove('dragging')
+  sbDrag = null
 })
 
 // Test/automation handle.
@@ -1121,5 +1211,13 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 }
 
+// Restore persisted prefs before the first connect.
+if (Number.isFinite(prefs.fontSize) && prefs.fontSize >= 6 && prefs.fontSize <= 32) fontSizeCss = prefs.fontSize
+if (Number.isFinite(prefs.sidebarWidth)) {
+  sidebar.el.style.width = `${Math.max(160, Math.min(480, Math.round(prefs.sidebarWidth)))}px`
+}
+if (prefs.sidebarVisible === false) sidebar.el.hidden = true
+
 client.start()
+if (themePinned()) applyTheme(prefs.theme) // start() applies the system theme first
 ime.focus()

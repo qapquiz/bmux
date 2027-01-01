@@ -18,18 +18,19 @@
   <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
   <div id="session-chip" class="chip" hidden></div>
   <div class="spacer"></div>
-  <button id="sidebar-btn" class="tb-btn" title="Toggle sidebar (Alt+b)">▤</button>
-  <button id="fullscreen-btn" class="tb-btn" title="Toggle fullscreen (F11)">⛶</button>
+  <button id="sidebar-btn" class="tb-btn" aria-label="Toggle sidebar" title="Toggle sidebar (Alt+b)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="2" width="5" height="10" rx="1" fill="currentColor"/><path d="M8.5 2v10M11.5 2v10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+  <button id="fullscreen-btn" class="tb-btn" aria-label="Toggle fullscreen" title="Toggle fullscreen (F11)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 1H1v3M10 1h3v3M13 10v3h-3M1 10v3h3"/></svg></button>
   <span id="state-pill" class="pill connecting">connecting</span>
 </header>
 <main id="stage">
   <aside id="sidebar"></aside>
+  <div id="sb-resizer" aria-hidden="true"></div>
   <section id="main">
     <div id="blocks" hidden></div>
     <section id="conn-card">
       <h1 id="conn-title">Connecting…</h1>
       <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
-      <pre id="conn-hint" hidden>Start the server with:  bmux web</pre>
+      <pre id="conn-hint" hidden>Start the server with: <code id="conn-cmd" title="Click to copy">bmux web</code></pre>
       <button id="reconnect-btn" hidden>Reconnect</button>
     </section>
   </section>
@@ -40,8 +41,7 @@
   <span id="status-counts" class="sb-counts" title="Open attention triage (Ctrl+b A)"></span>
   <span id="status-flash"></span>
   <span class="spacer"></span>
-  <span id="status-hints">^b % split · z zoom · d detach</span>
-  <span id="status-right"></span>
+  <span id="status-hints">Ctrl+b % split · Ctrl+b z zoom · Ctrl+b d detach</span>
 </footer>
 <div id="triage" hidden></div>
 <div id="toast" hidden></div>

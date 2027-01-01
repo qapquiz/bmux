@@ -105,6 +105,21 @@ function trunc(s, max) {
   return [...t].length > max ? [...t].slice(0, max - 1).join('') + '…' : t
 }
 
+// Row that acts as a button: keyboard-reachable, Enter/Space activate.
+export function actAsButton(row, onClick) {
+  row.tabIndex = 0
+  row.setAttribute('role', 'button')
+  row.addEventListener('click', onClick)
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    // Stop here: the window keydown handler would otherwise also forward
+    // this key to the active pane's PTY (Enter would run a shell command).
+    e.preventDefault()
+    e.stopPropagation()
+    onClick()
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
@@ -140,13 +155,6 @@ export class Sidebar {
       const row = el('div', 'sb-ws' + (isWsActive ? ' active' : ''))
       row.dataset.ws = w.id
       const chevron = el('span', 'sb-chevron', isCollapsed ? '▸' : '▾')
-      chevron.addEventListener('pointerdown', (e) => {
-        e.stopPropagation()
-        if (isCollapsed) this.collapsed.delete(w.id)
-        else this.collapsed.add(w.id)
-        this.sig = ''
-        this.render(session, tick)
-      })
       row.append(chevron)
       row.append(el('span', 'sb-ws-index', `${wi + 1}`))
       row.append(el('span', 'sb-ws-name', w.name))
@@ -155,7 +163,16 @@ export class Sidebar {
       }
       if (w.zoomed_pane != null) row.append(el('span', 'sb-zoom', 'Z'))
       row.append(el('span', 'sb-count', `${w.pane_ids.length}p`))
-      row.addEventListener('click', () => this.onWorkspace && this.onWorkspace(w.id))
+      // Clicking the active workspace toggles collapse; an inactive one is
+      // focused first (the chevron is a visual indicator only).
+      actAsButton(row, () => {
+        if (isWsActive) {
+          if (isCollapsed) this.collapsed.delete(w.id)
+          else this.collapsed.add(w.id)
+          this.sig = ''
+          this.render(session, tick)
+        } else if (this.onWorkspace) this.onWorkspace(w.id)
+      })
       this.el.append(row)
 
       if (isCollapsed) return
@@ -198,7 +215,7 @@ export class Sidebar {
     }
     if (msgRow.childNodes.length) card.append(msgRow)
 
-    card.addEventListener('click', () => this.onPane && this.onPane(p.id))
+    actAsButton(card, () => this.onPane && this.onPane(p.id))
     return card
   }
 }

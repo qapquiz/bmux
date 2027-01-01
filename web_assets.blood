@@ -24,18 +24,19 @@ pub const WEB_INDEX_HTML: str = r##"<!doctype html>
   <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
   <div id="session-chip" class="chip" hidden></div>
   <div class="spacer"></div>
-  <button id="sidebar-btn" class="tb-btn" title="Toggle sidebar (Alt+b)">▤</button>
-  <button id="fullscreen-btn" class="tb-btn" title="Toggle fullscreen (F11)">⛶</button>
+  <button id="sidebar-btn" class="tb-btn" aria-label="Toggle sidebar" title="Toggle sidebar (Alt+b)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="2" width="5" height="10" rx="1" fill="currentColor"/><path d="M8.5 2v10M11.5 2v10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+  <button id="fullscreen-btn" class="tb-btn" aria-label="Toggle fullscreen" title="Toggle fullscreen (F11)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 1H1v3M10 1h3v3M13 10v3h-3M1 10v3h3"/></svg></button>
   <span id="state-pill" class="pill connecting">connecting</span>
 </header>
 <main id="stage">
   <aside id="sidebar"></aside>
+  <div id="sb-resizer" aria-hidden="true"></div>
   <section id="main">
     <div id="blocks" hidden></div>
     <section id="conn-card">
       <h1 id="conn-title">Connecting…</h1>
       <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
-      <pre id="conn-hint" hidden>Start the server with:  bmux web</pre>
+      <pre id="conn-hint" hidden>Start the server with: <code id="conn-cmd" title="Click to copy">bmux web</code></pre>
       <button id="reconnect-btn" hidden>Reconnect</button>
     </section>
   </section>
@@ -46,8 +47,7 @@ pub const WEB_INDEX_HTML: str = r##"<!doctype html>
   <span id="status-counts" class="sb-counts" title="Open attention triage (Ctrl+b A)"></span>
   <span id="status-flash"></span>
   <span class="spacer"></span>
-  <span id="status-hints">^b % split · z zoom · d detach</span>
-  <span id="status-right"></span>
+  <span id="status-hints">Ctrl+b % split · Ctrl+b z zoom · Ctrl+b d detach</span>
 </footer>
 <div id="triage" hidden></div>
 <div id="toast" hidden></div>
@@ -213,33 +213,41 @@ body {
   user-select: none; overflow-y: auto; overflow-x: hidden;
 }
 #main { flex: 1; position: relative; background: var(--term-bg); overflow: hidden; }
+#sb-resizer {
+  flex: none; width: 5px; margin: 0 -2px;
+  cursor: ew-resize; position: relative; z-index: 6; touch-action: none;
+}
+#sb-resizer.dragging { background: color-mix(in srgb, var(--accent) 60%, transparent); }
+#sidebar[hidden] + #sb-resizer, #sidebar:empty + #sb-resizer { display: none; }
 
 /* Sidebar */
 .sb-ws {
   flex: none; display: flex; align-items: center; gap: 5px;
   padding: 6px 10px 4px; color: var(--dim); cursor: pointer;
 }
+.sb-ws:hover, .sb-pane:hover, #status-counts:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
 .sb-ws.active { background: var(--panel-hi); color: var(--fg); }
 .sb-ws.active .sb-ws-name { color: var(--fg); font-weight: 700; }
 .sb-ws-index { color: var(--idle); }
-.sb-ws-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sb-chevron { color: var(--accent); cursor: pointer; padding: 0 2px; }
+.sb-ws-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-chevron { color: var(--accent); padding: 0 2px; }
 .sb-dot { font-size: 10px; }
 .sb-dot.blocked { color: var(--blocked); }
 .sb-dot.error { color: var(--error); }
 .sb-zoom { color: var(--accent); font-weight: 700; }
+.sb-count, .sb-badge { font-variant-numeric: tabular-nums; }
 .sb-count { color: var(--dim); font-size: 10px; }
 .sb-pane { padding: 4px 10px 4px 12px; cursor: pointer; }
 .sb-pane.active { background: var(--panel-active); }
 .sb-pane.blocked { background: var(--blocked-bg); }
 .sb-pane.error { background: var(--error-bg); }
-.sb-pane-title { display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; }
+.sb-pane-title { display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; }
 .sb-pane-bar { color: var(--idle); }
 .sb-pane.active .sb-pane-bar { color: var(--accent); }
 .sb-pane.blocked .sb-pane-bar { color: var(--blocked); }
 .sb-pane.error .sb-pane-bar { color: var(--error); }
-.sb-pane-id { color: var(--idle); font-size: 10px; }
-.sb-pane-name { flex: 1; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+.sb-pane-id { color: var(--idle); font-size: 10px; min-width: 2.2em; font-variant-numeric: tabular-nums; }
+.sb-pane-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
 .sb-pane.active .sb-pane-name, .sb-pane.blocked .sb-pane-name { color: var(--fg); }
 .sb-badge { font-size: 10px; margin-left: auto; }
 .st-working { color: var(--working); }
@@ -269,6 +277,11 @@ body {
   font: 13px ui-monospace, Menlo, monospace; cursor: pointer;
 }
 .tb-btn:hover { background: var(--panel-hi); color: var(--fg); }
+.tb-btn svg { display: block; }
+.tb-btn:focus-visible, #reconnect-btn:focus-visible, #status-counts:focus-visible,
+.sb-ws:focus-visible, .sb-pane:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
 #conn-card {
   position: absolute; inset: 0; margin: auto;
   width: fit-content; height: fit-content;
@@ -284,6 +297,10 @@ body {
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
   color: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace;
   user-select: text;
+}
+#conn-hint code {
+  background: var(--panel-hi); padding: 1px 6px; border-radius: 4px;
+  cursor: pointer; user-select: none;
 }
 #reconnect-btn {
   -webkit-app-region: no-drag; app-region: no-drag;
@@ -303,6 +320,7 @@ body {
   display: flex; flex-direction: column;
   background: var(--term-bg);
 }
+.block.active { outline: 1px solid var(--accent); outline-offset: -1px; }
 .block-header {
   flex: none; height: 22px;
   display: flex; align-items: center; gap: 6px; padding: 0 8px;
@@ -315,7 +333,8 @@ body {
 .block-header.error { background: var(--error-bg); color: var(--pane-hdr-fg); }
 .dot { color: var(--idle); }
 .dot.active { color: var(--accent); }
-.block-header .title { overflow: hidden; text-overflow: ellipsis; }
+.block-header .title { overflow: hidden; text-overflow: ellipsis; color: var(--pane-hdr-dim); }
+.block-header.active .title, .block-header.blocked .title, .block-header.error .title { color: var(--pane-hdr-fg); }
 .badge { margin-left: auto; color: var(--idle); }
 .badge.st-working { color: var(--working); }
 .badge.st-blocked { color: var(--blocked); }
@@ -357,6 +376,7 @@ body {
 .sb-counts.working { color: var(--working); }
 #status-flash { color: var(--flash); overflow: hidden; text-overflow: ellipsis; }
 #status-hints { color: var(--dim); }
+@media (max-width: 720px) { #status-hints { display: none; } }
 
 /* Triage overlay */
 #triage {
@@ -895,6 +915,21 @@ function trunc(s, max) {
   return [...t].length > max ? [...t].slice(0, max - 1).join('') + '…' : t
 }
 
+// Row that acts as a button: keyboard-reachable, Enter/Space activate.
+export function actAsButton(row, onClick) {
+  row.tabIndex = 0
+  row.setAttribute('role', 'button')
+  row.addEventListener('click', onClick)
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    // Stop here: the window keydown handler would otherwise also forward
+    // this key to the active pane's PTY (Enter would run a shell command).
+    e.preventDefault()
+    e.stopPropagation()
+    onClick()
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
@@ -930,13 +965,6 @@ export class Sidebar {
       const row = el('div', 'sb-ws' + (isWsActive ? ' active' : ''))
       row.dataset.ws = w.id
       const chevron = el('span', 'sb-chevron', isCollapsed ? '▸' : '▾')
-      chevron.addEventListener('pointerdown', (e) => {
-        e.stopPropagation()
-        if (isCollapsed) this.collapsed.delete(w.id)
-        else this.collapsed.add(w.id)
-        this.sig = ''
-        this.render(session, tick)
-      })
       row.append(chevron)
       row.append(el('span', 'sb-ws-index', `${wi + 1}`))
       row.append(el('span', 'sb-ws-name', w.name))
@@ -945,7 +973,16 @@ export class Sidebar {
       }
       if (w.zoomed_pane != null) row.append(el('span', 'sb-zoom', 'Z'))
       row.append(el('span', 'sb-count', `${w.pane_ids.length}p`))
-      row.addEventListener('click', () => this.onWorkspace && this.onWorkspace(w.id))
+      // Clicking the active workspace toggles collapse; an inactive one is
+      // focused first (the chevron is a visual indicator only).
+      actAsButton(row, () => {
+        if (isWsActive) {
+          if (isCollapsed) this.collapsed.delete(w.id)
+          else this.collapsed.add(w.id)
+          this.sig = ''
+          this.render(session, tick)
+        } else if (this.onWorkspace) this.onWorkspace(w.id)
+      })
       this.el.append(row)
 
       if (isCollapsed) return
@@ -988,7 +1025,7 @@ export class Sidebar {
     }
     if (msgRow.childNodes.length) card.append(msgRow)
 
-    card.addEventListener('click', () => this.onPane && this.onPane(p.id))
+    actAsButton(card, () => this.onPane && this.onPane(p.id))
     return card
   }
 }
@@ -1983,7 +2020,7 @@ pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, conn
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
-import { Sidebar, StatusBar, TriageOverlay, Toast } from './chrome.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -1994,7 +2031,7 @@ const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
 const PAD_X = 6         // terminal canvas inner padding, CSS px (keep in sync with .block canvas margins in app.css)
 const PAD_Y = 4
-let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
+let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persisted in bmux.web.prefs
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
 
@@ -2011,6 +2048,19 @@ function setText(id, text) {
 
 function show(el, on) {
   el.hidden = !on
+}
+
+// --- persisted UI prefs (single localStorage key, best-effort) ---
+const PREFS_KEY = 'bmux.web.prefs'
+let prefs = loadPrefs()
+
+function loadPrefs() {
+  try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {} } catch { return {} }
+}
+
+function savePrefs(patch) {
+  prefs = { ...prefs, ...patch }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch {}
 }
 
 // Numeric-aware semver compare ("0.1.9" < "0.1.15").
@@ -2033,7 +2083,7 @@ export function compareVersions(a, b) {
 export const BlockKind = Object.freeze({ Terminal: 'terminal' })
 
 export class BlockMeta {
-  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, active = false, status = null }) {
+  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, active = false, status = null, exitCode = null }) {
     this.id = id
     this.workspaceId = workspaceId
     this.title = title
@@ -2042,6 +2092,7 @@ export class BlockMeta {
     this.zoomed = zoomed
     this.active = active
     this.status = status
+    this.exitCode = exitCode
   }
 }
 
@@ -2090,7 +2141,7 @@ export class TerminalBlock {
     this.titleEl.textContent = `${m.title || `pane ${m.id}`}${zoomTag}${scrollTag}${m.subtitle ? ' — ' + m.subtitle : ''}`
     const st = m.status
     let badge = ''
-    if (!m.alive) badge = `exit ${st?.exitCode ?? '?'}`
+    if (!m.alive) badge = `exit ${m.exitCode ?? '?'}`
     else if (st && st.state === 'Blocked') badge = `◆ ${st.kind || st.state.toLowerCase()}`
     else if (st && st.state === 'Error') badge = '✕ err'
     else if (st && st.state === 'Done' && st.needs_attention) badge = '✓ done'
@@ -2098,6 +2149,7 @@ export class TerminalBlock {
     this.badgeEl.textContent = badge
     this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
     this.header.classList.toggle('active', m.active)
+    this.root.classList.toggle('active', m.active)
     this.header.classList.toggle('blocked', m.alive && st?.state === 'Blocked')
     this.header.classList.toggle('error', !m.alive || (st?.state === 'Error' && st.needs_attention))
   }
@@ -2215,12 +2267,13 @@ export class BlockHost {
         this.wireBlockMouse(block)
       }
       const m = block.meta
-      m.title = p.name || p.title || p.command || `pane ${p.id}`
-      m.subtitle = p.status && p.status.app ? p.status.app : ''
+      m.title = paneDisplayName(p)
+      m.subtitle = p.status && p.status.app && p.status.app !== m.title ? p.status.app : ''
       m.alive = p.alive
       m.zoomed = active != null && active.zoomed_pane === p.id
       m.active = sess.active_pane === p.id
       m.status = p.status
+      m.exitCode = p.exit_code
       m.scrollOffset = f0.panes.find((pf) => pf.pane_id === p.id)?.scroll_offset ?? 0
     }
 
@@ -2654,10 +2707,6 @@ export class BlockHost {
       },
     })
   }
-
-  versionText() {
-    return this.client ? this.client.session.version : '?'
-  }
 }
 
 function canvasCapture(block, e) {
@@ -2692,6 +2741,8 @@ export class WebMuxClient {
     this.frameRaf = 0
     this.detaching = false
     this.statusTimer = 0
+    this.countdownTimer = 0
+    this.hasEverAttached = false
     this.onFlash = null
     this.onYanked = null
   }
@@ -2704,6 +2755,7 @@ export class WebMuxClient {
 
   connect() {
     clearTimeout(this.reconnectTimer)
+    this.stopCountdown()
     this.setState('connecting')
     const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
     this.ws = ws
@@ -2759,7 +2811,7 @@ export class WebMuxClient {
     chip.hidden = false
     // Enter streaming mode; mutations below intentionally do not await acks.
     this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true } })
-    this.send({ SetColorScheme: { light: !systemPrefersDark() } })
+    this.send({ SetColorScheme: { light: activePalette().isLight } })
     this.setState('attached')
   }
 
@@ -2803,7 +2855,25 @@ export class WebMuxClient {
       : RECONNECT_MAX_MS
     this.backoffIdx++
     this.reconnectTimer = setTimeout(() => this.connect(), delay)
-    this.flash(`reconnecting in ${delay / 1000}s…`)
+    this.startCountdown(Math.round(delay / 1000))
+  }
+
+  startCountdown(secs) {
+    this.stopCountdown()
+    let left = secs
+    const tick = () => {
+      this.flash(`reconnecting in ${left}s…`)
+      if (left > 0) {
+        left--
+        this.countdownTimer = setTimeout(tick, 1000)
+      }
+    }
+    tick()
+  }
+
+  stopCountdown() {
+    clearTimeout(this.countdownTimer)
+    this.countdownTimer = 0
   }
 
   detach() {
@@ -2845,13 +2915,27 @@ export class WebMuxClient {
     const card = $('conn-card')
     const blocks = $('blocks')
     if (state === 'attached') {
+      this.hasEverAttached = true
       show(card, false)
       show(blocks, true)
       this.flash('')
       return
     }
+    // A reconnect attempt keeps the disconnected card (with its reason) on
+    // screen — only the very first connect shows "Connecting…".
+    if (state === 'connecting' && this.hasEverAttached) return
     show(card, true)
     show(blocks, false)
+    // Drop stale live-state chrome: the session survives, but nothing on
+    // screen should pretend it is still streaming (the card says so).
+    sidebar.el.textContent = ''
+    sidebar.sig = ''
+    statusBar.counts.textContent = ''
+    statusBar.sessionChip.textContent = ''
+    statusBar.sig = ''
+    host.lastFrame = null
+    document.title = 'bmux'
+    try { navigator.clearAppBadge?.() } catch {}
     setText('conn-title', state === 'connecting' ? 'Connecting…' : reasonText || 'Disconnected')
     setText('conn-sub', state === 'connecting'
       ? 'Reaching the bmux daemon over its Unix socket.'
@@ -2892,6 +2976,19 @@ setInterval(() => {
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
   statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
+  updateAttentionChrome(f0.session)
+}
+
+// Tab title + taskbar badge: surface attention when the window is hidden.
+function updateAttentionChrome(session) {
+  const c = attentionCounts(session)
+  const n = c.blocked + c.error
+  const prefix = c.blocked ? `◆ ${c.blocked} ` : c.error ? `✕ ${c.error} ` : ''
+  document.title = `${prefix}bmux — ${session.session_name || ''}`
+  try {
+    if (n > 0) navigator.setAppBadge?.(n)
+    else navigator.clearAppBadge?.()
+  } catch {}
 }
 
 client.onFlash = (text) => {
@@ -2907,11 +3004,11 @@ client.onYanked = async (yanked) => {
   if (ok) client.flash(`copied ${yanked.text.length} chars`)
 }
 
-// Live OS appearance sync (theme = "auto" behavior).
+// Live OS appearance sync (theme = "system" behavior; a pinned pref wins).
 const darkMq = matchMedia('(prefers-color-scheme: dark)')
-let themePinned = false
+const themePinned = () => prefs.theme != null && prefs.theme !== 'system'
 darkMq.addEventListener('change', () => {
-  if (themePinned) return
+  if (themePinned()) return
   applyTheme(darkMq.matches ? 'dark' : 'light')
   client.send({ SetColorScheme: { light: !darkMq.matches } })
   host.paletteEpoch++
@@ -2949,6 +3046,7 @@ const actions = {
   toggleSidebar: () => {
     const visible = sidebar.toggle()
     if (!visible) host.clearSelection()
+    savePrefs({ sidebarVisible: visible })
     client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
   },
   nextAttention: () => client.send('"FocusNextAttention"'),
@@ -2982,20 +3080,21 @@ const actions = {
     fontSizeCss = delta === 0 ? 13 : Math.min(32, Math.max(6, fontSizeCss + delta))
     host.measureCells()
     host.scheduleLayout()
+    savePrefs({ fontSize: fontSizeCss })
     client.flash(`font ${fontSizeCss}px`)
   },
   cycleTheme: () => {
     const idx = THEME_NAMES.indexOf(currentTheme())
     const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
     applyTheme(next)
-    themePinned = true
+    savePrefs({ theme: next })
     client.send({ SetColorScheme: { light: activePalette().isLight } })
     host.paletteEpoch++
     host.scheduleLayout()
     client.flash(`theme: ${next}`)
   },
   resetTheme: () => {
-    themePinned = false
+    savePrefs({ theme: 'system' })
     applyTheme(darkMq.matches ? 'dark' : 'light')
     client.send({ SetColorScheme: { light: !darkMq.matches } })
     host.paletteEpoch++
@@ -3063,7 +3162,9 @@ addEventListener('keydown', (e) => {
   const routed = router.keydown(e)
   if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
   if (routed !== 'ignored') e.preventDefault()
-  statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
+  if (client.state === 'attached') {
+    statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
+  }
 })
 addEventListener('keyup', (e) => {
   if (composing || !host.activeKittyEvents()) return
@@ -3078,7 +3179,8 @@ $('sidebar-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   actions.toggleSidebar()
 })
-$('status-counts').addEventListener('click', () => actions.triage())
+actAsButton($('status-counts'), () => actions.triage())
+$('conn-cmd').addEventListener('click', () => toast.deliver('bmux web'))
 $('fullscreen-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   toggleFullscreen()
@@ -3086,6 +3188,31 @@ $('fullscreen-btn').addEventListener('click', (e) => {
 $('reconnect-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   client.connect()
+})
+
+// Sidebar width drag: same pointer-capture pattern as pane dividers.
+const sbResizer = $('sb-resizer')
+let sbDrag = null
+sbResizer.addEventListener('pointerdown', (e) => {
+  e.preventDefault()
+  try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+  sbDrag = { pointerId: e.pointerId, startX: e.clientX, startW: sidebar.el.offsetWidth }
+  sbResizer.classList.add('dragging')
+})
+addEventListener('pointermove', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  const w = Math.max(160, Math.min(480, sbDrag.startW + e.clientX - sbDrag.startX))
+  sidebar.el.style.width = `${w}px`
+})
+addEventListener('pointerup', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  sbResizer.classList.remove('dragging')
+  savePrefs({ sidebarWidth: sidebar.el.offsetWidth })
+  sbDrag = null
+})
+addEventListener('pointercancel', () => {
+  sbResizer.classList.remove('dragging')
+  sbDrag = null
 })
 
 // Test/automation handle.
@@ -3098,7 +3225,15 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 }
 
+// Restore persisted prefs before the first connect.
+if (Number.isFinite(prefs.fontSize) && prefs.fontSize >= 6 && prefs.fontSize <= 32) fontSizeCss = prefs.fontSize
+if (Number.isFinite(prefs.sidebarWidth)) {
+  sidebar.el.style.width = `${Math.max(160, Math.min(480, Math.round(prefs.sidebarWidth)))}px`
+}
+if (prefs.sidebarVisible === false) sidebar.el.hidden = true
+
 client.start()
+if (themePinned()) applyTheme(prefs.theme) // start() applies the system theme first
 ime.focus()
 "##
 
