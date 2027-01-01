@@ -379,13 +379,27 @@ pub fn web_content_type(path: str) -> str {
     "application/octet-stream"
 }
 
-/// Embedded PWA asset lookup (`/` aliases `index.html`).
-pub fn web_asset_body(path: str) -> Option<str> {
-    if path == "/" || path == "/index.html" { return .Some(WEB_INDEX_HTML) }
-    if path == "/manifest.webmanifest" { return .Some(WEB_MANIFEST_JSON) }
-    if path == "/sw.js" { return .Some(WEB_SW_JS) }
-    if path == "/icon.svg" { return .Some(WEB_ICON_SVG) }
+/// Embedded PWA asset lookup (`/` aliases `index.html`). PNG icons are stored
+/// base64-encoded and decoded per request.
+pub fn web_asset_bytes(path: str) -> Option<std.bytes.Bytes> {
+    if path == "/icon-192.png" || path == "/icon-512.png" {
+        let b64 = if path == "/icon-192.png" { WEB_ICON_192_PNG_B64 } else { WEB_ICON_512_PNG_B64 }
+        let png = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(std.bytes.Bytes.from_vec(move png))
+    }
+    if path == "/" || path == "/index.html" { return web_text_asset(WEB_INDEX_HTML) }
+    if path == "/manifest.webmanifest" { return web_text_asset(WEB_MANIFEST_JSON) }
+    if path == "/sw.js" { return web_text_asset(WEB_SW_JS) }
+    if path == "/icon.svg" { return web_text_asset(WEB_ICON_SVG) }
     .None
+}
+
+priv fn web_text_asset(text: str) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    .Some(out)
 }
 
 /// Resolves the daemon socket directory holding `<session>.sock` files.
@@ -455,12 +469,12 @@ pub fn http_error_bytes(status: str, msg: str) -> std.bytes.Bytes {
 }
 
 /// Builds a static asset response with `Cache-Control: no-cache` + `nosniff`.
-pub fn http_asset_bytes(status: str, path: str, body: str) -> std.bytes.Bytes {
+pub fn http_asset_bytes(status: str, path: str, body: std.bytes.Bytes) -> std.bytes.Bytes {
     let ctype = web_content_type(path)
     let extra = "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
     let out = std.bytes.Bytes.new()
     out.push_str(http_head(status, ctype, body.len(), extra))
-    out.push_str(body)
+    out.push_bytes(body.view_of())
     out
 }
 
@@ -1060,13 +1074,15 @@ priv fn WebServer.route_request(mut ws: WebServer, ci: u64, req: HttpRequest) ne
 
     if path == "/api/sessions" {
         let resp = WebSessionsResponse { sessions: scan_bmux_sessions() }
-        ws.respond_bytes(ci, http_asset_bytes("200 OK", "/sessions.json", std.json.encode(resp)))
+        let body = std.bytes.Bytes.new()
+        body.push_str(std.json.encode(resp))
+        ws.respond_bytes(ci, http_asset_bytes("200 OK", "/sessions.json", body))
         return
     }
 
     if !ws.dev_dir.is_empty() && ws.try_dev_dir(ci, served_path) { return }
 
-    match web_asset_body(served_path) {
+    match web_asset_bytes(served_path) {
         .Some(body) => ws.respond_bytes(ci, http_asset_bytes("200 OK", served_path, body))
         .None => ws.respond_bytes(ci, http_error_bytes("404 Not Found", "no such bmux web asset"))
     }
@@ -1085,11 +1101,10 @@ priv fn WebServer.try_dev_dir(mut ws: WebServer, ci: u64, path: str) -> bool nee
         return true
     }
     let full = std.path.join(ws.dev_dir, path[1u64..path.len()].clone())
-    let body = std.sys.Fs.read_text(full) catch {
+    let body = std.sys.Fs.read(full) catch {
         std.sys.IoError { .. } => return false
-        std.Malformed { .. } => return false
     }
-    ws.respond_bytes(ci, http_asset_bytes("200 OK", path, body))
+    ws.respond_bytes(ci, http_asset_bytes("200 OK", path, std.bytes.Bytes.from_vec(move body)))
     true
 }
 

@@ -145,10 +145,14 @@ test "ws encode close and pong frames" {
 
 test "embedded assets match web_assets/ on disk" {
     provide { std.sys.Host } {
-        assert WEB_INDEX_HTML == std.sys.Fs.read_text("web_assets/index.html")?
-        assert WEB_MANIFEST_JSON == std.sys.Fs.read_text("web_assets/manifest.webmanifest")?
-        assert WEB_SW_JS == std.sys.Fs.read_text("web_assets/sw.js")?
-        assert WEB_ICON_SVG == std.sys.Fs.read_text("web_assets/icon.svg")?
+        assert (web_asset_bytes("/") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/index.html")?
+        assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/manifest.webmanifest")?
+        assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/sw.js")?
+        assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/icon.svg")?
+        let png_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+        assert png_192.view_of() == (std.sys.Fs.read("web_assets/icon-192.png")?).view_of()
+        let png_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
+        assert png_512.view_of() == (std.sys.Fs.read("web_assets/icon-512.png")?).view_of()
     }
 }
 
@@ -214,12 +218,20 @@ test "content types map to exact wire spec values" {
 }
 
 test "embedded asset lookup covers the PWA shell routes" {
-    assert (web_asset_body("/") ?? "").starts_with("<!doctype html>")
-    assert (web_asset_body("/index.html") ?? "") == (web_asset_body("/") ?? "")
-    assert (web_asset_body("/manifest.webmanifest") ?? "").contains("window-controls-overlay")
-    assert (web_asset_body("/sw.js") ?? "").contains("addEventListener")
-    assert (web_asset_body("/icon.svg") ?? "").starts_with("<svg")
-    assert web_asset_body("/nope.js") is .None
+    let index = web_asset_bytes("/") ?? std.bytes.Bytes.new()
+    assert index.to_str()?.starts_with("<!doctype html>")
+    assert (web_asset_bytes("/index.html") ?? std.bytes.Bytes.new()).view_of() == index.view_of()
+    assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()?.contains("window-controls-overlay")
+    assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()?.contains("addEventListener")
+    assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()?.starts_with("<svg")
+    let icon_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+    let icon_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
+    // PNG magic + exact embedded byte lengths of the generated icons.
+    assert icon_192.len() == 1375u64 && icon_512.len() == 4047u64
+    assert icon_192.view_of()[0u64] == 0x89u8 && icon_192.view_of()[1u64] == 0x50u8
+    assert icon_512.len() > icon_192.len()
+    assert web_asset_bytes("/nope.js") is .None
+    assert web_asset_bytes("/icon-256.png") is .None
 }
 
 test "http response builders produce exact framing" {
@@ -232,12 +244,18 @@ test "http response builders produce exact framing" {
     assert text.contains("Connection: close\r\n")
     assert text.ends_with("\r\n\r\nno such bmux web asset\n")
 
-    let asset = http_asset_bytes("200 OK", "/icon.svg", WEB_ICON_SVG)
+    let icon = web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()
+    let asset = http_asset_bytes("200 OK", "/icon.svg", icon)
     let atext = asset.to_str()?
     assert atext.contains("Content-Type: image/svg+xml\r\n")
     assert atext.contains("Cache-Control: no-cache\r\n")
     assert atext.contains("X-Content-Type-Options: nosniff\r\n")
-    assert atext.contains("Content-Length: ${WEB_ICON_SVG.len()}\r\n")
+    assert atext.contains("Content-Length: ${icon.len()}\r\n")
+
+    let png = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+    let presp = http_asset_bytes("200 OK", "/icon-192.png", png)
+    let hit = std.bytes.find(presp.view_of(), 0u64, presp.len(), std.bytes.of_str("Content-Type: image/png\r\n").view_of())
+    assert hit < presp.len()
 
     let hs = ws_handshake_bytes("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
     let htext = hs.to_str()?
