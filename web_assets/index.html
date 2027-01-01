@@ -18,11 +18,12 @@
   <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
   <div id="session-chip" class="chip" hidden></div>
   <div class="spacer"></div>
+  <button id="sidebar-btn" class="tb-btn" title="Toggle sidebar (Alt+b)">▤</button>
   <button id="fullscreen-btn" class="tb-btn" title="Toggle fullscreen (F11)">⛶</button>
   <span id="state-pill" class="pill connecting">connecting</span>
 </header>
 <main id="stage">
-  <aside id="sidebar" hidden></aside>
+  <aside id="sidebar"></aside>
   <section id="main">
     <div id="blocks" hidden></div>
     <section id="conn-card">
@@ -36,7 +37,7 @@
 <footer id="statusbar">
   <span id="mode-pill" class="pill">NORMAL</span>
   <span id="status-session" class="chip"></span>
-  <span id="status-counts" class="sb-counts"></span>
+  <span id="status-counts" class="sb-counts" title="Open attention triage (Ctrl+b A)"></span>
   <span id="status-flash"></span>
   <span class="spacer"></span>
   <span id="status-hints">^b % split · z zoom · d detach</span>

@@ -15,6 +15,8 @@ const PONG_TIMEOUT_MS = 5000
 
 const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
+const PAD_X = 6         // terminal canvas inner padding, CSS px (keep in sync with .block canvas margins in app.css)
+const PAD_Y = 4
 let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
@@ -118,7 +120,9 @@ export class TerminalBlock {
     else if (st && st.state === 'Working') badge = st.progress != null ? `⠋ ${st.progress}%` : '⠋ run'
     this.badgeEl.textContent = badge
     this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
-    this.header.classList.toggle('attention', !m.alive || !!(st && st.needs_attention))
+    this.header.classList.toggle('active', m.active)
+    this.header.classList.toggle('blocked', m.alive && st?.state === 'Blocked')
+    this.header.classList.toggle('error', !m.alive || (st?.state === 'Error' && st.needs_attention))
   }
 }
 
@@ -273,12 +277,17 @@ export class BlockHost {
         width: rect.width, height: Math.max(1, rect.height - HEADER_H),
       }
       block.layout(rect, content)
-      const devW = Math.max(1, Math.round(content.width * this.dpr))
-      const devH = Math.max(1, Math.round(content.height * this.dpr))
+      // Inner padding lives between .block edges and the canvas (see PAD_X/
+      // PAD_Y and the .block canvas margins in app.css); cellFromEvent reads
+      // the canvas rect, so the padding stays exact with no extra math.
+      const canvasW = Math.max(1, content.width - 2 * PAD_X)
+      const canvasH = Math.max(1, content.height - 2 * PAD_Y)
+      const devW = Math.max(1, Math.round(canvasW * this.dpr))
+      const devH = Math.max(1, Math.round(canvasH * this.dpr))
       if (block.canvas.width !== devW) block.canvas.width = devW
       if (block.canvas.height !== devH) block.canvas.height = devH
-      block.canvas.style.width = `${content.width}px`
-      block.canvas.style.height = `${content.height}px`
+      block.canvas.style.width = `${canvasW}px`
+      block.canvas.style.height = `${canvasH}px`
       block.cellDims = {
         cols: Math.max(1, Math.floor(devW / this.cellW)),
         rows: Math.max(1, Math.floor(devH / this.cellH)),
@@ -1088,6 +1097,11 @@ addEventListener('focus', () => {
   client.sendPaneFocus(true)
 })
 addEventListener('blur', () => client.sendPaneFocus(false))
+$('sidebar-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  actions.toggleSidebar()
+})
+$('status-counts').addEventListener('click', () => actions.triage())
 $('fullscreen-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   toggleFullscreen()

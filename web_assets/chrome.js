@@ -133,12 +133,6 @@ export class Sidebar {
     this.sig = sig
     this.el.textContent = ''
 
-    const header = el('div', 'sb-header')
-    header.append(el('span', 'sb-brand', 'bmux'))
-    const counts = `${session.panes.length}p`
-    header.append(el('span', 'sb-session', trunc(`${session.session_name} · ${counts}`, 18)))
-    this.el.append(header)
-
     session.workspaces.forEach((w, wi) => {
       const isWsActive = session.active_ws === w.id
       const isCollapsed = this.collapsed.has(w.id)
@@ -182,7 +176,7 @@ export class Sidebar {
     const hasParent = p.parent_pane_id != null &&
       session.panes.some((q) => q.id === p.parent_pane_id && q.workspace_id === p.workspace_id)
     title.append(el('span', 'sb-pane-bar', '▎'))
-    title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id} `))
+    title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id}`))
     if (session.workspaces.some((w) => w.zoomed_pane === p.id)) title.append(el('span', 'sb-zoom', 'Z'))
     title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
     const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))

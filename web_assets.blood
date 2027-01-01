@@ -24,11 +24,12 @@ pub const WEB_INDEX_HTML: str = r##"<!doctype html>
   <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
   <div id="session-chip" class="chip" hidden></div>
   <div class="spacer"></div>
+  <button id="sidebar-btn" class="tb-btn" title="Toggle sidebar (Alt+b)">▤</button>
   <button id="fullscreen-btn" class="tb-btn" title="Toggle fullscreen (F11)">⛶</button>
   <span id="state-pill" class="pill connecting">connecting</span>
 </header>
 <main id="stage">
-  <aside id="sidebar" hidden></aside>
+  <aside id="sidebar"></aside>
   <section id="main">
     <div id="blocks" hidden></div>
     <section id="conn-card">
@@ -42,7 +43,7 @@ pub const WEB_INDEX_HTML: str = r##"<!doctype html>
 <footer id="statusbar">
   <span id="mode-pill" class="pill">NORMAL</span>
   <span id="status-session" class="chip"></span>
-  <span id="status-counts" class="sb-counts"></span>
+  <span id="status-counts" class="sb-counts" title="Open attention triage (Ctrl+b A)"></span>
   <span id="status-flash"></span>
   <span class="spacer"></span>
   <span id="status-hints">^b % split · z zoom · d detach</span>
@@ -164,7 +165,7 @@ pub const WEB_APP_CSS: str = r##"/* bmux web PWA shell — Window Controls Overl
 
 * { box-sizing: border-box; }
 /* `hidden` must beat any explicit display property on toggled panels. */
-#sidebar[hidden], #triage[hidden], #toast[hidden], #blocks[hidden] { display: none !important; }
+#sidebar[hidden], #sidebar:empty, #triage[hidden], #toast[hidden], #blocks[hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
   margin: 0; overflow: hidden;
@@ -214,15 +215,9 @@ body {
 #main { flex: 1; position: relative; background: var(--term-bg); overflow: hidden; }
 
 /* Sidebar */
-.sb-header {
-  flex: none; display: flex; align-items: baseline; gap: 6px;
-  padding: 6px 10px; background: var(--panel-header); border-bottom: 1px solid var(--panel-sep);
-}
-.sb-brand { color: var(--fg); font-weight: 700; }
-.sb-session { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
 .sb-ws {
   flex: none; display: flex; align-items: center; gap: 5px;
-  padding: 4px 10px 2px; color: var(--dim); cursor: pointer;
+  padding: 6px 10px 4px; color: var(--dim); cursor: pointer;
 }
 .sb-ws.active { background: var(--panel-hi); color: var(--fg); }
 .sb-ws.active .sb-ws-name { color: var(--fg); font-weight: 700; }
@@ -234,11 +229,11 @@ body {
 .sb-dot.error { color: var(--error); }
 .sb-zoom { color: var(--accent); font-weight: 700; }
 .sb-count { color: var(--dim); font-size: 10px; }
-.sb-pane { padding: 2px 10px 2px 14px; cursor: pointer; }
+.sb-pane { padding: 4px 10px 4px 12px; cursor: pointer; }
 .sb-pane.active { background: var(--panel-active); }
 .sb-pane.blocked { background: var(--blocked-bg); }
 .sb-pane.error { background: var(--error-bg); }
-.sb-pane-title { display: flex; align-items: center; gap: 2px; white-space: nowrap; overflow: hidden; }
+.sb-pane-title { display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; }
 .sb-pane-bar { color: var(--idle); }
 .sb-pane.active .sb-pane-bar { color: var(--accent); }
 .sb-pane.blocked .sb-pane-bar { color: var(--blocked); }
@@ -311,11 +306,13 @@ body {
 .block-header {
   flex: none; height: 22px;
   display: flex; align-items: center; gap: 6px; padding: 0 8px;
-  background: var(--panel); color: var(--fg);
+  background: var(--pane-hdr); color: var(--pane-hdr-dim);
   font: 11px ui-monospace, Menlo, Consolas, monospace;
   white-space: nowrap; overflow: hidden;
 }
-.block-header.attention { background: color-mix(in srgb, var(--error) 22%, var(--panel)); }
+.block-header.active { background: var(--pane-hdr-active); color: var(--pane-hdr-fg); }
+.block-header.blocked { background: var(--blocked-bg); color: var(--pane-hdr-fg); }
+.block-header.error { background: var(--error-bg); color: var(--pane-hdr-fg); }
 .dot { color: var(--idle); }
 .dot.active { color: var(--accent); }
 .block-header .title { overflow: hidden; text-overflow: ellipsis; }
@@ -325,7 +322,11 @@ body {
 .badge.st-error { color: var(--error); }
 .badge.st-done { color: var(--done); }
 .badge.st-exit { color: var(--error); }
-.block canvas { display: block; }
+.block canvas {
+  display: block;
+  /* 4px 6px = PAD_Y PAD_X in app.js — keep in sync. */
+  margin: 4px 6px;
+}
 
 /* ---- Hidden IME textarea (composition host, anchored at the cursor) ---- */
 #ime {
@@ -350,7 +351,7 @@ body {
 }
 #mode-pill { color: var(--fg); background: var(--panel-hi); }
 #status-session { background: var(--status-chip); color: var(--status-hi); }
-.sb-counts { color: var(--status-fg); }
+.sb-counts { color: var(--status-fg); cursor: pointer; }
 .sb-counts.blocked { color: var(--blocked); font-weight: 700; }
 .sb-counts.error { color: var(--error); }
 .sb-counts.working { color: var(--working); }
@@ -922,12 +923,6 @@ export class Sidebar {
     this.sig = sig
     this.el.textContent = ''
 
-    const header = el('div', 'sb-header')
-    header.append(el('span', 'sb-brand', 'bmux'))
-    const counts = `${session.panes.length}p`
-    header.append(el('span', 'sb-session', trunc(`${session.session_name} · ${counts}`, 18)))
-    this.el.append(header)
-
     session.workspaces.forEach((w, wi) => {
       const isWsActive = session.active_ws === w.id
       const isCollapsed = this.collapsed.has(w.id)
@@ -971,7 +966,7 @@ export class Sidebar {
     const hasParent = p.parent_pane_id != null &&
       session.panes.some((q) => q.id === p.parent_pane_id && q.workspace_id === p.workspace_id)
     title.append(el('span', 'sb-pane-bar', '▎'))
-    title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id} `))
+    title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id}`))
     if (session.workspaces.some((w) => w.zoomed_pane === p.id)) title.append(el('span', 'sb-zoom', 'Z'))
     title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
     const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))
@@ -1997,6 +1992,8 @@ const PONG_TIMEOUT_MS = 5000
 
 const HEADER_H = 22     // must match .block-header height in app.css
 const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
+const PAD_X = 6         // terminal canvas inner padding, CSS px (keep in sync with .block canvas margins in app.css)
+const PAD_Y = 4
 let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persistence lands in P3.2
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
@@ -2100,7 +2097,9 @@ export class TerminalBlock {
     else if (st && st.state === 'Working') badge = st.progress != null ? `⠋ ${st.progress}%` : '⠋ run'
     this.badgeEl.textContent = badge
     this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
-    this.header.classList.toggle('attention', !m.alive || !!(st && st.needs_attention))
+    this.header.classList.toggle('active', m.active)
+    this.header.classList.toggle('blocked', m.alive && st?.state === 'Blocked')
+    this.header.classList.toggle('error', !m.alive || (st?.state === 'Error' && st.needs_attention))
   }
 }
 
@@ -2255,12 +2254,17 @@ export class BlockHost {
         width: rect.width, height: Math.max(1, rect.height - HEADER_H),
       }
       block.layout(rect, content)
-      const devW = Math.max(1, Math.round(content.width * this.dpr))
-      const devH = Math.max(1, Math.round(content.height * this.dpr))
+      // Inner padding lives between .block edges and the canvas (see PAD_X/
+      // PAD_Y and the .block canvas margins in app.css); cellFromEvent reads
+      // the canvas rect, so the padding stays exact with no extra math.
+      const canvasW = Math.max(1, content.width - 2 * PAD_X)
+      const canvasH = Math.max(1, content.height - 2 * PAD_Y)
+      const devW = Math.max(1, Math.round(canvasW * this.dpr))
+      const devH = Math.max(1, Math.round(canvasH * this.dpr))
       if (block.canvas.width !== devW) block.canvas.width = devW
       if (block.canvas.height !== devH) block.canvas.height = devH
-      block.canvas.style.width = `${content.width}px`
-      block.canvas.style.height = `${content.height}px`
+      block.canvas.style.width = `${canvasW}px`
+      block.canvas.style.height = `${canvasH}px`
       block.cellDims = {
         cols: Math.max(1, Math.floor(devW / this.cellW)),
         rows: Math.max(1, Math.floor(devH / this.cellH)),
@@ -3070,6 +3074,11 @@ addEventListener('focus', () => {
   client.sendPaneFocus(true)
 })
 addEventListener('blur', () => client.sendPaneFocus(false))
+$('sidebar-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  actions.toggleSidebar()
+})
+$('status-counts').addEventListener('click', () => actions.triage())
 $('fullscreen-btn').addEventListener('click', (e) => {
   e.currentTarget.blur()
   toggleFullscreen()
