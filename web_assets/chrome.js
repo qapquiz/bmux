@@ -23,7 +23,7 @@ export function paneDisplayName(p) {
 }
 
 // ◆ perm / ✕ err / ⠋ 68% / ✓ done / · idle (+ " +N" subrecords, + elapsed).
-export function compactBadge(status, tick) {
+function compactBadge(status, tick) {
   const s = status
   switch (s.state) {
     case 'Blocked': {
@@ -56,13 +56,12 @@ export function attentionCounts(session) {
   let blocked = 0
   let error = 0
   let working = 0
-  let allClear = true
   for (const p of session.panes) {
-    if (p.status.state === 'Blocked') { blocked++; allClear = false }
-    else if (p.status.state === 'Error' && p.status.needs_attention) { error++; allClear = false }
+    if (p.status.state === 'Blocked') blocked++
+    else if (p.status.state === 'Error' && p.status.needs_attention) error++
     else if (p.status.state === 'Working') working++
   }
-  return { blocked, error, working, allClear }
+  return { blocked, error, working }
 }
 
 // Pane ids needing attention, by tier: Blocked > unacked Error > unacked Done
@@ -117,7 +116,6 @@ export class Sidebar {
     this.onPane = onPane
     this.collapsed = new Set() // ws ids collapsed locally
     this.sig = ''
-    this.session = null
   }
 
   toggle() {
@@ -130,7 +128,6 @@ export class Sidebar {
   }
 
   render(session, tick) {
-    this.session = session
     const sig = JSON.stringify([session, [...this.collapsed], Math.floor(tick / 4)])
     if (sig === this.sig) return
     this.sig = sig
@@ -186,7 +183,7 @@ export class Sidebar {
       session.panes.some((q) => q.id === p.parent_pane_id && q.workspace_id === p.workspace_id)
     title.append(el('span', 'sb-pane-bar', '▎'))
     title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id} `))
-    if (p.workspace_zoomed_for === p.id) title.append(el('span', 'sb-zoom', 'Z'))
+    if (session.workspaces.some((w) => w.zoomed_pane === p.id)) title.append(el('span', 'sb-zoom', 'Z'))
     title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
     const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))
     badge.title = p.status.msg || ''
@@ -223,17 +220,18 @@ export class StatusBar {
     this.sessionChip = root.querySelector('#status-session')
     this.counts = root.querySelector('#status-counts')
     this.flashEl = root.querySelector('#status-flash')
-    this.hints = root.querySelector('#status-hints')
     this.sig = ''
   }
 
-  update({ session, mode, flash }) {
-    const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0, allClear: true }
+  // Flash text is owned by the client's flash callback; `update` covers the
+  // session-derived segments only.
+  update(session, mode) {
+    const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0 }
     let countText = '✓ all clear'
     if (counts.blocked) countText = `◆ ${counts.blocked} blocked`
     else if (counts.error) countText = `✕ ${counts.error} error`
     else if (counts.working) countText = `⠋ ${counts.working} working`
-    const sig = `${mode}|${session ? session.session_name : ''}|${countText}|${flash}`
+    const sig = `${mode}|${session ? session.session_name : ''}|${countText}`
     if (sig === this.sig) return
     this.sig = sig
     this.modePill.textContent = mode
@@ -241,7 +239,6 @@ export class StatusBar {
     if (session) this.sessionChip.textContent = `bmux:${session.session_name}`
     this.counts.textContent = countText
     this.counts.className = 'sb-counts' + (counts.blocked ? ' blocked' : counts.error ? ' error' : counts.working ? ' working' : '')
-    this.flashEl.textContent = flash || ''
   }
 }
 
@@ -361,10 +358,10 @@ export class Toast {
     })
   }
 
-  // `write` performs the clipboard write; returns true when it succeeded.
-  async deliver(text, write) {
+  // Writes to the clipboard; returns true on success, else arms the toast.
+  async deliver(text) {
     try {
-      await write(text)
+      await navigator.clipboard.writeText(text)
       return true
     } catch {
       this.pending = text

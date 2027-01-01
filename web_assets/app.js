@@ -6,7 +6,7 @@
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
-import { Sidebar, StatusBar, TriageOverlay, Toast, paneBadge } from './chrome.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast } from './chrome.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -213,7 +213,7 @@ export class BlockHost {
     const activeIds = new Set(active ? active.pane_ids : [])
 
     // A workspace switch cancels any in-flight divider drag / selection.
-    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.cancelDividerDrag()
+    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.endDividerDrag()
     if (this.selection && this.selection.wsId !== sess.active_ws) this.clearSelection()
 
     for (const [id, block] of this.blocks) {
@@ -446,7 +446,8 @@ export class BlockHost {
     const horizontal = drag.axis === 'Horizontal'
     const span = drag.span
     const inner = (horizontal ? span.width : span.height) - DIVIDER_PX
-    const pos = horizontal ? e.clientX - leftOf(this.stage) - span.x : e.clientY - topOf(this.stage) - span.y
+    const srect = this.stage.getBoundingClientRect()
+    const pos = horizontal ? e.clientX - srect.left - span.x : e.clientY - srect.top - span.y
     const ratio = Math.max(100, Math.min(900, Math.round((pos * 1000) / Math.max(1, inner))))
     if (ratio !== this.lastRatioSent) {
       this.lastRatioSent = ratio
@@ -454,17 +455,12 @@ export class BlockHost {
     }
   }
 
+  // `e` optional: a pointerup ends only its own drag; pointercancel/workspace
+  // switches call it without an event to cancel unconditionally.
   endDividerDrag(e) {
     const drag = this.dividerDrag
     if (!drag || (e && e.pointerId !== drag.pointerId)) return
     this.dividerEls.get(drag.key)?.el.classList.remove('dragging')
-    this.dividerDrag = null
-    this.lastRatioSent = null
-  }
-
-  cancelDividerDrag() {
-    if (!this.dividerDrag) return
-    this.dividerEls.get(this.dividerDrag.key)?.el.classList.remove('dragging')
     this.dividerDrag = null
     this.lastRatioSent = null
   }
@@ -675,14 +671,6 @@ function modsOf(e) {
   if (e.ctrlKey) m |= 4
   if (e.metaKey) m |= 32
   return m
-}
-
-function leftOf(el) {
-  return el.getBoundingClientRect().left
-}
-
-function topOf(el) {
-  return el.getBoundingClientRect().top
 }
 
 // ---------------------------------------------------------------------------
@@ -903,11 +891,7 @@ setInterval(() => {
 
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
-  statusBar.update({
-    session: f0.session,
-    mode: router.prefixActive ? '^B' : 'NORMAL',
-    flash: null,
-  })
+  statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
 }
 
 client.onFlash = (text) => {
@@ -919,7 +903,7 @@ client.onFlash = (text) => {
 }
 
 client.onYanked = async (yanked) => {
-  const ok = await toast.deliver(yanked.text, (t) => navigator.clipboard.writeText(t))
+  const ok = await toast.deliver(yanked.text)
   if (ok) client.flash(`copied ${yanked.text.length} chars`)
 }
 
@@ -1025,7 +1009,7 @@ const router = new KeyRouter({
 // divider element; the move/up listeners here keep math in one place).
 addEventListener('pointermove', (e) => host.moveDividerDrag(e))
 addEventListener('pointerup', (e) => host.endDividerDrag(e))
-addEventListener('pointercancel', () => host.cancelDividerDrag())
+addEventListener('pointercancel', () => host.endDividerDrag())
 
 // IME: a hidden textarea anchored at the active cursor cell. While composing,
 // key events are suppressed; the committed string goes out as a single Key
@@ -1065,11 +1049,7 @@ addEventListener('keydown', (e) => {
     return
   }
   if (router.keydown(e) !== 'ignored') e.preventDefault()
-  statusBar.update({
-    session: host.lastFrame?.session,
-    mode: router.prefixActive ? '^B' : 'NORMAL',
-    flash: null,
-  })
+  statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
 })
 addEventListener('keyup', (e) => {
   if (composing || !host.activeKittyEvents()) return

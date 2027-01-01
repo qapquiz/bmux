@@ -303,7 +303,6 @@ body {
   background: var(--border); /* crisp DIVIDER_PX gaps between pane blocks */
   overflow: hidden;
 }
-#blocks.dragging { cursor: inherit; }
 .block {
   position: absolute;
   display: flex; flex-direction: column;
@@ -813,7 +812,7 @@ export function paneDisplayName(p) {
 }
 
 // ◆ perm / ✕ err / ⠋ 68% / ✓ done / · idle (+ " +N" subrecords, + elapsed).
-export function compactBadge(status, tick) {
+function compactBadge(status, tick) {
   const s = status
   switch (s.state) {
     case 'Blocked': {
@@ -846,13 +845,12 @@ export function attentionCounts(session) {
   let blocked = 0
   let error = 0
   let working = 0
-  let allClear = true
   for (const p of session.panes) {
-    if (p.status.state === 'Blocked') { blocked++; allClear = false }
-    else if (p.status.state === 'Error' && p.status.needs_attention) { error++; allClear = false }
+    if (p.status.state === 'Blocked') blocked++
+    else if (p.status.state === 'Error' && p.status.needs_attention) error++
     else if (p.status.state === 'Working') working++
   }
-  return { blocked, error, working, allClear }
+  return { blocked, error, working }
 }
 
 // Pane ids needing attention, by tier: Blocked > unacked Error > unacked Done
@@ -907,7 +905,6 @@ export class Sidebar {
     this.onPane = onPane
     this.collapsed = new Set() // ws ids collapsed locally
     this.sig = ''
-    this.session = null
   }
 
   toggle() {
@@ -920,7 +917,6 @@ export class Sidebar {
   }
 
   render(session, tick) {
-    this.session = session
     const sig = JSON.stringify([session, [...this.collapsed], Math.floor(tick / 4)])
     if (sig === this.sig) return
     this.sig = sig
@@ -976,7 +972,7 @@ export class Sidebar {
       session.panes.some((q) => q.id === p.parent_pane_id && q.workspace_id === p.workspace_id)
     title.append(el('span', 'sb-pane-bar', '▎'))
     title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id} `))
-    if (p.workspace_zoomed_for === p.id) title.append(el('span', 'sb-zoom', 'Z'))
+    if (session.workspaces.some((w) => w.zoomed_pane === p.id)) title.append(el('span', 'sb-zoom', 'Z'))
     title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
     const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))
     badge.title = p.status.msg || ''
@@ -1013,17 +1009,18 @@ export class StatusBar {
     this.sessionChip = root.querySelector('#status-session')
     this.counts = root.querySelector('#status-counts')
     this.flashEl = root.querySelector('#status-flash')
-    this.hints = root.querySelector('#status-hints')
     this.sig = ''
   }
 
-  update({ session, mode, flash }) {
-    const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0, allClear: true }
+  // Flash text is owned by the client's flash callback; `update` covers the
+  // session-derived segments only.
+  update(session, mode) {
+    const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0 }
     let countText = '✓ all clear'
     if (counts.blocked) countText = `◆ ${counts.blocked} blocked`
     else if (counts.error) countText = `✕ ${counts.error} error`
     else if (counts.working) countText = `⠋ ${counts.working} working`
-    const sig = `${mode}|${session ? session.session_name : ''}|${countText}|${flash}`
+    const sig = `${mode}|${session ? session.session_name : ''}|${countText}`
     if (sig === this.sig) return
     this.sig = sig
     this.modePill.textContent = mode
@@ -1031,7 +1028,6 @@ export class StatusBar {
     if (session) this.sessionChip.textContent = `bmux:${session.session_name}`
     this.counts.textContent = countText
     this.counts.className = 'sb-counts' + (counts.blocked ? ' blocked' : counts.error ? ' error' : counts.working ? ' working' : '')
-    this.flashEl.textContent = flash || ''
   }
 }
 
@@ -1151,10 +1147,10 @@ export class Toast {
     })
   }
 
-  // `write` performs the clipboard write; returns true when it succeeded.
-  async deliver(text, write) {
+  // Writes to the clipboard; returns true on success, else arms the toast.
+  async deliver(text) {
     try {
-      await write(text)
+      await navigator.clipboard.writeText(text)
       return true
     } catch {
       this.pending = text
@@ -1987,7 +1983,7 @@ pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, conn
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
 import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
-import { Sidebar, StatusBar, TriageOverlay, Toast, paneBadge } from './chrome.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast } from './chrome.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -2194,7 +2190,7 @@ export class BlockHost {
     const activeIds = new Set(active ? active.pane_ids : [])
 
     // A workspace switch cancels any in-flight divider drag / selection.
-    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.cancelDividerDrag()
+    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.endDividerDrag()
     if (this.selection && this.selection.wsId !== sess.active_ws) this.clearSelection()
 
     for (const [id, block] of this.blocks) {
@@ -2427,7 +2423,8 @@ export class BlockHost {
     const horizontal = drag.axis === 'Horizontal'
     const span = drag.span
     const inner = (horizontal ? span.width : span.height) - DIVIDER_PX
-    const pos = horizontal ? e.clientX - leftOf(this.stage) - span.x : e.clientY - topOf(this.stage) - span.y
+    const srect = this.stage.getBoundingClientRect()
+    const pos = horizontal ? e.clientX - srect.left - span.x : e.clientY - srect.top - span.y
     const ratio = Math.max(100, Math.min(900, Math.round((pos * 1000) / Math.max(1, inner))))
     if (ratio !== this.lastRatioSent) {
       this.lastRatioSent = ratio
@@ -2435,17 +2432,12 @@ export class BlockHost {
     }
   }
 
+  // `e` optional: a pointerup ends only its own drag; pointercancel/workspace
+  // switches call it without an event to cancel unconditionally.
   endDividerDrag(e) {
     const drag = this.dividerDrag
     if (!drag || (e && e.pointerId !== drag.pointerId)) return
     this.dividerEls.get(drag.key)?.el.classList.remove('dragging')
-    this.dividerDrag = null
-    this.lastRatioSent = null
-  }
-
-  cancelDividerDrag() {
-    if (!this.dividerDrag) return
-    this.dividerEls.get(this.dividerDrag.key)?.el.classList.remove('dragging')
     this.dividerDrag = null
     this.lastRatioSent = null
   }
@@ -2656,14 +2648,6 @@ function modsOf(e) {
   if (e.ctrlKey) m |= 4
   if (e.metaKey) m |= 32
   return m
-}
-
-function leftOf(el) {
-  return el.getBoundingClientRect().left
-}
-
-function topOf(el) {
-  return el.getBoundingClientRect().top
 }
 
 // ---------------------------------------------------------------------------
@@ -2884,11 +2868,7 @@ setInterval(() => {
 
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
-  statusBar.update({
-    session: f0.session,
-    mode: router.prefixActive ? '^B' : 'NORMAL',
-    flash: null,
-  })
+  statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
 }
 
 client.onFlash = (text) => {
@@ -2900,7 +2880,7 @@ client.onFlash = (text) => {
 }
 
 client.onYanked = async (yanked) => {
-  const ok = await toast.deliver(yanked.text, (t) => navigator.clipboard.writeText(t))
+  const ok = await toast.deliver(yanked.text)
   if (ok) client.flash(`copied ${yanked.text.length} chars`)
 }
 
@@ -3006,7 +2986,7 @@ const router = new KeyRouter({
 // divider element; the move/up listeners here keep math in one place).
 addEventListener('pointermove', (e) => host.moveDividerDrag(e))
 addEventListener('pointerup', (e) => host.endDividerDrag(e))
-addEventListener('pointercancel', () => host.cancelDividerDrag())
+addEventListener('pointercancel', () => host.endDividerDrag())
 
 // IME: a hidden textarea anchored at the active cursor cell. While composing,
 // key events are suppressed; the committed string goes out as a single Key
@@ -3046,11 +3026,7 @@ addEventListener('keydown', (e) => {
     return
   }
   if (router.keydown(e) !== 'ignored') e.preventDefault()
-  statusBar.update({
-    session: host.lastFrame?.session,
-    mode: router.prefixActive ? '^B' : 'NORMAL',
-    flash: null,
-  })
+  statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
 })
 addEventListener('keyup', (e) => {
   if (composing || !host.activeKittyEvents()) return

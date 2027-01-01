@@ -153,7 +153,6 @@ body {
   background: var(--border); /* crisp DIVIDER_PX gaps between pane blocks */
   overflow: hidden;
 }
-#blocks.dragging { cursor: inherit; }
 .block {
   position: absolute;
   display: flex; flex-direction: column;
