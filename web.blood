@@ -117,11 +117,11 @@ pub fn WsDecoder.decode(mut d: WsDecoder, mut buf: std.bytes.Bytes) -> WsEvent {
         if is_control && (!h.fin || h.payload_len > WS_MAX_CONTROL_PAYLOAD) {
             return .ProtocolError("invalid control frame")
         }
-        if buf.len() < h.header_len + h.payload_len {
-            return .NeedMore
-        }
         if !h.masked {
             return .ProtocolError("client frames must be masked")
+        }
+        if buf.len() < h.header_len + h.payload_len {
+            return .NeedMore
         }
         let v = buf.view_of()
         let m0 = v[h.header_len - 4u64]
@@ -150,7 +150,13 @@ pub fn WsDecoder.decode(mut d: WsDecoder, mut buf: std.bytes.Bytes) -> WsEvent {
             if h.opcode == WS_OP_PONG {
                 return .Pong(payload)
             }
+            if h.opcode != WS_OP_CLOSE {
+                return .ProtocolError("unknown control opcode")
+            }
             let pv = payload.view_of()
+            if pv.len() == 1u64 {
+                return .ProtocolError("invalid close payload length")
+            }
             let code: u16 = if pv.len() >= 2u64 {
                 ((pv[0u64].to_u64() << 8) | pv[1u64].to_u64()).to_u16()
             } else {
@@ -239,9 +245,8 @@ pub fn ws_push_text(mut out: std.bytes.Bytes, msg: str) {
 
 /// Appends one unmasked CLOSE frame.
 pub fn ws_push_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let cap = reason.floor_char_boundary(std.num.min(reason.len(), 123u64))
     let bs = std.bytes.of_str(reason)
-    let cap: u64 = bs.len()
-    if cap > 123u64 { cap = 123u64 }
     ws_push_frame_header(mut out, WS_OP_CLOSE, 2u64 + cap)
     out.push_byte((code.to_u64() >> 8).to_u8())
     out.push_byte(code.to_u8())
@@ -310,7 +315,7 @@ pub fn parse_http_request(mut buf: std.bytes.Bytes) -> HttpParse {
         return .Malformed
     }
     let parts = lines[0u64].split(" ")
-    if parts.len() != 3u64 || !parts[2u64].starts_with("HTTP/") {
+    if parts.len() != 3u64 || parts[0u64].is_empty() || parts[1u64].is_empty() || !parts[2u64].starts_with("HTTP/") {
         return .Malformed
     }
     let headers: Vec<(str, str)> = []
@@ -319,8 +324,8 @@ pub fn parse_http_request(mut buf: std.bytes.Bytes) -> HttpParse {
         let line = lines[i]
         if !line.is_empty() {
             let colon = line.find(":") catch { NotFound => return .Malformed }
-            let name = line[0u64..colon].trim()
-            if name.is_empty() || name.contains(" ") || name.contains("\t") {
+            let name = line[0u64..colon].clone()
+            if name.is_empty() || name != name.trim() || name.contains(" ") || name.contains("\t") {
                 return .Malformed
             }
             let value = line[colon + 1u64..line.len()].trim().clone()
@@ -493,9 +498,11 @@ pub fn ws_handshake_bytes(accept: str) -> std.bytes.Bytes {
 
 /// True when `header` contains the case-insensitive comma-separated token `want`.
 pub fn http_has_token(header: str, want: str) -> bool {
+    if want.is_empty() { return false }
+    let want_lower = std.text.ascii_lower_str(want)
     let lower = std.text.ascii_lower_str(header)
     for part in lower.split(",") {
-        if part.trim() == want { return true }
+        if part.trim() == want_lower { return true }
     }
     false
 }
