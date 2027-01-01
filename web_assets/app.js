@@ -145,6 +145,7 @@ export class BlockHost {
     this.layoutRaf = 0
     this.selection = null // {paneId, anchor:[c,r], focus:[c,r], kind}
     this.selectionEpoch = 0
+    this.paletteEpoch = 0
     this.lastClick = { time: 0, cell: null, count: 0 }
     this.dividerDrag = null
     this.lastRatioSent = null
@@ -344,6 +345,7 @@ export class BlockHost {
       blinkOn: this.blinkOn,
       focused: this.focused,
       selectionEpoch: this.selectionEpoch,
+      paletteEpoch: this.paletteEpoch,
       selection,
       hoverLink: hover,
       cols: block.cellDims.cols,
@@ -914,6 +916,7 @@ darkMq.addEventListener('change', () => {
   if (themePinned) return
   applyTheme(darkMq.matches ? 'dark' : 'light')
   client.send({ SetColorScheme: { light: !darkMq.matches } })
+  host.paletteEpoch++
   host.scheduleLayout()
 })
 
@@ -983,6 +986,7 @@ const actions = {
     applyTheme(next)
     themePinned = true
     client.send({ SetColorScheme: { light: !activePalette().isLight } })
+    host.paletteEpoch++
     host.scheduleLayout()
     client.flash(`theme: ${next}`)
   },
@@ -990,6 +994,7 @@ const actions = {
     themePinned = false
     applyTheme(darkMq.matches ? 'dark' : 'light')
     client.send({ SetColorScheme: { light: !darkMq.matches } })
+    host.paletteEpoch++
     host.scheduleLayout()
     client.flash('theme: system default')
   },

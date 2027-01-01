@@ -324,6 +324,13 @@ export function paintPaneFrame(canvas, frame, env) {
     canvas._selEpoch = selEpoch
     canvas._sigs = null
   }
+  const palEpoch = env.paletteEpoch || 0
+  if (canvas._palEpoch !== palEpoch) {
+    canvas._palEpoch = palEpoch
+    canvas._sigs = null
+    ctx.fillStyle = pal.termBg
+    ctx.fillRect(0, 0, canvasW, canvasH)
+  }
   const hoverKey = env.hoverLink ? `${env.hoverLink.row}:${env.hoverLink.c0}:${env.hoverLink.c1}` : ''
   if (canvas._hoverKey !== hoverKey) {
     const prev = canvas._hoverKey
