@@ -1,6 +1,7 @@
 /// Formal model-checking (`pkg/verify`) and shrinking property tests for `bmux`'s pure
 /// state machines: `SessionModel` + `LayoutTree` + zoom, `StatusTracker`, `KeyRouter`,
-/// `MouseRouter`, and streaming parsers (`take_line_frame`, `Osc52Scanner`).
+/// `MouseRouter`, streaming parsers (`take_line_frame`, `Osc52Scanner`), and `bmux web`
+/// (`WsDecoder`, `parse_http_request`, and localhost security boundaries).
 namespace bmux
 
 // ============================================================================
@@ -356,8 +357,8 @@ test "verify: SessionModel + LayoutTree + zoom exhaustive safety and conformance
     sp.conform(g, mut sut, verify.ConformOptions { name: "bmux.session.conform" })
 }
 
-test "verify: SessionModel randomized long split/resize/focus_dir/zoom/close preserves layout geometry" {
-    verify.property(verify.TrialOptions { seed: 7501u64, trials: 80u64, name: "bmux.layout.prop" }) { mut t =>
+test "verify: SessionModel randomized long split/resize/focus_dir/zoom/close preserves layout geometry" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 7501u64 + seed, trials: 80u64, name: "bmux.layout.prop" }) { mut t =>
         let m = SessionModel.new("prop")
         let _ = m.create_workspace("main", "sh", "/tmp")
         let stage = Rect.new(27u16, 0u16, 73u16, 23u16)
@@ -1214,8 +1215,8 @@ test "verify: MouseRouter drag/select exclusivity, zoom divider guard, and pane 
 // 5. Streaming Parser Chunk-Split Invariance (verify.property)
 // ============================================================================
 
-test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
-    verify.property(verify.TrialOptions { seed: 9001u64, trials: 120u64, name: "bmux.protocol.chunk" }) { mut t =>
+test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9001u64 + seed, trials: 120u64, name: "bmux.protocol.chunk" }) { mut t =>
         let n_lines = t.uint_span(1u64, 6u64)
         let expected: Vec<str> = []
         let wire = std.bytes.Bytes.new()
@@ -1232,18 +1233,21 @@ test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
             expected.push(move s)
         }
 
-        // Feed the exact same wire bytes in random small chunks (including 0-byte and 1-byte chunks).
+        // Feed the exact same wire bytes in random small chunks (1..5 bytes, plus optional 0-byte polls).
         let raw = wire.view_of()
         let buf = std.bytes.Bytes.new()
         let got: Vec<str> = []
         let pos: u64 = 0u64
         while pos < raw.len() {
-            let step = t.uint_span(0u64, 5u64)
-            let end = std.num.min(pos + step, raw.len())
-            if end > pos {
-                buf.push_bytes(raw[pos..end])
-                pos = end
+            if t.bool() {
+                while take_line_frame(mut buf) is .Some(frame) {
+                    got.push(std.text.from_utf8(frame) ?? "")
+                }
             }
+            let step = t.uint_span(1u64, 5u64)
+            let end = std.num.min(pos + step, raw.len())
+            buf.push_bytes(raw[pos..end])
+            pos = end
             while take_line_frame(mut buf) is .Some(frame) {
                 got.push(std.text.from_utf8(frame) ?? "")
             }
@@ -1252,8 +1256,8 @@ test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
     }
 }
 
-test "verify: Osc52Scanner is invariant to arbitrary byte chunk boundaries (BEL and ST)" {
-    verify.property(verify.TrialOptions { seed: 9002u64, trials: 120u64, name: "bmux.osc52.chunk" }) { mut t =>
+test "verify: Osc52Scanner is invariant to arbitrary byte chunk boundaries (BEL and ST)" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9002u64 + seed, trials: 120u64, name: "bmux.osc52.chunk" }) { mut t =>
         let n_items = t.uint_span(1u64, 4u64)
         let wire = std.bytes.Bytes.new()
         let samples: [str; 4] = ["hello", "bmux copy!", "line1\nline2", "café"]
@@ -1558,8 +1562,8 @@ priv fn make_copy_prop_frame(scroll_offset: u64, scrollback_len: u64, move rows:
     }
 }
 
-test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, and offscreen selection render" {
-    verify.property(verify.TrialOptions { seed: 7502u64, trials: 100u64, name: "bmux.copy_cursor.prop" }) { mut t =>
+test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, and offscreen selection render" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 7502u64 + seed, trials: 100u64, name: "bmux.copy_cursor.prop" }) { mut t =>
         let sb_len: u64 = 6u64
         let scroll_off: u64 = t.uint_span(0u64, sb_len)
         let lines: [str; 6] = [
@@ -2156,7 +2160,7 @@ test "verify: multi-pane wait evaluator (--any/--all/--after-seq/--exit) symmetr
 // 10. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
 // ============================================================================
 
-test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" {
+test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" (seed: u64) {
     let rt = verify.ReachTracker.new()
     rt.expect(.Always, "rows_fit_height")
     rt.expect(.Always, "scroll_bounds_accurate")
@@ -2173,7 +2177,7 @@ test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane
 
     let proof = verify.simulate_with(
         "bmux.sidebar.sim",
-        verify.CampaignOptions { seed: 4201u64, trials: 160u64, max_steps: 1u64, name: "bmux.sidebar.sim" },
+        verify.CampaignOptions { seed: 4201u64 + seed, trials: 160u64, max_steps: 1u64, name: "bmux.sidebar.sim" },
         mut rt,
         { mut t: std.Tape, mut tr: verify.ReachTracker =>
             let n_ws = t.uint_span(1u64, 3u64)
@@ -2313,9 +2317,9 @@ priv struct KeyPairInput {
     pub alias: str,
 }
 
-test "verify: parse_key_spec canonical and alias forms match differentially (verify.compare) and never trap" {
+test "verify: parse_key_spec canonical and alias forms match differentially (verify.compare) and never trap" (seed: u64) {
     verify.compare<KeyPairInput, Option<vt.KeyEvent>>(
-        verify.TrialOptions { seed: 5101u64, trials: 160u64, name: "bmux.parse_key.compare" },
+        verify.TrialOptions { seed: 5101u64 + seed, trials: 160u64, name: "bmux.parse_key.compare" },
         { mut t: std.Tape =>
             let kind = t.pick(5u64)
             if kind == 0u64 {
@@ -2360,7 +2364,7 @@ test "verify: parse_key_spec canonical and alias forms match differentially (ver
     )
 
     // Fuzz: arbitrary ASCII/UTF-8 never traps in parse_key_spec or encode_pane_key.
-    verify.property(verify.TrialOptions { seed: 5102u64, trials: 160u64, name: "bmux.parse_key.fuzz" }) { mut t =>
+    verify.property(verify.TrialOptions { seed: 5102u64 + seed, trials: 160u64, name: "bmux.parse_key.fuzz" }) { mut t =>
         let raw = if t.bool() { t.ascii(16u64) } else { t.utf8(12u64) }
         if parse_key_spec(raw) is .Some(ev) {
             let term = vt.Terminal.new(80u64, 24u64)
@@ -2381,8 +2385,8 @@ priv fn collect_wire_split_ids(n: WireLayoutNode, mut out: Vec<(u64, u16)>) {
     }
 }
 
-test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped ratios and disjoint area coverage" {
-    verify.property(verify.TrialOptions { seed: 5301u64, trials: 120u64, name: "bmux.layout.ratio" }) { mut t =>
+test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped ratios and disjoint area coverage" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 5301u64 + seed, trials: 120u64, name: "bmux.layout.ratio" }) { mut t =>
         let tree = LayoutTree.single(1u64)
         let n_splits = t.uint_span(1u64, 5u64)
         for pid in 2u64..=(n_splits + 1u64) {
@@ -2510,3 +2514,441 @@ test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, pace
         verify.breaks("wait_all_ignores_closed_pane", c6, verify.BreakOptions { kind: .Some(.ConformDrift) }),
     ])
 }
+
+// ============================================================================
+// 13. WsDecoder RFC 6455 State Machine (explore + conform)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WsEvTag {
+    Init,
+    Text,
+    Ping,
+    Pong,
+    Close,
+    NeedMore,
+    ProtocolError,
+    TooLarge,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WsDecoderAbs {
+    /// Open fragmented Text payload byte count (`0` = idle, `1` = `"a"`, `2` = `"ab"`).
+    pub frag_len: u8,
+    /// `true` once a fatal `ProtocolError`, `TooLarge`, or `Close` has terminated the stream.
+    pub closed: bool,
+    pub last_ev: WsEvTag,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WsDecoderAct {
+    TextSingle,
+    TextFragStart,
+    ContMore,
+    ContFinal,
+    Ping,
+    Pong,
+    Close,
+    UnmaskedText,
+    RsvSet,
+    FragControl,
+    ControlTooBig,
+    BinaryFrame,
+    UnknownDataOp,
+    UnknownCtrlOp,
+    CloseOneByte,
+    InvalidUtf8,
+    InvalidUtf8Cont,
+    TooLargeHeader,
+}
+
+priv fn verify_ws_frame(op: u8, fin: bool, rsv: u8, masked: bool, mask: [u8; 4], payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | (rsv & 0x70u8) | (op & 0x0Fu8)
+    out.push_byte(b0)
+    let mbit: u8 = if masked { 0x80u8 } else { 0u8 }
+    let n = payload.len()
+    if n <= 125u64 {
+        out.push_byte(mbit | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(mbit | 126u8)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(mbit | 127u8)
+        let shift: u64 = 56u64
+        while true {
+            out.push_byte((n >> shift).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+    }
+    if masked {
+        out.push_byte(mask[0u64])
+        out.push_byte(mask[1u64])
+        out.push_byte(mask[2u64])
+        out.push_byte(mask[3u64])
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(payload[i] ^ mask[i % 4u64])
+            i += 1u64
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+priv fn ws_ev_tag_of(ev: WsEvent) -> WsEvTag {
+    match ev {
+        .Text(_) => .Text
+        .Ping(_) => .Ping
+        .Pong(_) => .Pong
+        .Close { .. } => .Close
+        .NeedMore => .NeedMore
+        .ProtocolError(_) => .ProtocolError
+        .TooLarge => .TooLarge
+    }
+}
+
+@derive(Copy)
+priv struct WsDecoderSpec {}
+
+impl verify.Named<WsDecoderAct> for WsDecoderSpec {
+    fn action_name(_m: Self, a: WsDecoderAct) -> str {
+        match a {
+            .TextSingle => "text_single"
+            .TextFragStart => "text_frag_start"
+            .ContMore => "cont_more"
+            .ContFinal => "cont_final"
+            .Ping => "ping"
+            .Pong => "pong"
+            .Close => "close"
+            .UnmaskedText => "unmasked_text"
+            .RsvSet => "rsv_set"
+            .FragControl => "frag_control"
+            .ControlTooBig => "control_too_big"
+            .BinaryFrame => "binary_frame"
+            .UnknownDataOp => "unknown_data_op"
+            .UnknownCtrlOp => "unknown_ctrl_op"
+            .CloseOneByte => "close_one_byte"
+            .InvalidUtf8 => "invalid_utf8"
+            .InvalidUtf8Cont => "invalid_utf8_cont"
+            .TooLargeHeader => "too_large_header"
+        }
+    }
+}
+
+impl verify.Model<WsDecoderAbs, WsDecoderAct> for WsDecoderSpec {
+    fn init(_m: Self, mut out: Vec<WsDecoderAbs>) {
+        out.push(WsDecoderAbs { frag_len: 0u8, closed: false, last_ev: .Init })
+    }
+
+    fn actions(_m: Self, s: WsDecoderAbs, mut out: Vec<WsDecoderAct>) {
+        if s.closed { return }
+        out.push(.TextSingle)
+        out.push(.TextFragStart)
+        if s.frag_len < 2u8 {
+            out.push(.ContMore)
+        }
+        out.push(.ContFinal)
+        out.push(.Ping)
+        out.push(.Pong)
+        out.push(.Close)
+        out.push(.UnmaskedText)
+        out.push(.RsvSet)
+        out.push(.FragControl)
+        out.push(.ControlTooBig)
+        out.push(.BinaryFrame)
+        out.push(.UnknownDataOp)
+        out.push(.UnknownCtrlOp)
+        out.push(.CloseOneByte)
+        out.push(.InvalidUtf8)
+        out.push(.InvalidUtf8Cont)
+        out.push(.TooLargeHeader)
+    }
+
+    fn step(_m: Self, s: WsDecoderAbs, a: WsDecoderAct) -> Option<WsDecoderAbs> {
+        if s.closed { return .None }
+        let next = s
+        match a {
+            .TextSingle => {
+                if s.frag_len == 0u8 {
+                    next.last_ev = .Text
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .TextFragStart => {
+                if s.frag_len == 0u8 {
+                    next.frag_len = 1u8
+                    next.last_ev = .NeedMore
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .ContMore => {
+                if s.frag_len == 1u8 {
+                    next.frag_len = 2u8
+                    next.last_ev = .NeedMore
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .ContFinal => {
+                if s.frag_len > 0u8 {
+                    next.frag_len = 0u8
+                    next.last_ev = .Text
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .Ping => {
+                // Control frames interleave mid-fragment without disturbing fragment assembly.
+                next.last_ev = .Ping
+            }
+            .Pong => {
+                next.last_ev = .Pong
+            }
+            .Close => {
+                next.closed = true
+                next.last_ev = .Close
+            }
+            .TooLargeHeader => {
+                next.closed = true
+                next.last_ev = .TooLarge
+            }
+            _ => {
+                next.closed = true
+                next.last_ev = .ProtocolError
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WsDecoderAbs, mut broken: Vec<verify.FailureId>) {
+        if s.frag_len > 2u8 {
+            broken.push(verify.FailureId.invariant("ws", .Custom("frag_len_oob")))
+        }
+        if s.last_ev == .Text && (s.frag_len != 0u8 || s.closed) {
+            broken.push(verify.FailureId.invariant("ws", .Custom("text_with_open_frag")))
+        }
+        if s.last_ev == .NeedMore && (s.frag_len == 0u8 || s.closed) {
+            broken.push(verify.FailureId.invariant("ws", .Custom("need_more_without_frag")))
+        }
+        let is_term = s.last_ev == .Close || s.last_ev == .ProtocolError || s.last_ev == .TooLarge
+        if s.closed != is_term {
+            broken.push(verify.FailureId.invariant("ws", .Custom("closed_tag_mismatch")))
+        }
+    }
+}
+
+priv struct WsDecoderSut {
+    pub decoder: WsDecoder,
+    pub frag_len: u8 = 0u8,
+    pub closed: bool = false,
+    pub last_ev: WsEvTag = .Init,
+    pub buggy_skip_mask: bool = false,
+    pub buggy_clear_frag_on_ping: bool = false,
+    pub buggy_unknown_ctrl_as_close: bool = false,
+}
+
+priv fn ws_action_wire(a: WsDecoderAct, mask_unmasked: bool) -> std.bytes.Bytes {
+    let m: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    match a {
+        .TextSingle => verify_ws_frame(0x01u8, true, 0u8, true, m, b"x")
+        .TextFragStart => verify_ws_frame(0x01u8, false, 0u8, true, m, b"a")
+        .ContMore => verify_ws_frame(0x00u8, false, 0u8, true, m, b"b")
+        .ContFinal => verify_ws_frame(0x00u8, true, 0u8, true, m, b"c")
+        .Ping => verify_ws_frame(0x09u8, true, 0u8, true, m, b"p")
+        .Pong => verify_ws_frame(0x0Au8, true, 0u8, true, m, b"q")
+        .Close => verify_ws_frame(0x08u8, true, 0u8, true, m, [0x03u8, 0xE8u8])
+        .UnmaskedText => verify_ws_frame(0x01u8, true, 0u8, mask_unmasked, m, b"x")
+        .RsvSet => verify_ws_frame(0x01u8, true, 0x40u8, true, m, [])
+        .FragControl => verify_ws_frame(0x09u8, false, 0u8, true, m, [])
+        .ControlTooBig => {
+            let big: [u8; 126] = [0x41u8; 126]
+            verify_ws_frame(0x09u8, true, 0u8, true, m, big)
+        }
+        .BinaryFrame => verify_ws_frame(0x02u8, true, 0u8, true, m, b"b")
+        .UnknownDataOp => verify_ws_frame(0x03u8, true, 0u8, true, m, [])
+        .UnknownCtrlOp => verify_ws_frame(0x0Bu8, true, 0u8, true, m, [])
+        .CloseOneByte => verify_ws_frame(0x08u8, true, 0u8, true, m, [0x03u8])
+        .InvalidUtf8 => verify_ws_frame(0x01u8, true, 0u8, true, m, [0xFFu8, 0xFEu8])
+        .InvalidUtf8Cont => verify_ws_frame(0x00u8, true, 0u8, true, m, [0xFFu8, 0xFEu8])
+        .TooLargeHeader => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(0x81u8)
+            out.push_byte(0x80u8 | 127u8)
+            let too_big = MAX_IPC_FRAME_BYTES + 1u64
+            let shift: u64 = 56u64
+            while true {
+                out.push_byte((too_big >> shift).to_u8())
+                if shift == 0u64 { break }
+                shift -= 8u64
+            }
+            out.push_bytes(m)
+            out
+        }
+    }
+}
+
+impl verify.Sut<WsDecoderAbs, WsDecoderAct> for WsDecoderSut {
+    fn reset(mut sut: Self) {
+        sut.decoder = WsDecoder.new()
+        sut.frag_len = 0u8
+        sut.closed = false
+        sut.last_ev = .Init
+    }
+
+    fn apply(mut sut: Self, a: WsDecoderAct) fails { verify.Refused } {
+        if sut.closed { fail verify.Refused {} }
+        let buf = ws_action_wire(a, sut.buggy_skip_mask)
+        let ev = if sut.buggy_unknown_ctrl_as_close && a == .UnknownCtrlOp {
+            // Planted bug mimicking unvalidated reserved control opcodes falling through to Close.
+            WsEvent.Close { code: 1005u16, reason: "" }
+        } else {
+            sut.decoder.decode(mut buf)
+        }
+        if sut.buggy_clear_frag_on_ping && a == .Ping {
+            // Planted bug: interleaved Ping wipes open fragment state.
+            sut.decoder = WsDecoder.new()
+        }
+        let tag = ws_ev_tag_of(ev)
+        sut.last_ev = tag
+        match ev {
+            .Text(txt) => {
+                if buf.len() != 0u64 { fail verify.Refused {} }
+                let want = if a == .TextSingle || a == .UnmaskedText {
+                    "x"
+                } else if sut.frag_len == 1u8 {
+                    "ac"
+                } else {
+                    "abc"
+                }
+                if txt != want { fail verify.Refused {} }
+                sut.frag_len = 0u8
+            }
+            .NeedMore => {
+                if buf.len() != 0u64 { fail verify.Refused {} }
+                if a == .TextFragStart {
+                    sut.frag_len = 1u8
+                } else if a == .ContMore {
+                    sut.frag_len = 2u8
+                } else {
+                    fail verify.Refused {}
+                }
+            }
+            .Ping(p) => {
+                if buf.len() != 0u64 || p.view_of() != b"p" { fail verify.Refused {} }
+            }
+            .Pong(p) => {
+                if buf.len() != 0u64 || p.view_of() != b"q" { fail verify.Refused {} }
+            }
+            .Close { code, reason } => {
+                if a == .Close && (buf.len() != 0u64 || code != 1000u16 || !reason.is_empty()) {
+                    fail verify.Refused {}
+                }
+                sut.closed = true
+            }
+            .ProtocolError(_) | .TooLarge => {
+                sut.closed = true
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> WsDecoderAbs {
+        WsDecoderAbs { frag_len: sut.frag_len, closed: sut.closed, last_ev: sut.last_ev }
+    }
+}
+
+// ============================================================================
+// 14. WsDecoder Chunk-Boundary Invariance, Fuzz Robustness & Encoder Checks
+// ============================================================================
+
+priv fn ws_random_mask(mut t: std.Tape) -> [u8; 4] {
+    [
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+    ]
+}
+
+priv fn ws_drain_events(mut dec: WsDecoder, mut buf: std.bytes.Bytes, mut out: Vec<WsEvent>) -> bool {
+    let limit = buf.len() + 8u64
+    for _ in 0u64..limit {
+        let ev = dec.decode(mut buf)
+        match ev {
+            .NeedMore => return true
+            .ProtocolError(_) | .TooLarge => {
+                out.push(ev)
+                return false
+            }
+            _ => out.push(ev)
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 15. parse_http_request Streaming HTTP/1.1 Parser (verify.property)
+// ============================================================================
+
+// ============================================================================
+// 16. Web Security Boundary Invariants (Origin, Host, Path/Query, Tokens)
+// ============================================================================
+
+priv fn web_origin_policy_holds(mut t: std.Tape, allow_fn: |str, u16| -> bool) -> bool {
+    let port = t.uint_span(1u64, 65_535u64).to_u16()
+    let p_str = ""
+    std.text.push_u64(mut p_str, port.to_u64())
+    let ok_local = "http://localhost:$p_str"
+    let ok_ip = "http://127.0.0.1:$p_str"
+
+    // Exact allowlist entries MUST be accepted.
+    if !allow_fn(ok_local, port) || !allow_fn(ok_ip, port) { return false }
+
+    // Adversarial variants MUST all be rejected.
+    let other_port: u16 = if port == 65_535u16 { 1u16 } else { port + 1u16 }
+    let op_str = ""
+    std.text.push_u64(mut op_str, other_port.to_u64())
+    let bads: [str; 18] = [
+        "",
+        "null",
+        "https://localhost:$p_str",
+        "https://127.0.0.1:$p_str",
+        "ws://localhost:$p_str",
+        "HTTP://localhost:$p_str",
+        "http://LOCALHOST:$p_str",
+        "http://localhost.evil:$p_str",
+        "http://localhost:$p_str.evil",
+        "http://localhost:${p_str}0",
+        "http://127.0.0.1:${p_str}9",
+        "http://evil.localhost:$p_str",
+        "http://localhost:$p_str@evil.com",
+        "http://user@localhost:$p_str",
+        "http://localhost:$p_str/",
+        "http://127.0.0.1:$p_str/ws",
+        "http://localhost:$op_str",
+        " http://localhost:$p_str",
+    ]
+    for b in bads {
+        if allow_fn(b, port) { return false }
+    }
+    if allow_fn("http://localhost:$p_str ", port) { return false }
+    if allow_fn("http://localhost:$p_str\r\n", port) { return false }
+
+    // Arbitrary fuzzed string may be accepted ONLY if it equals one of the two exact strings.
+    let fuzz = if t.bool() { t.ascii(32u64) } else { t.utf8(24u64) }
+    allow_fn(fuzz, port) == (fuzz == ok_local || fuzz == ok_ip)
+}
+
+// ============================================================================
+// 17. Fail-First Mutation Gates for bmux web (verify.breaks + assert_all_break)
+// ============================================================================
+
