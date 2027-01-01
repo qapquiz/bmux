@@ -144,6 +144,10 @@ bmux attach [--no-sidebar | --sidebar]
 # Raw stdio <-> daemon Unix socket IPC relay (for WSL/SSH/GUI external clients)
 bmux bridge [-s|--session NAME] [--socket PATH]
 
+# Localhost HTTP + WebSocket server serving the installable bmux PWA desktop client
+# (loopback-only bind, strict Origin check, auto-starts the daemon on first /ws upgrade)
+bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]
+
 # Session & workspace lifecycle
 bmux new [--name WS] [--pane-name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...
 bmux ls [--tag K=V]... [--children-of ID|NAME] [--state S1,S2] [--json]
