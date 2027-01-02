@@ -6,7 +6,7 @@
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
 import { measureCellMetrics, linkAt, FONT_STACK } from './renderer.js'
 import { createPaneRenderer } from './gl-renderer.js'
-import { KeyRouter } from './keymap.js'
+import { KeyRouter, accumulateWheel } from './keymap.js'
 import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, brailleSpinner, paneDisplayName } from './chrome.js'
 import { decodeBinaryFrameDelta } from './wire.js'
 
@@ -683,36 +683,29 @@ export class BlockHost {
 
   onBlockWheel(e, block) {
     if (!block.frame) return
+    e.preventDefault()
+    if (!e.deltaY || e.ctrlKey) return
     const tracking = block.frame.mouse_tracking | 0
     const altScreen = block.frame.alt_screen
     const rows = block.frame.rows.length || block.cellDims.rows
-    e.preventDefault()
+    const cellHCss = this.cellH / this.dpr
+
     if (this.bypassMouse(e) || (tracking === 0 && !altScreen)) {
-      // Normalize wheel deltas to lines, accumulate fractions, emit steps of 3.
-      const lines = e.deltaMode === 1 ? e.deltaY : e.deltaMode === 2 ? e.deltaY * rows : e.deltaY / 16
-      block._wheelAcc = (block._wheelAcc || 0) + lines
-      const steps = Math.trunc(block._wheelAcc)
+      const { steps, acc } = accumulateWheel(block._wheelAcc, e.deltaY, e.deltaMode, cellHCss, rows, 1)
+      block._wheelAcc = acc
       if (steps !== 0) {
-        block._wheelAcc -= steps
-        const delta = steps * 3
-        this.client.send({ ScrollPane: { pane_id: block.meta.id, mode: 'delta', delta } })
+        this.client.send({ ScrollPane: { pane_id: block.meta.id, mode: 'delta', delta: steps } })
       }
       return
     }
-    // Child-tracking app: forward wheel as mouse buttons 64/65.
+    const { steps, acc } = accumulateWheel(block._childWheelAcc, e.deltaY, e.deltaMode, cellHCss, rows, 3)
+    block._childWheelAcc = acc
+    if (steps === 0) return
     const cell = this.cellFromEvent(e, block)
-    const kind = e.deltaY < 0 ? MOUSE.SCROLL_UP : MOUSE.SCROLL_DOWN
-    this.client.send({
-      PaneInput: {
-        0: {
-          Mouse: {
-            pane_id: block.meta.id, focus: false, kind, button: 0,
-            col: cell.col, row: cell.row,
-            mods: modsOf(e),
-          },
-        },
-      },
-    })
+    const kind = steps > 0 ? MOUSE.SCROLL_UP : MOUSE.SCROLL_DOWN
+    for (let i = Math.min(5, Math.abs(steps)); i > 0; i--) {
+      this.sendMouse(block, kind, e, cell, false)
+    }
   }
 
   sendMouse(block, kind, e, cell, focus) {

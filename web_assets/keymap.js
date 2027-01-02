@@ -262,3 +262,15 @@ export class KeyRouter {
     return 'consumed'
   }
 }
+
+// Normalizes browser WheelEvent deltas into signed terminal scroll steps
+// (deltaY < 0 -> positive = UP, matching OS scroll settings and vt.ScrollTarget.Delta).
+export function accumulateWheel(acc = 0, deltaY, deltaMode, cellHCss, rows, linesPerStep = 1) {
+  if (!deltaY) return { steps: 0, acc }
+  const lines = deltaMode === 1 ? -deltaY : deltaMode === 2 ? -deltaY * rows : -deltaY / cellHCss
+  let delta = lines / linesPerStep
+  if (deltaMode === 1 && Math.abs(delta) < 1) delta = Math.sign(delta)
+  const next = (acc && Math.sign(acc) !== Math.sign(delta)) ? delta : acc + delta
+  const steps = Math.trunc(next)
+  return { steps, acc: next - steps }
+}

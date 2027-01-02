@@ -3,7 +3,7 @@
 // "KeyboardEvent" objects.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { encodeKey, printableScalar, usKeyForCode, KeyRouter, MOD, KEY, KIND } from '../web_assets/keymap.js'
+import { encodeKey, printableScalar, usKeyForCode, KeyRouter, accumulateWheel, MOD, KEY, KIND } from '../web_assets/keymap.js'
 
 function ev(props) {
   return {
@@ -218,4 +218,23 @@ test('keyup releases are forwarded and blocked during prefix mode', () => {
   assert.equal(calls.at(-1)[1].kind, KIND.RELEASE)
   r.keydown(ev({ key: 'b', code: 'KeyB', ctrlKey: true }))
   assert.equal(r.keyup(ev({ key: 'a', code: 'KeyA' })), 'ignored')
+})
+
+test('accumulateWheel matches OS scroll direction and touchpad pixel accumulation', () => {
+  const run = (deltas, perStep) => deltas.reduce((s, dy) => {
+    const r = accumulateWheel(s.acc, dy, 0, 17, 24, perStep)
+    return { acc: r.acc, steps: s.steps + r.steps }
+  }, { acc: 0, steps: 0 }).steps
+
+  assert.equal(accumulateWheel(0, -17, 0, 17, 24, 1).steps, 1)
+  assert.equal(accumulateWheel(0, 17, 0, 17, 24, 1).steps, -1)
+  assert.equal(run([-5, -5, -5, -5], 1), 1)
+  assert.equal(run([-10, -15, -15, -15], 3), 1)
+  // Direction flip resets leftover fractional remainder immediately.
+  const up = accumulateWheel(0, -12, 0, 17, 24, 1)
+  assert.equal(accumulateWheel(up.acc, 17, 0, 17, 24, 1).steps, -1)
+  // Horizontal-only swipe (deltaY === 0) never scrolls; discrete line-mode wheel fires >= 1 tick.
+  assert.deepEqual(accumulateWheel(0.5, 0, 0, 17, 24, 1), { steps: 0, acc: 0.5 })
+  assert.equal(accumulateWheel(0, -1, 1, 17, 24, 3).steps, 1)
+  assert.equal(accumulateWheel(0, 3, 1, 17, 24, 3).steps, -1)
 })
