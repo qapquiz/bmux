@@ -179,17 +179,18 @@ function drawBoxArms(ctx, entry, x, y, cw, ch) {
   }
   const a = entry.a
   if (entry.s === 1) {
-    // Rounded corner: quarter arc joining the two arms at the cell center.
-    const r = unit / 2
+    // Rounded corner: quarter arc joining the two arms seamlessly at cell edges.
+    const midX = x + cw / 2
+    const midY = y + ch / 2
+    const hx = (a & R) ? x + cw : x
+    const vy = (a & D) ? y + ch : y
     ctx.beginPath()
-    ctx.lineWidth = t1 * 2
+    ctx.lineWidth = t1
     ctx.strokeStyle = ctx.fillStyle
-    if (entry.a === (R | D)) ctx.arc(x, y + ch, r * 2, -Math.PI / 2, 0)
-    else if (entry.a === (L | D)) ctx.arc(x + cw, y + ch, r * 2, Math.PI, Math.PI * 1.5)
-    else if (entry.a === (L | U)) ctx.arc(x + cw, y, r * 2, 0, Math.PI / 2)
-    else ctx.arc(x, y, r * 2, Math.PI / 2, Math.PI)
+    ctx.moveTo(hx, midY)
+    ctx.arcTo(midX, midY, midX, vy, unit / 2)
+    ctx.lineTo(midX, vy)
     ctx.stroke()
-    ctx.lineWidth = 0
     return
   }
   const off = 0.16
@@ -235,6 +236,13 @@ const BRAILLE_DOTS = [
   [0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3],
 ]
 
+export function hasCustomGlyph(code) {
+  return (code >= 0x2800 && code <= 0x28ff) ||
+    (code >= 0x2580 && code <= 0x259f) ||
+    DIAG.has(code) ||
+    BOX.has(code)
+}
+
 export function drawGlyph(ctx, code, x, y, cw, ch, color) {
   // Braille (U+2800..U+28FF): dot bitfield, drawn as crisp round dots.
   if (code >= 0x2800 && code <= 0x28ff) {
@@ -254,22 +262,25 @@ export function drawGlyph(ctx, code, x, y, cw, ch, color) {
     return true
   }
 
-  // Block elements (U+2580..U+259F).
+  // Block elements (U+2580..U+259F). Snap splits to integer device pixels so
+  // adjacent half-blocks/quadrants tile seamlessly with zero subpixel seams.
   if (code >= 0x2580 && code <= 0x259f) {
     ctx.fillStyle = color
-    const e = ch / 8
-    const hx = cw / 2
+    const topH = Math.floor(ch / 2)
+    const botH = ch - topH
+    const leftW = Math.round(cw / 2)
+    const rightW = cw - leftW
+    if (code === 0x2580) { ctx.fillRect(x, y, cw, topH); return true }
     if (code <= 0x2588) {
-      const n = code - 0x2580 + 1 // bottom n/8 (0x2588 = full)
-      ctx.fillRect(x, y + ch - e * n, cw, e * n)
+      const h = Math.max(1, Math.round(ch * (code - 0x2580) / 8))
+      ctx.fillRect(x, y + ch - h, cw, h)
       return true
     }
     if (code <= 0x258f) {
-      const n = 0x2590 - code // left n/8
-      ctx.fillRect(x, y, cw * n / 8, ch)
+      ctx.fillRect(x, y, Math.max(1, Math.round(cw * (0x2590 - code) / 8)), ch)
       return true
     }
-    if (code === 0x2590) { ctx.fillRect(x + hx, y, hx, ch); return true }
+    if (code === 0x2590) { ctx.fillRect(x + leftW, y, rightW, ch); return true }
     if (code === 0x2591 || code === 0x2592 || code === 0x2593) {
       const prev = ctx.globalAlpha
       ctx.globalAlpha = prev * (code === 0x2591 ? 0.25 : code === 0x2592 ? 0.5 : 0.75)
@@ -277,13 +288,17 @@ export function drawGlyph(ctx, code, x, y, cw, ch, color) {
       ctx.globalAlpha = prev
       return true
     }
-    if (code === 0x2594) { ctx.fillRect(x, y, cw, e); return true }
-    if (code === 0x2595) { ctx.fillRect(x + cw - cw / 8, y, cw / 8, ch); return true }
+    if (code === 0x2594) { ctx.fillRect(x, y, cw, Math.max(1, Math.round(ch / 8))); return true }
+    if (code === 0x2595) {
+      const w = Math.max(1, Math.round(cw / 8))
+      ctx.fillRect(x + cw - w, y, w, ch)
+      return true
+    }
     const q = quadrantMask(code)
-    if (q & 1) ctx.fillRect(x, y, hx, ch / 2) // UL
-    if (q & 2) ctx.fillRect(x + hx, y, hx, ch / 2) // UR
-    if (q & 4) ctx.fillRect(x, y + ch / 2, hx, ch / 2) // LL
-    if (q & 8) ctx.fillRect(x + hx, y + ch / 2, hx, ch / 2) // LR
+    if (q & 1) ctx.fillRect(x, y, leftW, topH)
+    if (q & 2) ctx.fillRect(x + leftW, y, rightW, topH)
+    if (q & 4) ctx.fillRect(x, y + topH, leftW, botH)
+    if (q & 8) ctx.fillRect(x + leftW, y + topH, rightW, botH)
     return q !== 0
   }
 
@@ -310,7 +325,7 @@ function quadrantMask(code) {
     case 0x2596: return 4 // ▖ LL
     case 0x2597: return 8 // ▗ LR
     case 0x2598: return 1 // ▘ UL
-    case 0x2599: return 1 | 2 | 4 // ▛ UL+UR+LL
+    case 0x2599: return 1 | 4 | 8 // ▙ UL+LL+LR
     case 0x259a: return 1 | 8 // ▚ UL+LR
     case 0x259b: return 1 | 2 | 4 // ▛
     case 0x259c: return 1 | 2 | 8 // ▜ UL+UR+LR
@@ -458,18 +473,22 @@ export function paintPaneFrame(canvas, frame, env) {
 
 function paintRuns(ctx, row, rowY, cellW, cellH, pal, env) {
   const baseline = rowY + cellH / 2
-  for (const run of row.runs || []) {
+  const runs = row.runs || []
+  // Pass 1: paint all run backgrounds first so a following run's bg never
+  // clips a preceding wide symbol (●, ○, ▸, ◆) or italic overhang.
+  for (const run of runs) {
     const attrs = run.attrs | 0
-    let fg = colorOf(run.fg, pal, true)
-    let bg = colorOf(run.bg, pal, false)
-    if (attrs & ATTR.REVERSE) [fg, bg] = [bg, fg]
-    const x0 = run.start_col * cellW
-    const wCells = visualWidth(run.text)
+    const bg = (attrs & ATTR.REVERSE) ? colorOf(run.fg, pal, true) : colorOf(run.bg, pal, false)
     if (bg !== pal.termBg || (attrs & ATTR.REVERSE)) {
       ctx.fillStyle = bg
-      ctx.fillRect(x0, rowY, wCells * cellW, cellH)
+      ctx.fillRect(run.start_col * cellW, rowY, visualWidth(run.text) * cellW, cellH)
     }
+  }
+  // Pass 2: paint glyphs and SGR decorations over all backgrounds.
+  for (const run of runs) {
+    const attrs = run.attrs | 0
     if (attrs & ATTR.HIDDEN) continue
+    const fg = (attrs & ATTR.REVERSE) ? colorOf(run.bg, pal, false) : colorOf(run.fg, pal, true)
     const dim = (attrs & ATTR.DIM) !== 0
     ctx.globalAlpha = dim ? DIM_ALPHA : 1
     ctx.fillStyle = fg
@@ -488,6 +507,11 @@ function paintRuns(ctx, row, rowY, cellW, cellH, pal, env) {
       const code = ch.codePointAt(0)
       if (drawGlyph(ctx, code, cell * cellW, rowY, cellW, cellH, fg)) {
         flushChunk()
+      } else if (code > 0x7e) {
+        // Non-ASCII symbols/Nerd Font glyphs may have wider advances than cellW;
+        // draw individually so subsequent characters stay locked to the cell grid.
+        flushChunk()
+        ctx.fillText(ch, cell * cellW, baseline)
       } else {
         if (chunkStart < 0) chunkStart = cell
         chunk += ch
@@ -591,6 +615,9 @@ function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
       if (cell + wCells - 1 >= c0 && cell <= c1) {
         if (drawGlyph(ctx, code, cell * cellW, rowY, cellW, cellH, fgSel)) {
           flushChunk()
+        } else if (code > 0x7e) {
+          flushChunk()
+          ctx.fillText(ch, cell * cellW, baseline)
         } else {
           if (chunkStart < 0) chunkStart = cell
           chunk += ch

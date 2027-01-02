@@ -4,7 +4,7 @@
 // getImageData readback), and renders each frame in 2-3 instanced draw calls.
 
 import {
-  FONT_STACK, ATTR, isWide, visualWidth, drawGlyph,
+  FONT_STACK, ATTR, isWide, visualWidth, hasCustomGlyph, drawGlyph,
   colorRgb, paletteRgb, paintPaneFrame,
 } from './renderer.js'
 
@@ -296,9 +296,27 @@ export class GlPaneRenderer {
     let entry = this.glyphMap.get(key)
     if (entry) return entry
 
-    const wide = isWide(code)
-    const tileW = wide ? cellW * 2 : cellW
+    const baseW = isWide(code) ? cellW * 2 : cellW
     const tileH = cellH
+    let padLeft = 0
+    let tileW = baseW
+    const custom = hasCustomGlyph(code)
+    const font = custom ? '' : `${bold ? 700 : 400} ${italic ? 'italic ' : ''}${fontPx}px ${FONT_STACK}`
+
+    if (!custom) {
+      // Measure actual glyph ink bounds so wide symbols (●, ○, ▸, ◆), emoji,
+      // and italic overhangs never clip at cellW.
+      const mCtx = this._getScratch(baseW, tileH).getContext('2d')
+      mCtx.font = font
+      mCtx.textBaseline = 'middle'
+      const m = mCtx.measureText?.(ch)
+      if (m) {
+        padLeft = Math.min(cellW, Math.max(0, Math.ceil(m.actualBoundingBoxLeft || 0)))
+        const right = Math.min(baseW + cellW * 2, Math.max(baseW, Math.ceil(m.actualBoundingBoxRight ?? m.width ?? 0)))
+        tileW = padLeft + right
+      }
+    }
+
     const pos = this.packer.alloc(tileW, tileH)
     if (!pos) return null
 
@@ -308,10 +326,12 @@ export class GlPaneRenderer {
     ctx.globalAlpha = 1
     ctx.textBaseline = 'middle'
 
-    if (!drawGlyph(ctx, code, 0, 0, cellW, cellH, '#ffffff')) {
+    if (custom) {
+      drawGlyph(ctx, code, 0, 0, cellW, cellH, '#ffffff')
+    } else {
       ctx.fillStyle = '#ffffff'
-      ctx.font = `${bold ? 700 : 400} ${italic ? 'italic ' : ''}${fontPx}px ${FONT_STACK}`
-      ctx.fillText(ch, 0, cellH / 2)
+      ctx.font = font
+      ctx.fillText(ch, padLeft, cellH / 2)
     }
 
     const gl = this.gl
@@ -319,6 +339,7 @@ export class GlPaneRenderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, pos.x, pos.y, gl.RGBA, gl.UNSIGNED_BYTE, scratch)
 
     entry = {
+      padLeft,
       tileW,
       tileH,
       u0: pos.x / ATLAS_SIZE,
@@ -447,7 +468,7 @@ export class GlPaneRenderer {
               const signedAlpha = isColorEmoji(ch, code) ? -gAlpha : gAlpha
               pushGlyph(
                 this.glyphBuf,
-                cell * cellW, rowY, gEntry.tileW, gEntry.tileH,
+                cell * cellW - gEntry.padLeft, rowY, gEntry.tileW, gEntry.tileH,
                 gEntry.u0, gEntry.v0, gEntry.u1, gEntry.v1,
                 gCol[0], gCol[1], gCol[2], signedAlpha,
               )

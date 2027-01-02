@@ -11,6 +11,8 @@ import {
 import {
   ATTR,
   isWide,
+  drawGlyph,
+  paintPaneFrame,
   parseCssRgb,
   colorRgb,
 } from '../web_assets/renderer.js'
@@ -375,4 +377,120 @@ test('GlPaneRenderer solid block cursor only inverts glyph fg on cursor row, not
   approxRgb(glyphColorAt(2), lightTermFg)
 
   renderer.dispose()
+})
+
+test('drawGlyph renders block elements (U+2580..U+259F) with exact integer pixel partitions', () => {
+  const capture = (code, cw, ch) => {
+    const rects = []
+    const ctx = { fillStyle: '', globalAlpha: 1, fillRect(x, y, w, h) { rects.push({ x, y, w, h }) } }
+    assert.equal(drawGlyph(ctx, code, 0, 0, cw, ch, '#fff'), true)
+    return rects
+  }
+
+  for (const [cw, ch] of [[10, 20], [9, 19]]) {
+    const [upper] = capture(0x2580, cw, ch) // ▀
+    const [lower] = capture(0x2584, cw, ch) // ▄
+    assert.deepEqual(upper, { x: 0, y: 0, w: cw, h: Math.floor(ch / 2) })
+    assert.deepEqual(lower, { x: 0, y: upper.h, w: cw, h: ch - upper.h })
+    assert.deepEqual(capture(0x2588, cw, ch), [{ x: 0, y: 0, w: cw, h: ch }]) // █
+
+    let prevH = 0
+    for (let code = 0x2581; code <= 0x2588; code++) {
+      const [r] = capture(code, cw, ch)
+      assert.equal(r.y + r.h, ch)
+      assert.ok(r.h >= prevH && r.h <= ch)
+      prevH = r.h
+    }
+
+    const [left] = capture(0x258c, cw, ch)  // ▌
+    const [right] = capture(0x2590, cw, ch) // ▐
+    assert.deepEqual(left, { x: 0, y: 0, w: Math.round(cw / 2), h: ch })
+    assert.deepEqual(right, { x: left.w, y: 0, w: cw - left.w, h: ch })
+
+    // ▙ (UL+LL+LR) has LR, not UR; ▛ (UL+UR+LL) has UR, not LR.
+    const q99 = capture(0x2599, cw, ch)
+    const q9b = capture(0x259b, cw, ch)
+    assert.ok(q99.some((r) => r.x === left.w && r.y === upper.h))
+    assert.ok(!q99.some((r) => r.x === left.w && r.y === 0))
+    assert.ok(q9b.some((r) => r.x === left.w && r.y === 0))
+    assert.ok(!q9b.some((r) => r.x === left.w && r.y === upper.h))
+  }
+})
+
+test('drawGlyph renders rounded box corners (╭╮╯╰) connecting cell edge midpoints', () => {
+  const trace = (code) => {
+    const ops = []
+    const ctx = {
+      fillStyle: '', strokeStyle: '', lineWidth: 0,
+      beginPath() {},
+      moveTo(x, y) { ops.push(['move', x, y]) },
+      arcTo(x1, y1, x2, y2, r) { ops.push(['arcTo', x1, y1, x2, y2, r]) },
+      lineTo(x, y) { ops.push(['line', x, y]) },
+      stroke() { ops.push(['stroke', this.lineWidth]) },
+    }
+    assert.equal(drawGlyph(ctx, code, 0, 0, 10, 20, '#fff'), true)
+    return ops
+  }
+  assert.deepEqual(trace(0x256d), [['move', 10, 10], ['arcTo', 5, 10, 5, 20, 5], ['line', 5, 20], ['stroke', 1]])
+  assert.deepEqual(trace(0x256e), [['move', 0, 10], ['arcTo', 5, 10, 5, 20, 5], ['line', 5, 20], ['stroke', 1]])
+  assert.deepEqual(trace(0x256f), [['move', 0, 10], ['arcTo', 5, 10, 5, 0, 5], ['line', 5, 0], ['stroke', 1]])
+  assert.deepEqual(trace(0x2570), [['move', 10, 10], ['arcTo', 5, 10, 5, 0, 5], ['line', 5, 0], ['stroke', 1]])
+})
+
+test('GlPaneRenderer expands atlas tile for wide symbols (●, ○, ▸) and italic overhang', () => {
+  const { gl } = makeMockGl()
+  const draws = []
+  const metrics = {
+    '●': { width: 15.6, actualBoundingBoxLeft: -3, actualBoundingBoxRight: 13 },
+    'f': { width: 7.8, actualBoundingBoxLeft: 1.2, actualBoundingBoxRight: 9.4 },
+    'a': { width: 7.8, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 7 },
+  }
+  const noop = () => {}
+  const ctx = new Proxy({
+    globalAlpha: 1, textBaseline: 'alphabetic', fillStyle: '#000', font: '',
+    measureText: (ch) => metrics[ch],
+    fillText: (ch, x) => { draws.push({ ch, x, w: scratch.width }) },
+  }, { get: (t, k) => (k in t ? t[k] : noop) })
+  const scratch = { width: 0, height: 0, getContext: () => ctx }
+
+  const renderer = new GlPaneRenderer(makeMockCanvas(320, 80), { gl, scratchCanvas: scratch })
+  renderer.paint({
+    cursor_visible: false, cursor_row: 0, cursor_col: 0, cursor_shape: 0,
+    rows: [{
+      bg_spans: [],
+      runs: [
+        { start_col: 0, text: '● a', fg: 'Default', bg: 'Default', attrs: 0 },
+        { start_col: 3, text: 'f', fg: 'Default', bg: 'Default', attrs: ATTR.ITALIC },
+      ],
+    }],
+  }, makeEnv({ cellW: 8, cellH: 17, fontPx: 13 }))
+
+  assert.deepEqual(draws, [{ ch: '●', x: 0, w: 13 }, { ch: 'a', x: 0, w: 8 }, { ch: 'f', x: 2, w: 12 }])
+  assert.deepEqual(
+    [0, 12, 24].map((o) => [renderer.glyphBuf.data[o], renderer.glyphBuf.data[o + 2]]),
+    [[0, 13], [16, 8], [22, 12]],
+  )
+  renderer.dispose()
+})
+
+test('Canvas 2D paintPaneFrame paints all run backgrounds before any run text', () => {
+  const ops = []
+  const ctx = {
+    fillStyle: '', globalAlpha: 1, textBaseline: 'alphabetic', font: '',
+    fillRect() { ops.push('rect') },
+    fillText() { ops.push('text') },
+  }
+  const rowBg = { Rgb: { r: 24, g: 24, b: 24 } }
+  paintPaneFrame({ width: 200, height: 40, getContext: () => ctx }, {
+    cursor_visible: false, cursor_row: 0, cursor_col: 0, cursor_shape: 0,
+    rows: [{
+      bg_spans: [],
+      runs: [
+        { start_col: 0, text: '●', fg: { Rgb: { r: 80, g: 220, b: 140 } }, bg: rowBg, attrs: 0 },
+        { start_col: 1, text: ' ', fg: 'Default', bg: rowBg, attrs: 0 },
+        { start_col: 2, text: 'Ran', fg: { Rgb: { r: 230, g: 180, b: 60 } }, bg: rowBg, attrs: 1 },
+      ],
+    }],
+  }, makeEnv({ cellW: 8, cellH: 17, fontPx: 13 }))
+  assert.ok(ops.indexOf('text') > ops.lastIndexOf('rect'))
 })
