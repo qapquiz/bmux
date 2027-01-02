@@ -16,6 +16,7 @@ import {
   parseCssRgb,
   colorRgb,
 } from '../web_assets/renderer.js'
+import { StatusBar, brailleSpinner } from '../web_assets/chrome.js'
 import { THEMES } from '../web_assets/theme.js'
 
 function approxRgb(actual, expected, eps = 1e-5) {
@@ -471,6 +472,18 @@ test('GlPaneRenderer expands atlas tile for wide symbols (●, ○, ▸) and ita
     [[0, 13], [16, 8], [22, 12]],
   )
   renderer.dispose()
+})
+
+test('StatusBar.update animates braille spinner across ticks when panes are working', () => {
+  const els = Object.fromEntries(['#mode-pill', '#status-session', '#status-counts', '#status-flash']
+    .map((k) => [k, { textContent: '', className: '', dataset: {} }]))
+  const bar = new StatusBar({ querySelector: (sel) => els[sel] })
+  const sess = { session_name: 'dev', panes: [{ alive: true, status: { state: 'Working', needs_attention: false } }] }
+  bar.update(sess, 'NORMAL', 0)
+  assert.equal(els['#status-counts'].textContent, `${brailleSpinner(0)} 1 working`)
+  bar.update(sess, 'NORMAL', 1)
+  assert.equal(els['#status-counts'].textContent, `${brailleSpinner(1)} 1 working`)
+  assert.notEqual(brailleSpinner(0), brailleSpinner(1))
 })
 
 test('Canvas 2D paintPaneFrame paints all run backgrounds before any run text', () => {

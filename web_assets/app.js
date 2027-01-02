@@ -7,7 +7,7 @@ import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES
 import { measureCellMetrics, linkAt, FONT_STACK } from './renderer.js'
 import { createPaneRenderer } from './gl-renderer.js'
 import { KeyRouter } from './keymap.js'
-import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, brailleSpinner, paneDisplayName } from './chrome.js'
 import { decodeBinaryFrameDelta } from './wire.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
@@ -144,7 +144,7 @@ export class TerminalBlock {
     s.height = `${rect.height}px`
   }
 
-  renderHeader() {
+  renderHeader(tick = 0) {
     const m = this.meta
     this.dotEl.textContent = m.alive ? '●' : '○'
     this.dotEl.classList.toggle('active', m.active)
@@ -157,7 +157,10 @@ export class TerminalBlock {
     else if (st && st.state === 'Blocked') badge = `◆ ${st.kind || st.state.toLowerCase()}`
     else if (st && st.state === 'Error') badge = '✕ err'
     else if (st && st.state === 'Done' && st.needs_attention) badge = '✓ done'
-    else if (st && st.state === 'Working') badge = st.progress != null ? `⠋ ${st.progress}%` : '⠋ run'
+    else if (st && st.state === 'Working') {
+      const sp = brailleSpinner(tick)
+      badge = st.progress != null ? `${sp} ${st.progress}%` : `${sp} run`
+    }
     this.badgeEl.textContent = badge
     this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
     this.header.classList.toggle('active', m.active)
@@ -195,6 +198,7 @@ export class BlockHost {
     this.dividerDrag = null
     this.lastRatioSent = null
     this.hoverLink = null
+    this.spinTick = 0
 
     new ResizeObserver(() => this.scheduleLayout()).observe(this.stage)
     addEventListener('resize', () => this.scheduleLayout())
@@ -247,6 +251,15 @@ export class BlockHost {
       this.layoutRaf = 0
       if (this.lastFrame) this.renderFrame(this.lastFrame)
     })
+  }
+
+  tickSpinners(tick) {
+    this.spinTick = tick
+    for (const block of this.blocks.values()) {
+      if (block.meta.alive && block.meta.status?.state === 'Working') {
+        block.renderHeader(tick)
+      }
+    }
   }
 
   // Syncs BlockMeta set from one RenderFrame payload, then walks the split
@@ -340,7 +353,7 @@ export class BlockHost {
         cols: Math.max(1, Math.floor(devW / this.cellW)),
         rows: Math.max(1, Math.floor(devH / this.cellH)),
       }
-      block.renderHeader()
+      block.renderHeader(this.spinTick)
     }
     for (const p of f0.panes) {
       const block = this.blocks.get(p.pane_id)
@@ -1036,12 +1049,15 @@ const toast = new Toast($('toast'))
 let spinTick = 0
 setInterval(() => {
   spinTick++
-  if (sidebar.visible && host.lastFrame) sidebar.render(host.lastFrame.session, spinTick)
+  if (!host.lastFrame) return
+  if (sidebar.visible) sidebar.tickSpinner(spinTick)
+  statusBar.update(host.lastFrame.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
+  host.tickSpinners(spinTick)
 }, SIDEBAR_TICK_MS)
 
 host.onFrameRendered = (f0) => {
   if (sidebar.visible) sidebar.render(f0.session, spinTick)
-  statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL')
+  statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
   // Tab title + taskbar badge: surface attention when the window is hidden.
   const c = attentionCounts(f0.session)
   const n = c.blocked + c.error
@@ -1225,7 +1241,7 @@ addEventListener('keydown', (e) => {
   if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
   if (routed !== 'ignored') e.preventDefault()
   if (client.state === 'attached') {
-    statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL')
+    statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
   }
 })
 addEventListener('keyup', (e) => {

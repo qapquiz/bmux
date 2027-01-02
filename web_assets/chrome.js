@@ -130,6 +130,7 @@ export class Sidebar {
     this.onWorkspace = onWorkspace
     this.onPane = onPane
     this.collapsed = new Set() // ws ids collapsed locally
+    this.workingBadges = []    // [{ el, pane }] for smooth in-place spinner ticks
     this.sig = ''
   }
 
@@ -143,9 +144,13 @@ export class Sidebar {
   }
 
   render(session, tick) {
-    const sig = JSON.stringify([session, [...this.collapsed], Math.floor(tick / 4)])
-    if (sig === this.sig) return
+    const sig = JSON.stringify([session, [...this.collapsed]])
+    if (sig === this.sig) {
+      this.tickSpinner(tick)
+      return
+    }
     this.sig = sig
+    this.workingBadges = []
     this.el.textContent = ''
 
     session.workspaces.forEach((w, wi) => {
@@ -198,6 +203,9 @@ export class Sidebar {
     title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
     const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))
     badge.title = p.status.msg || ''
+    if (p.alive && p.status.state === 'Working') {
+      this.workingBadges.push({ el: badge, pane: p })
+    }
     title.append(badge)
     card.append(title)
 
@@ -218,6 +226,12 @@ export class Sidebar {
     actAsButton(card, () => this.onPane && this.onPane(p.id))
     return card
   }
+
+  tickSpinner(tick) {
+    for (const { el: badge, pane } of this.workingBadges) {
+      badge.textContent = paneBadge(pane, tick)
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -236,12 +250,12 @@ export class StatusBar {
 
   // Flash text is owned by the client's flash callback; `update` covers the
   // session-derived segments only.
-  update(session, mode) {
+  update(session, mode, tick = 0) {
     const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0 }
     let countText = '✓ all clear'
     if (counts.blocked) countText = `◆ ${counts.blocked} blocked`
     else if (counts.error) countText = `✕ ${counts.error} error`
-    else if (counts.working) countText = `⠋ ${counts.working} working`
+    else if (counts.working) countText = `${brailleSpinner(tick)} ${counts.working} working`
     const sig = `${mode}|${session ? session.session_name : ''}|${countText}`
     if (sig === this.sig) return
     this.sig = sig
