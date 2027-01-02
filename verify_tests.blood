@@ -3649,3 +3649,297 @@ test "verify: FrameDelta diff/apply round-trip reconstructs every RenderFrame fi
         true
     }
 }
+
+// ============================================================================
+// 19. Binary FrameDelta v1 Reference Decoder & Codec Property (P4.2)
+// ============================================================================
+
+priv fn bin_read_u8(data: [u8], mut pos: u64) -> Result<u8, str> {
+    if pos >= data.len() { return .Err("unexpected EOF") }
+    let b = data[pos]
+    pos += 1u64
+    .Ok(b)
+}
+
+priv fn bin_read_uvar(data: [u8], mut pos: u64) -> Result<u64, str> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u64 = 0u64
+    while count < 10u64 {
+        if pos >= data.len() { return .Err("truncated uvar") }
+        let b = data[pos]
+        pos += 1u64
+        let low = (b & 0x7Fu8).to_u64()
+        if count == 9u64 && low > 1u64 {
+            return .Err("uvar overflow (>64 bits)")
+        }
+        val |= low << shift
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(val)
+        }
+        shift += 7u64
+        count += 1u64
+    }
+    .Err("uvar overflow (>10 bytes)")
+}
+
+priv fn bin_read_color(data: [u8], mut pos: u64) -> Result<WireColor, str> {
+    let tag = bin_read_u8(data, mut pos)?
+    match tag {
+        0x00u8 => .Ok(.Default)
+        0x01u8 => {
+            let idx = bin_read_u8(data, mut pos)?
+            .Ok(.Indexed(idx))
+        }
+        0x02u8 => {
+            let r = bin_read_u8(data, mut pos)?
+            let g = bin_read_u8(data, mut pos)?
+            let b = bin_read_u8(data, mut pos)?
+            .Ok(.Rgb { r, g, b })
+        }
+        _ => .Err("invalid WireColor tag")
+    }
+}
+
+priv fn bin_read_utf8(data: [u8], mut pos: u64) -> Result<str, str> {
+    let len = bin_read_uvar(data, mut pos)?
+    if len > data.len() - pos { return .Err("truncated string") }
+    let s = std.text.from_utf8_slice(data[pos..pos + len]) catch {
+        std.Malformed { .. } => return .Err("invalid utf-8")
+    }
+    pos += len
+    .Ok(s)
+}
+
+/// Reference Blood decoder for `BMUX Binary FrameDelta v1` (test-only; never exported).
+priv fn decode_frame_delta_bin(data: [u8]) -> Result<FrameDelta, str> {
+    let pos: u64 = 0u64
+    let magic = bin_read_u8(data, mut pos)?
+    if magic != 0x42u8 { return .Err("bad magic") }
+    let version = bin_read_u8(data, mut pos)?
+    if version != 0x01u8 { return .Err("unsupported version") }
+    let seq = bin_read_uvar(data, mut pos)?
+    let pane_count = bin_read_uvar(data, mut pos)?
+
+    let panes: Vec<WirePaneDelta> = []
+    for _ in 0u64..pane_count {
+        let pane_id = bin_read_uvar(data, mut pos)?
+        let flags = bin_read_u8(data, mut pos)?
+        if (flags & 0xF8u8) != 0u8 { return .Err("non-zero reserved pane flags") }
+        let cursor_shape = bin_read_u8(data, mut pos)?
+        let mouse_tracking = bin_read_u8(data, mut pos)?
+        let cursor_row = bin_read_uvar(data, mut pos)?
+        let cursor_col = bin_read_uvar(data, mut pos)?
+        let scrollback_len = bin_read_uvar(data, mut pos)?
+        let scroll_offset = bin_read_uvar(data, mut pos)?
+        let row_count = bin_read_uvar(data, mut pos)?
+
+        let row_idx: Vec<u64> = []
+        let rows: Vec<WireRow> = []
+        for _ in 0u64..row_count {
+            let idx = bin_read_uvar(data, mut pos)?
+            let rflags = bin_read_u8(data, mut pos)?
+            if (rflags & 0xF8u8) != 0u8 { return .Err("non-zero reserved row flags") }
+
+            let bg_spans: Vec<WireBgSpan> = []
+            if (rflags & 0x01u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let end_col = bin_read_uvar(data, mut pos)?
+                    let color = bin_read_color(data, mut pos)?
+                    bg_spans.push(WireBgSpan { start_col, end_col, color })
+                }
+            }
+
+            let runs: Vec<WireRun> = []
+            if (rflags & 0x02u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let attrs_u64 = bin_read_uvar(data, mut pos)?
+                    if attrs_u64 > 65_535u64 { return .Err("attrs overflow (>65535)") }
+                    let fg = bin_read_color(data, mut pos)?
+                    let bg = bin_read_color(data, mut pos)?
+                    let text = bin_read_utf8(data, mut pos)?
+                    runs.push(WireRun { start_col, text, fg, bg, attrs: attrs_u64.to_u16() })
+                }
+            }
+
+            let links: Vec<WireLinkSpan> = []
+            if (rflags & 0x04u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let end_col = bin_read_uvar(data, mut pos)?
+                    let uri = bin_read_utf8(data, mut pos)?
+                    links.push(WireLinkSpan { start_col, end_col, uri })
+                }
+            }
+
+            row_idx.push(idx)
+            rows.push(WireRow { bg_spans: move bg_spans, runs: move runs, links: move links })
+        }
+
+        panes.push(WirePaneDelta {
+            pane_id,
+            cursor_visible: (flags & 0x01u8) != 0u8,
+            cursor_row,
+            cursor_col,
+            cursor_shape,
+            scrollback_len,
+            scroll_offset,
+            mouse_tracking,
+            alt_screen: (flags & 0x02u8) != 0u8,
+            kitty_event_types: (flags & 0x04u8) != 0u8,
+            row_idx: move row_idx,
+            rows: move rows,
+        })
+    }
+
+    if pos != data.len() { return .Err("trailing bytes") }
+    .Ok(FrameDelta { seq, panes: move panes })
+}
+
+priv fn gen_wire_color(mut t: std.Tape) -> WireColor {
+    let kind = t.pick(3u64)
+    if kind == 0u64 { return .Default }
+    if kind == 1u64 { return .Indexed(t.uint_span(0u64, 255u64).to_u8()) }
+    .Rgb {
+        r: t.uint_span(0u64, 255u64).to_u8(),
+        g: t.uint_span(0u64, 255u64).to_u8(),
+        b: t.uint_span(0u64, 255u64).to_u8(),
+    }
+}
+
+priv fn gen_uvar_u64(mut t: std.Tape) -> u64 {
+    let tier = t.pick(4u64)
+    if tier == 0u64 { return t.uint_span(0u64, 127u64) }
+    if tier == 1u64 { return t.uint_span(128u64, 65_535u64) }
+    if tier == 2u64 { return 5_000_000_000u64 + t.uint_span(0u64, 1_000_000u64) }
+    std.u64.MAX - t.uint_span(0u64, 1000u64)
+}
+
+test "verify: binary FrameDelta codec round-trips arbitrary deltas and rejects corruption"(seed: u64) {
+    // Reject reserved pane flags (bit 3 = 0x08) and invalid WireColor tag (0x03).
+    let bad_flags = std.bytes.Bytes.new()
+    bad_flags.push_bytes([0x42u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x08u8])
+    bad_flags.push_bytes([0u8; 7])
+    assert decode_frame_delta_bin(bad_flags.view_of()) is .Err
+
+    let bad_color = std.bytes.Bytes.new()
+    bad_color.push_bytes([0x42u8, 0x01u8, 0x01u8, 0x01u8])
+    bad_color.push_bytes([0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])
+    bad_color.push_bytes([0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x03u8])
+    assert decode_frame_delta_bin(bad_color.view_of()) is .Err
+
+    verify.property(verify.TrialOptions { seed: 9601u64 + seed, trials: 120u64, name: "bmux.protocol.bin_frame_delta" }) { mut t =>
+        let n_panes = t.uint_span(0u64, 3u64)
+        let panes: Vec<WirePaneDelta> = []
+        let has_non_empty_row = false
+
+        for _ in 0u64..n_panes {
+            let n_rows = if t.bool() { 0u64 } else { t.uint_span(0u64, 4u64) }
+            let row_idx: Vec<u64> = []
+            let rows: Vec<WireRow> = []
+            for ri in 0u64..n_rows {
+                row_idx.push(ri * t.uint_span(1u64, 4u64))
+                let is_empty = t.bool()
+                if is_empty {
+                    rows.push(WireRow { bg_spans: [], runs: [], links: [] })
+                } else {
+                    has_non_empty_row = true
+                    let bg_spans: Vec<WireBgSpan> = []
+                    let n_bg = t.uint_span(0u64, 2u64)
+                    for _ in 0u64..n_bg {
+                        let s = t.uint_span(0u64, 80u64)
+                        bg_spans.push(WireBgSpan {
+                            start_col: s,
+                            end_col: s + t.uint_span(1u64, 40u64),
+                            color: gen_wire_color(mut t),
+                        })
+                    }
+                    let runs: Vec<WireRun> = []
+                    let n_runs = t.uint_span(0u64, 2u64)
+                    for _ in 0u64..n_runs {
+                        let text = if t.bool() { t.utf8(18u64) } else { t.ascii(16u64) }
+                        runs.push(WireRun {
+                            start_col: t.uint_span(0u64, 120u64),
+                            text,
+                            fg: gen_wire_color(mut t),
+                            bg: gen_wire_color(mut t),
+                            attrs: t.uint_span(0u64, 1023u64).to_u16(),
+                        })
+                    }
+                    let links: Vec<WireLinkSpan> = []
+                    if t.bool() {
+                        let s = t.uint_span(0u64, 40u64)
+                        links.push(WireLinkSpan {
+                            start_col: s,
+                            end_col: s + t.uint_span(1u64, 20u64),
+                            uri: "https://example.com/${t.ascii(8u64)}",
+                        })
+                    }
+                    rows.push(WireRow { bg_spans: move bg_spans, runs: move runs, links: move links })
+                }
+            }
+            panes.push(WirePaneDelta {
+                pane_id: gen_uvar_u64(mut t),
+                cursor_visible: t.bool(),
+                cursor_row: t.uint_span(0u64, 200u64),
+                cursor_col: t.uint_span(0u64, 300u64),
+                cursor_shape: t.uint_span(0u64, 6u64).to_u8(),
+                scrollback_len: gen_uvar_u64(mut t),
+                scroll_offset: t.uint_span(0u64, 10_000u64),
+                mouse_tracking: t.uint_span(0u64, 4u64).to_u8(),
+                alt_screen: t.bool(),
+                kitty_event_types: t.bool(),
+                row_idx: move row_idx,
+                rows: move rows,
+            })
+        }
+
+        let delta = FrameDelta { seq: gen_uvar_u64(mut t), panes: move panes }
+        let bin = std.bytes.Bytes.new()
+        encode_frame_delta_bin(delta, mut bin)
+        let bv = bin.view_of()
+
+        // Lossless round-trip.
+        let .Ok(decoded) = decode_frame_delta_bin(bv) else { return false }
+        if decoded != delta { return false }
+
+        // Binary encoding must be strictly smaller than JSON on non-empty row deltas.
+        if has_non_empty_row {
+            let json_bytes = std.json.encode(IpcResponse.FrameDelta(delta))
+            if bv.len() >= json_bytes.len() { return false }
+        }
+
+        // Truncated prefixes must fail cleanly without trapping.
+        if bv.len() > 0u64 {
+            let cut = t.uint_span(0u64, bv.len() - 1u64)
+            if !(decode_frame_delta_bin(bv[0u64..cut]) is .Err) { return false }
+        }
+
+        // Flipped magic / version and trailing byte must fail (reusing one scratch buffer).
+        let scratch = std.bytes.Bytes.with_capacity(bv.len() + 1u64)
+        scratch.push_bytes(bv)
+        let s0 = scratch.slice_mut(0u64, 1u64)
+        s0[0u64] = 0x43u8
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+        let s1 = scratch.slice_mut(0u64, 2u64)
+        s1[0u64] = 0x42u8
+        s1[1u64] = 0x02u8
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+        let s2 = scratch.slice_mut(1u64, 2u64)
+        s2[0u64] = 0x01u8
+        scratch.push_byte(0x00u8)
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+
+        // Random garbage bytes must return .Err (or succeed only if accidentally valid) without trapping.
+        let rlen = t.uint_span(0u64, 32u64)
+        let garbage = std.bytes.Bytes.new()
+        for _ in 0u64..rlen { garbage.push_byte(t.uint_span(0u64, 255u64).to_u8()) }
+        let _ = decode_frame_delta_bin(garbage.view_of())
+        true
+    }
+}
