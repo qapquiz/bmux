@@ -122,8 +122,8 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 | Variant | Exact JSON Wire Shape | Attached Reply | Notes |
 |---|---|---|---|
 | `Ping` | `"Ping"` | `Pong` | Health / liveness check & version handshake. |
-| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. Set **`native_layout: true`** for `bmux web` (default `false` for TUI). When `native_layout: true`, initial auto-created pane uses exact `(cols, rows)` without TUI sidebar/header subtraction. |
-| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` | Updates client viewport (TUI sizing, or optional fallback stage dims for `FocusDirection` on native clients). `native_layout` defaults to `false` (sticky once `true`). |
+| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool,"row_diff":bool}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. Set **`native_layout: true`** for `bmux web` (default `false` for TUI) and **`row_diff: true`** to opt into `FrameDelta` pushes (both default `false`). When `native_layout: true`, initial auto-created pane uses exact `(cols, rows)` without TUI sidebar/header subtraction. |
+| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool,"row_diff":bool}}` | `Frame` | Updates client viewport (TUI sizing, or optional fallback stage dims for `FocusDirection` on native clients). `native_layout` and `row_diff` default to `false` (each is sticky once `true`). |
 | `SetPaneSizes` | `{"SetPaneSizes":{"sizes":[{"pane_id":u64,"cols":u16,"rows":u16},...]}}` | `Frame` | **PWA primary resize API.** Sets exact 1:1 `(cols, rows)` (clamped `>= 1`, unknown `pane_id`s ignored) per pane for this client, triggers per-pane multi-client negotiation + PTY/VT resize, and pushes an urgent `Frame`. |
 | `Detach` | `"Detach"` | `"Ok"` | Leaves streaming mode, re-negotiates remaining clients, closes connection after flush. |
 | `SetColorScheme` | `{"SetColorScheme":{"light":bool}}` | *(none)* | Updates `vt.Terminal.set_color_scheme` and emits DEC 2031 (`CSI ? 997 ; 1/2 n`) to subscribed child panes. |
@@ -168,6 +168,7 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 | `Error` | `{"Error":{"message":str}}` | Malformed JSON or failed request. |
 | `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`bmux web` requires `version >= 0.1.15`; empty on `< 0.1.13` daemons). |
 | `Frame` | `{"Frame":{"0":RenderFrame}}` | Streaming frame push to attached clients. |
+| `FrameDelta` | `{"FrameDelta":{"0":FrameDelta}}` | Row-dirty delta push when `row_diff: true` and no structural field changed. |
 | `Yanked` | `{"Yanked":{"pane_id":u64,"text":str}}` | Reply to `YankPane`/`YankSelection`, **or unsolicited broadcast** when any child pane writes to clipboard via OSC 52 or Kitty OSC 5522! |
 | `Session` | `{"Session":{"0":SessionSnapshot}}` | Reply to `"ListSession"`. |
 | `Event` | `{"Event":{"0":DaemonEvent}}` | Streaming event push for `SubscribeEvents`. |
@@ -285,6 +286,26 @@ WirePaneFrame {
     alt_screen: bool,             // true when child is on DECSET 1049/47 alternate screen
     kitty_event_types: bool,      // true when child requested Kitty release/repeat events
     rows: Vec<WireRow>,           // Length == inner terminal height
+}
+
+FrameDelta {
+    seq: u64,
+    panes: Vec<WirePaneDelta>,    // Only panes with changed rows or changed cursor/scroll/mode metadata
+}
+
+WirePaneDelta {
+    pane_id: u64,
+    cursor_visible: bool,
+    cursor_row: u64,
+    cursor_col: u64,
+    cursor_shape: u8,
+    scrollback_len: u64,
+    scroll_offset: u64,
+    mouse_tracking: u8,
+    alt_screen: bool,
+    kitty_event_types: bool,
+    row_idx: Vec<u64>,            // Ascending indices into cached `WirePaneFrame.rows`
+    rows: Vec<WireRow>,           // Replacement rows aligned 1:1 with `row_idx`
 }
 
 WireRow      { bg_spans: Vec<WireBgSpan>, runs: Vec<WireRun>, links?: Vec<WireLinkSpan> }
@@ -643,8 +664,6 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), th
   - [x] Block headers: `●`/`○` active dot, name/ID + title + dimmed `— app` subtitle, `[Z]` zoom + `[+N]` scrollback pills, exited `exit N` / OSC 7501 state badges, attention tint.
   - [x] Bottom status bar: mode pill (`NORMAL`/`^B` prefix live), `bmux:<session>` chip, icon-prefixed attention counts (`◆ N blocked` / `✕ N error` / `⠋ N working` / `✓ all clear`), flash message, hints + Attention Triage Overlay (`Ctrl+b A`: tier-ordered items, `j/k/arrows`, `Enter` → FocusPane + AckStatus, `a` ack, `Esc/q`).
 - [x] **P2.2 Mouse, selection & OSC 8 hyperlinks `[DONE]`:** per-canvas pointer routing with the spec's precedence (shell chrome → `Shift`/`Alt` bypass or untracked child → child forwarding): drag = char selection, double-click = word, triple-click = line, via `YankSelection { kind, anchor_scroll_offset: null }`; normalized precision wheel (pixel/line/page → accumulated 3-row `ScrollPane` steps for bmux, buttons 64/65 `PaneInput.Mouse` for tracked children); tracked/alt-screen children receive press/drag/release with focus-on-click; `Ctrl+Click` opens `http(s)` OSC 8 links (`linkAt` hover underline + pointer cursor). Keyboard copy mode (`Ctrl+b [`) stays deferred (flashes its landing phase).
-- [ ] **P2.2 Mouse, selection & OSC 8 hyperlinks:**
-  - Shell hit-tests sidebar, pixel dividers (`SetSplitRatio`), and block headers, routing content-rect pointer/wheel events in block-local pixels to `TerminalBlock` (drag/double/triple-click selection via `YankSelection`, normalized precision wheel scroll via `ScrollPane`, child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass, and `Ctrl+Click` opening of `WireRow.links` OSC 8 hyperlinks after `http:`/`https:` validation).
 - [x] **P2.3 Clipboard & OSC 52 bridge `[DONE]`:** incoming `IpcResponse.Yanked` (drag selection, `YankPane`, child OSC 52 / Kitty OSC 5522) writes to `navigator.clipboard.writeText()` with a `copied N chars` flash and the click-to-copy toast fallback when an unfocused tab denies the write; paste via `Ctrl+Shift+V`, native paste events, and IME commits through `PaneInput.Paste`.
 - [x] **P2.4 Live theme & OS appearance sync `[DONE]`:** all 10 built-in presets ported (chrome tokens extracted mechanically from `theme.blood`; canonical per-theme terminal palettes); `Ctrl+b T` cycles (pinned), `Ctrl+b r` resets to system; `matchMedia('(prefers-color-scheme: dark)')` keeps unpinned themes tracking the OS — each switch updates CSS custom properties + `<meta name="theme-color">` + repaints canvases and sends `SetColorScheme` (DEC 2031 to subscribed children).
   - Port all 10 built-in presets from `theme.blood`, support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `matchMedia('(prefers-color-scheme: dark)')` → `theme = "auto"` + CSS custom properties + `<meta name="theme-color">` + `SetColorScheme`.
