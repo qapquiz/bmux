@@ -509,7 +509,7 @@ pub fn diff_wire_rows(prev: [WireRow], next: [WireRow]) -> RowDiff {
     let rows: Vec<WireRow> = []
     let i: u64 = 0u64
     while i < next.len() {
-        if i >= prev.len() || prev[i] != next[i] {
+        if prev[i] != next[i] {
             idx.push(i)
             rows.push(next[i].clone())
         }
@@ -534,4 +534,73 @@ pub fn normalize_session_identity(snap: SessionSnapshot) -> SessionSnapshot {
     }
     out.panes = move panes
     out
+}
+
+/// Pure P4.1 frame differ: returns `(.Some(.Frame(..)), next_cache)` on the
+/// first frame or any structural change, `(.None, next_cache)` when nothing
+/// visible changed, or `(.Some(.FrameDelta(..)), next_cache)` carrying only
+/// changed rows and updated pane metadata.
+pub fn diff_render_frame(
+    prev: Option<RenderFrame>,
+    move frame: RenderFrame,
+) -> (Option<IpcResponse>, RenderFrame) {
+    let norm_session = normalize_session_identity(frame.session)
+    let next_cache = RenderFrame {
+        seq: frame.seq,
+        cols: frame.cols,
+        rows: frame.rows,
+        sidebar_visible: frame.sidebar_visible,
+        sidebar_width: frame.sidebar_width,
+        session: norm_session,
+        layout_tree: frame.layout_tree.clone(),
+        dividers: frame.dividers.clone(),
+        panes: frame.panes.clone(),
+    }
+    let .Some(prev_s) = prev else {
+        return (.Some(.Frame(move frame)), move next_cache)
+    }
+    if prev_s.cols != frame.cols
+        || prev_s.rows != frame.rows
+        || prev_s.sidebar_visible != frame.sidebar_visible
+        || prev_s.sidebar_width != frame.sidebar_width
+        || prev_s.session != next_cache.session
+        || prev_s.layout_tree != frame.layout_tree
+        || prev_s.dividers != frame.dividers
+        || prev_s.panes.len() != frame.panes.len()
+    {
+        return (.Some(.Frame(move frame)), move next_cache)
+    }
+
+    let deltas: Vec<WirePaneDelta> = []
+    for i in 0u64..frame.panes.len() {
+        let pp = prev_s.panes[i]
+        let pf = frame.panes[i]
+        if pp.pane_id != pf.pane_id || pp.rect != pf.rect {
+            return (.Some(.Frame(move frame)), move next_cache)
+        }
+        if pp == pf { continue }
+        match diff_wire_rows(pp.rows.view_of(), pf.rows.view_of()) {
+            .Full => return (.Some(.Frame(move frame)), move next_cache)
+            .Delta { idx, rows } => {
+                deltas.push(WirePaneDelta {
+                    pane_id: pf.pane_id,
+                    cursor_visible: pf.cursor_visible,
+                    cursor_row: pf.cursor_row,
+                    cursor_col: pf.cursor_col,
+                    cursor_shape: pf.cursor_shape,
+                    scrollback_len: pf.scrollback_len,
+                    scroll_offset: pf.scroll_offset,
+                    mouse_tracking: pf.mouse_tracking,
+                    alt_screen: pf.alt_screen,
+                    kitty_event_types: pf.kitty_event_types,
+                    row_idx: move idx,
+                    rows: move rows,
+                })
+            }
+        }
+    }
+    if deltas.is_empty() {
+        return (.None, move next_cache)
+    }
+    (.Some(.FrameDelta(FrameDelta { seq: frame.seq, panes: move deltas })), move next_cache)
 }
