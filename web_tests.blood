@@ -153,6 +153,7 @@ test "embedded assets match web_assets/ on disk" {
         assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/theme.js")?
         assert (web_asset_bytes("/wire.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/wire.js")?
         assert (web_asset_bytes("/renderer.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/renderer.js")?
+        assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/gl-renderer.js")?
         assert (web_asset_bytes("/keymap.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/keymap.js")?
         assert (web_asset_bytes("/chrome.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/chrome.js")?
         assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/app.js")?
@@ -235,6 +236,8 @@ test "embedded asset lookup covers the PWA shell routes" {
     assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export const THEMES")
     assert (web_asset_bytes("/wire.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function decodeBinaryFrameDelta")
     assert (web_asset_bytes("/renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function paintPaneFrame")
+    assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class GlPaneRenderer")
+    assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function createPaneRenderer")
     assert (web_asset_bytes("/keymap.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class KeyRouter")
     assert (web_asset_bytes("/chrome.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class TriageOverlay")
     assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()?.contains("catppuccinMocha")
@@ -247,6 +250,7 @@ test "embedded asset lookup covers the PWA shell routes" {
     assert sw.contains("'/keymap.js'")
     assert sw.contains("'/chrome.js'")
     assert sw.contains("'/renderer.js'")
+    assert sw.contains("'/gl-renderer.js'")
     assert sw.contains("'/wire.js'")
     assert !sw.contains("'/nosuch.js'")
     let icon_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()

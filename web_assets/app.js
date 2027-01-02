@@ -4,7 +4,8 @@
 // clipboard bridge, live theme sync). Zero-npm ES module served by `bmux web`.
 
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
-import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
+import { measureCellMetrics, linkAt, FONT_STACK } from './renderer.js'
+import { createPaneRenderer } from './gl-renderer.js'
 import { KeyRouter } from './keymap.js'
 import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
 import { decodeBinaryFrameDelta } from './wire.js'
@@ -21,6 +22,8 @@ const PAD_Y = 4
 let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persisted in bmux.web.prefs
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
+const rendererParam = new URLSearchParams(location.search).get('renderer')
+const rendererMode = rendererParam === '2d' || rendererParam === 'gl' ? rendererParam : 'auto'
 
 // Mouse event kinds + selection kinds (wire constants).
 const MOUSE = { PRESS: 0, RELEASE: 1, DRAG: 2, MOVE: 3, SCROLL_UP: 4, SCROLL_DOWN: 5 }
@@ -84,7 +87,7 @@ export class BlockMeta {
 }
 
 export class TerminalBlock {
-  constructor(meta) {
+  constructor(meta, onFallback) {
     this.kind = BlockKind.Terminal
     this.meta = meta
     this.root = document.createElement('div')
@@ -104,6 +107,28 @@ export class TerminalBlock {
     this.contentRect = null
     this.cellDims = { cols: 0, rows: 0 }
     this.frame = null
+    this._onFallback = onFallback || null
+    this.renderer = createPaneRenderer(this.canvas, rendererMode, () => this.fallbackTo2d())
+  }
+
+  fallbackTo2d() {
+    if (this.renderer && this.renderer.backend === '2d') return
+    this.renderer?.dispose()
+    const next = document.createElement('canvas')
+    next.width = this.canvas.width
+    next.height = this.canvas.height
+    next.style.width = this.canvas.style.width
+    next.style.height = this.canvas.style.height
+    this.canvas.replaceWith(next)
+    this.canvas = next
+    this.renderer = createPaneRenderer(next, '2d')
+    if (this._onFallback) this._onFallback(this)
+  }
+
+  dispose() {
+    this.renderer?.dispose()
+    this.renderer = null
+    this.root.remove()
   }
 
   // The shell assigns each visible block its pixel rect; the terminal canvas
@@ -239,7 +264,7 @@ export class BlockHost {
 
     for (const [id, block] of this.blocks) {
       if (!activeIds.has(id)) {
-        block.root.remove()
+        block.dispose()
         this.blocks.delete(id)
         this.lastSizes.delete(id)
       }
@@ -248,7 +273,13 @@ export class BlockHost {
       if (!activeIds.has(p.id)) continue
       let block = this.blocks.get(p.id)
       if (!block) {
-        block = new TerminalBlock(new BlockMeta({ id: p.id, workspaceId: p.workspace_id }))
+        block = new TerminalBlock(
+          new BlockMeta({ id: p.id, workspaceId: p.workspace_id }),
+          (b) => {
+            this.wireCanvasMouse(b)
+            this.scheduleLayout()
+          },
+        )
         this.blocks.set(p.id, block)
         this.blocksEl.append(block.root)
         this.wireBlockMouse(block)
@@ -316,7 +347,7 @@ export class BlockHost {
       if (!block || !block.rect) continue
       block.frame = p
       const env = this.paintEnv(p.pane_id, block)
-      paintPaneFrame(block.canvas, p, env)
+      block.renderer.paint(p, env)
       const prev = this.lastSizes.get(p.pane_id)
       if (!prev || prev.cols !== block.cellDims.cols || prev.rows !== block.cellDims.rows) {
         this.lastSizes.set(p.pane_id, { ...block.cellDims })
@@ -503,12 +534,16 @@ export class BlockHost {
 
   // --- per-canvas mouse wiring (selection, child forwarding, links, wheel) ---
 
-  wireBlockMouse(block) {
+  wireCanvasMouse(block) {
     const canvas = block.canvas
     canvas.addEventListener('pointerdown', (e) => this.onBlockPointerDown(e, block))
     canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
     canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
     canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+  }
+
+  wireBlockMouse(block) {
+    this.wireCanvasMouse(block)
     block.header.addEventListener('pointerdown', () => this.focusIfInactive(block))
   }
 
@@ -1246,6 +1281,8 @@ addEventListener('pointercancel', () => {
 window.__bmux = {
   client, host, router, sidebar, statusBar, triage, toast,
   BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions,
+  rendererMode,
+  rendererBackend: () => host.blocks.values().next().value?.renderer?.backend ?? (rendererMode === '2d' ? '2d' : null),
 }
 
 if ('serviceWorker' in navigator) {

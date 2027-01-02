@@ -409,6 +409,7 @@ pub fn web_asset_bytes(path: str) -> Option<std.bytes.Bytes> {
     if path == "/chrome.js" { return web_text_asset(WEB_CHROME_JS) }
     if path == "/keymap.js" { return web_text_asset(WEB_KEYMAP_JS) }
     if path == "/renderer.js" { return web_text_asset(WEB_RENDERER_JS) }
+    if path == "/gl-renderer.js" { return web_text_asset(WEB_GL_RENDERER_JS) }
     if path == "/theme.js" { return web_text_asset(WEB_THEME_JS) }
     if path == "/wire.js" { return web_text_asset(WEB_WIRE_JS) }
     .None

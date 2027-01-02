@@ -11,6 +11,7 @@ const SHELL = [
   '/chrome.js',
   '/keymap.js',
   '/renderer.js',
+  '/gl-renderer.js',
   '/theme.js',
   '/wire.js',
   '/manifest.webmanifest',

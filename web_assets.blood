@@ -91,6 +91,7 @@ const SHELL = [
   '/chrome.js',
   '/keymap.js',
   '/renderer.js',
+  '/gl-renderer.js',
   '/theme.js',
   '/wire.js',
   '/manifest.webmanifest',
@@ -1484,12 +1485,84 @@ export const LINE_HEIGHT = 1.25
 
 const CUBE = [0, 95, 135, 175, 215, 255]
 
+// Precomputed [r, g, b] in 0..1 for xterm-256 cube (16..231) and grayscale (232..255).
+const XTERM256_RGB = (() => {
+  const lut = new Array(256)
+  for (let n = 16; n < 232; n++) {
+    const i = n - 16
+    lut[n] = [CUBE[(i / 36) | 0] / 255, CUBE[((i / 6) | 0) % 6] / 255, CUBE[i % 6] / 255]
+  }
+  for (let n = 232; n < 256; n++) {
+    const v = (8 + (n - 232) * 10) / 255
+    lut[n] = [v, v, v]
+  }
+  return lut
+})()
+
 export const ATTR = Object.freeze({
   BOLD: 1, DIM: 2, ITALIC: 4, UNDERLINE: 8, BLINK: 16, REVERSE: 32,
   HIDDEN: 64, STRIKE: 128, UNDERCURL: 256, OVERLINE: 512,
 })
 
 const DIM_ALPHA = 0.6
+
+// Parses "#RRGGBB", "#RGB", or "rgb(r,g,b)" into [r, g, b] in 0..1.
+export function parseCssRgb(str) {
+  if (typeof str !== 'string') return [0, 0, 0]
+  const s = str.trim()
+  if (s[0] === '#') {
+    if (s.length === 7) {
+      const n = parseInt(s.slice(1), 16)
+      if (!Number.isNaN(n)) return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+    } else if (s.length === 4) {
+      const r = parseInt(s[1], 16)
+      const g = parseInt(s[2], 16)
+      const b = parseInt(s[3], 16)
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return [(r * 17) / 255, (g * 17) / 255, (b * 17) / 255]
+      }
+    }
+  } else if (s.startsWith('rgb')) {
+    const m = /rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/i.exec(s)
+    if (m) return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255]
+  }
+  return [0, 0, 0]
+}
+
+const PALETTE_RGB_CACHE = new WeakMap()
+
+// Lazily caches parsed [r, g, b] arrays by palette identity so hot render loops never parse strings or mutate frozen objects.
+export function paletteRgb(pal) {
+  let rgb = PALETTE_RGB_CACHE.get(pal)
+  if (rgb) return rgb
+  const ansi = new Array(16)
+  for (let i = 0; i < 16; i++) ansi[i] = parseCssRgb(pal.ansi?.[i])
+  rgb = {
+    termFg: parseCssRgb(pal.termFg),
+    termBg: parseCssRgb(pal.termBg),
+    cursorBg: parseCssRgb(pal.cursorBg),
+    cursorFg: parseCssRgb(pal.cursorFg),
+    selection: parseCssRgb(pal.selection),
+    selectionFg: parseCssRgb(pal.selectionFg),
+    ansi,
+  }
+  PALETTE_RGB_CACHE.set(pal, rgb)
+  return rgb
+}
+
+// Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}) to [r, g, b] in 0..1.
+export function colorRgb(wire, pal, isFg) {
+  const rgb = paletteRgb(pal)
+  if (wire == null || wire === 'Default') return isFg ? rgb.termFg : rgb.termBg
+  if (wire.Indexed) {
+    const n = wire.Indexed['0']
+    if (n < 16) return rgb.ansi[n]
+    if (n < 256) return XTERM256_RGB[n]
+    return isFg ? rgb.termFg : rgb.termBg
+  }
+  if (wire.Rgb) return [wire.Rgb.r / 255, wire.Rgb.g / 255, wire.Rgb.b / 255]
+  return isFg ? rgb.termFg : rgb.termBg
+}
 
 // Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}).
 export function colorOf(wire, pal, isFg) {
@@ -1729,7 +1802,7 @@ export function visualWidth(text) {
   return w
 }
 
-function isWide(c) {
+export function isWide(c) {
   return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf && c !== 0x303f) ||
     (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
     (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) ||
@@ -2012,6 +2085,619 @@ export function linkAt(rows, col, row) {
 }
 "##
 
+/// WebGL2 instanced glyph-atlas pane renderer.
+pub const WEB_GL_RENDERER_JS: str = r##"// bmux web — WebGL2 instanced glyph-atlas pane renderer (P4.3).
+// Shares color/glyph helpers from renderer.js with zero duplication, packs
+// glyphs lazily into a 1024x1024 RGBA8 atlas via texSubImage2D (zero
+// getImageData readback), and renders each frame in 2-3 instanced draw calls.
+
+import {
+  FONT_STACK, ATTR, isWide, visualWidth, drawGlyph,
+  colorRgb, paletteRgb, paintPaneFrame,
+} from './renderer.js'
+
+const ATLAS_SIZE = 1024
+const FLOATS_PER_QUAD = 8   // a_rect(4) + a_color(4)
+const FLOATS_PER_GLYPH = 12 // a_rect(4) + a_uv(4) + a_color(4)
+const DIM_ALPHA = 0.6
+
+// True for pictographic/emoji code points or variation-selector emoji sequences,
+// keeping BMP symbols (✓, ◆, ✕, ⠋, box drawing, braille) monochrome-tinted.
+export function isColorEmoji(ch, code = ch ? ch.codePointAt(0) : 0) {
+  return code >= 0x1f300 || (typeof ch === 'string' && ch.includes('\ufe0f'))
+}
+
+// Pure shelf rectangle packer with configurable padding (default 1 px) so
+// neighboring glyphs never bleed into each other.
+export class AtlasPacker {
+  constructor(width = ATLAS_SIZE, height = ATLAS_SIZE, padding = 1) {
+    this.width = width
+    this.height = height
+    this.padding = padding
+    this.x = 0
+    this.y = 0
+    this.shelfH = 0
+  }
+
+  alloc(w, h) {
+    if (w <= 0 || h <= 0 || w > this.width || h > this.height) return null
+    if (this.x + w > this.width) {
+      this.y += this.shelfH + this.padding
+      this.x = 0
+      this.shelfH = 0
+    }
+    if (this.y + h > this.height) return null
+    const pos = { x: this.x, y: this.y }
+    this.x += w + this.padding
+    if (h > this.shelfH) this.shelfH = h
+    return pos
+  }
+
+  reset() {
+    this.x = 0
+    this.y = 0
+    this.shelfH = 0
+  }
+}
+
+const QUAD_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in vec4 a_color;
+uniform vec2 u_res;
+out vec4 v_color;
+void main() {
+  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 px = a_rect.xy + corner * a_rect.zw;
+  vec2 clip = (px / u_res) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_color = a_color;
+}`
+
+const QUAD_FS = `#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 outColor;
+void main() {
+  outColor = v_color;
+}`
+
+const GLYPH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in vec4 a_uv;
+layout(location = 2) in vec4 a_color;
+uniform vec2 u_res;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 px = a_rect.xy + corner * a_rect.zw;
+  vec2 clip = (px / u_res) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_uv = mix(a_uv.xy, a_uv.zw, corner);
+  v_color = a_color;
+}`
+
+const GLYPH_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_atlas;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(u_atlas, v_uv);
+  if (v_color.a >= 0.0) {
+    outColor = vec4(v_color.rgb, v_color.a * tex.a);
+  } else {
+    outColor = vec4(tex.rgb, tex.a * (-v_color.a));
+  }
+}`
+
+function compileShader(gl, type, src) {
+  const sh = gl.createShader(type)
+  gl.shaderSource(sh, src)
+  gl.compileShader(sh)
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(sh) || 'shader compile failed'
+    gl.deleteShader(sh)
+    throw new Error(info)
+  }
+  return sh
+}
+
+function linkProgram(gl, vsSrc, fsSrc) {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc)
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc)
+  const prog = gl.createProgram()
+  gl.attachShader(prog, vs)
+  gl.attachShader(prog, fs)
+  gl.linkProgram(prog)
+  gl.deleteShader(vs)
+  gl.deleteShader(fs)
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) || 'program link failed'
+    gl.deleteProgram(prog)
+    throw new Error(info)
+  }
+  return prog
+}
+
+function makeBufferState(gl, initialFloats) {
+  return {
+    data: new Float32Array(initialFloats),
+    len: 0,
+    gpuCapBytes: 0,
+    vbo: gl.createBuffer(),
+  }
+}
+
+function ensureCap(buf, extraFloats) {
+  const need = buf.len + extraFloats
+  if (need <= buf.data.length) return
+  let cap = buf.data.length * 2
+  while (cap < need) cap *= 2
+  const next = new Float32Array(cap)
+  next.set(buf.data.subarray(0, buf.len))
+  buf.data = next
+}
+
+function pushQuad(buf, x, y, w, h, r, g, b, a) {
+  ensureCap(buf, FLOATS_PER_QUAD)
+  const d = buf.data
+  let o = buf.len
+  d[o++] = x; d[o++] = y; d[o++] = w; d[o++] = h
+  d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a
+  buf.len = o
+}
+
+function pushGlyph(buf, x, y, w, h, u0, v0, u1, v1, r, g, b, a) {
+  ensureCap(buf, FLOATS_PER_GLYPH)
+  const d = buf.data
+  let o = buf.len
+  d[o++] = x; d[o++] = y; d[o++] = w; d[o++] = h
+  d[o++] = u0; d[o++] = v0; d[o++] = u1; d[o++] = v1
+  d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a
+  buf.len = o
+}
+
+function appendSlice(buf, slice) {
+  if (slice.length === 0) return
+  ensureCap(buf, slice.length)
+  buf.data.set(slice, buf.len)
+  buf.len += slice.length
+}
+
+function uploadBuffer(gl, buf) {
+  const bytes = buf.len * 4
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo)
+  if (bytes > buf.gpuCapBytes) {
+    const allocBytes = Math.max(bytes, buf.data.byteLength)
+    gl.bufferData(gl.ARRAY_BUFFER, allocBytes, gl.DYNAMIC_DRAW)
+    buf.gpuCapBytes = allocBytes
+  }
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.data.subarray(0, buf.len))
+}
+
+export class GlPaneRenderer {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas
+    this.backend = 'webgl2'
+    this._onFallback = opts.onFallback || null
+    this._disposed = false
+
+    const gl = opts.gl || canvas?.getContext?.('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+    })
+    if (!gl) throw new Error('WebGL2 context unavailable')
+    this.gl = gl
+
+    this._onContextLost = (e) => {
+      e.preventDefault()
+      if (this._disposed) return
+      if (this._onFallback) this._onFallback()
+    }
+    canvas?.addEventListener?.('webglcontextlost', this._onContextLost)
+
+    this.quadProg = linkProgram(gl, QUAD_VS, QUAD_FS)
+    this.glyphProg = linkProgram(gl, GLYPH_VS, GLYPH_FS)
+    this.quadResLoc = gl.getUniformLocation(this.quadProg, 'u_res')
+    this.glyphResLoc = gl.getUniformLocation(this.glyphProg, 'u_res')
+    this.glyphAtlasLoc = gl.getUniformLocation(this.glyphProg, 'u_atlas')
+
+    gl.useProgram(this.glyphProg)
+    gl.uniform1i(this.glyphAtlasLoc, 0)
+
+    this.bgBuf = makeBufferState(gl, 512 * FLOATS_PER_QUAD)
+    this.glyphBuf = makeBufferState(gl, 2048 * FLOATS_PER_GLYPH)
+    this.fgBuf = makeBufferState(gl, 256 * FLOATS_PER_QUAD)
+
+    this.bgVao = this._makeVao(this.bgBuf.vbo, 2)
+    this.fgVao = this._makeVao(this.fgBuf.vbo, 2)
+    this.glyphVao = this._makeVao(this.glyphBuf.vbo, 3)
+
+    this.atlasTex = gl.createTexture()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+
+    gl.enable(gl.BLEND)
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+    this.packer = new AtlasPacker(ATLAS_SIZE, ATLAS_SIZE, 1)
+    this.glyphMap = new Map()
+    this._rowCache = []
+    this._atlasEpoch = 0
+    this._metricsKey = ''
+
+    this._scratch = opts.scratchCanvas || null
+  }
+
+  _makeVao(vbo, vec4Count) {
+    const gl = this.gl
+    const vao = gl.createVertexArray()
+    const stride = vec4Count * 16
+    gl.bindVertexArray(vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
+    for (let loc = 0; loc < vec4Count; loc++) {
+      gl.enableVertexAttribArray(loc)
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, loc * 16)
+      gl.vertexAttribDivisor(loc, 1)
+    }
+    gl.bindVertexArray(null)
+    return vao
+  }
+
+  _getScratch(tileW, tileH) {
+    let c = this._scratch
+    if (!c) {
+      c = document.createElement('canvas')
+      this._scratch = c
+    }
+    if (c.width !== tileW) c.width = tileW
+    if (c.height !== tileH) c.height = tileH
+    return c
+  }
+
+  _resetAtlas(clearTexture) {
+    this.packer.reset()
+    this.glyphMap.clear()
+    this._rowCache.length = 0
+    this._atlasEpoch++
+    if (clearTexture) {
+      const gl = this.gl
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    }
+  }
+
+  _ensureGlyph(ch, code, bold, italic, cellW, cellH, fontPx) {
+    const key = `${ch}|${bold ? 1 : 0}|${italic ? 1 : 0}`
+    let entry = this.glyphMap.get(key)
+    if (entry) return entry
+
+    const wide = isWide(code)
+    const tileW = wide ? cellW * 2 : cellW
+    const tileH = cellH
+    const pos = this.packer.alloc(tileW, tileH)
+    if (!pos) return null
+
+    const scratch = this._getScratch(tileW, tileH)
+    const ctx = scratch.getContext('2d')
+    ctx.clearRect(0, 0, tileW, tileH)
+    ctx.globalAlpha = 1
+    ctx.textBaseline = 'middle'
+
+    if (!drawGlyph(ctx, code, 0, 0, cellW, cellH, '#ffffff')) {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = `${bold ? 700 : 400} ${italic ? 'italic ' : ''}${fontPx}px ${FONT_STACK}`
+      ctx.fillText(ch, 0, cellH / 2)
+    }
+
+    const gl = this.gl
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, pos.x, pos.y, gl.RGBA, gl.UNSIGNED_BYTE, scratch)
+
+    entry = {
+      tileW,
+      tileH,
+      u0: pos.x / ATLAS_SIZE,
+      v0: pos.y / ATLAS_SIZE,
+      u1: (pos.x + tileW) / ATLAS_SIZE,
+      v1: (pos.y + tileH) / ATLAS_SIZE,
+    }
+    this.glyphMap.set(key, entry)
+    return entry
+  }
+
+  paint(frame, env) {
+    if (this._disposed) return
+    const gl = this.gl
+    const pal = env.palette
+    const palRgb = paletteRgb(pal)
+    const termBg = palRgb.termBg
+    const { cellW, cellH, fontPx } = env
+    const canvasW = this.canvas.width
+    const canvasH = this.canvas.height
+    if (canvasW < 1 || canvasH < 1 || cellW < 1 || cellH < 1) return
+
+    const metricsKey = `${cellW}|${cellH}|${fontPx}`
+    if (this._metricsKey !== metricsKey) {
+      if (this._metricsKey !== '') this._resetAtlas(true)
+      this._metricsKey = metricsKey
+    }
+
+    const rows = frame.rows || []
+    const rowCount = rows.length
+    if (this._rowCache.length > rowCount) this._rowCache.length = rowCount
+
+    const curRow = frame.cursor_visible && frame.cursor_row < rowCount ? frame.cursor_row : -1
+    const shape = frame.cursor_shape | 0
+    const blinkHidden = (shape === 1 || shape === 3 || shape === 5) && !env.blinkOn
+    const hasSolidCursor = curRow >= 0 && env.focused && !blinkHidden && (shape === 0 || shape === 1 || shape === 2)
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.bgBuf.len = 0
+      this.glyphBuf.len = 0
+      this.fgBuf.len = 0
+      let overflow = false
+
+      for (let r = 0; r < rowCount; r++) {
+        const row = rows[r] || { bg_spans: [], runs: [] }
+        const isCursorRow = r === curRow
+        const isSelRow = env.selection != null && r >= env.selection.r0 && r <= env.selection.r1
+        const isHoverRow = env.hoverLink != null && env.hoverLink.row === r
+        const cacheable = !isCursorRow && !isSelRow && !isHoverRow
+
+        if (cacheable) {
+          const cached = this._rowCache[r]
+          if (
+            cached &&
+            cached.rowRef === row &&
+            cached.pal === pal &&
+            cached.atlasEpoch === this._atlasEpoch
+          ) {
+            appendSlice(this.bgBuf, cached.bg)
+            appendSlice(this.glyphBuf, cached.glyphs)
+            appendSlice(this.fgBuf, cached.fg)
+            continue
+          }
+        }
+
+        const bgStart = this.bgBuf.len
+        const glyphStart = this.glyphBuf.len
+        const fgStart = this.fgBuf.len
+        const rowY = r * cellH
+
+        let selC0 = 0
+        let selC1 = -1
+        if (isSelRow) {
+          selC0 = r === env.selection.r0 ? env.selection.c0 : 0
+          selC1 = r === env.selection.r1 ? env.selection.c1 : (env.cols || 1e9)
+        }
+
+        // Pass 1a: WireBgSpans
+        for (const span of row.bg_spans || []) {
+          const c = colorRgb(span.color, pal, false)
+          pushQuad(this.bgBuf, span.start_col * cellW, rowY, (span.end_col - span.start_col) * cellW, cellH, c[0], c[1], c[2], 1)
+        }
+
+        // Pass 1b + Pass 2 + Pass 3a: WireRuns
+        for (const run of row.runs || []) {
+          const attrs = run.attrs | 0
+          let fg = colorRgb(run.fg, pal, true)
+          let bg = colorRgb(run.bg, pal, false)
+          if (attrs & ATTR.REVERSE) [fg, bg] = [bg, fg]
+
+          const wCells = visualWidth(run.text)
+
+          if ((attrs & ATTR.REVERSE) || bg[0] !== termBg[0] || bg[1] !== termBg[1] || bg[2] !== termBg[2]) {
+            pushQuad(this.bgBuf, run.start_col * cellW, rowY, wCells * cellW, cellH, bg[0], bg[1], bg[2], 1)
+          }
+
+          if (attrs & ATTR.HIDDEN) continue
+
+          const bold = (attrs & ATTR.BOLD) !== 0
+          const italic = (attrs & ATTR.ITALIC) !== 0
+          const baseAlpha = (attrs & ATTR.DIM) ? DIM_ALPHA : 1
+          let cell = run.start_col
+
+          for (const ch of run.text) {
+            const code = ch.codePointAt(0)
+            const chCells = isWide(code) ? 2 : 1
+
+            if (code !== 0x20 && code !== 0) {
+              const gEntry = this._ensureGlyph(ch, code, bold, italic, cellW, cellH, fontPx)
+              if (!gEntry) {
+                if (attempt === 0) { overflow = true; break }
+                cell += chCells
+                continue
+              }
+
+              let gCol = fg
+              let gAlpha = baseAlpha
+              if (isCursorRow && hasSolidCursor && frame.cursor_col >= cell && frame.cursor_col < cell + chCells) {
+                gCol = palRgb.cursorFg
+                gAlpha = 1
+              } else if (selC1 >= selC0 && cell + chCells - 1 >= selC0 && cell <= selC1) {
+                gCol = palRgb.selectionFg
+                gAlpha = 1
+              }
+
+              const signedAlpha = isColorEmoji(ch, code) ? -gAlpha : gAlpha
+              pushGlyph(
+                this.glyphBuf,
+                cell * cellW, rowY, gEntry.tileW, gEntry.tileH,
+                gEntry.u0, gEntry.v0, gEntry.u1, gEntry.v1,
+                gCol[0], gCol[1], gCol[2], signedAlpha,
+              )
+            }
+            cell += chCells
+          }
+          if (overflow) break
+
+          if (attrs & (ATTR.UNDERLINE | ATTR.UNDERCURL | ATTR.STRIKE | ATTR.OVERLINE)) {
+            this._pushDecorations(attrs, run.start_col, cell, rowY, cellW, cellH, fg, baseAlpha)
+          }
+        }
+        if (overflow) break
+
+        // Pass 1c: selection background
+        if (isSelRow && selC1 >= selC0) {
+          const sc = palRgb.selection
+          pushQuad(this.bgBuf, selC0 * cellW, rowY, (selC1 - selC0 + 1) * cellW, cellH, sc[0], sc[1], sc[2], 1)
+        }
+
+        // Pass 1d: solid block cursor fill
+        if (hasSolidCursor && isCursorRow) {
+          const cc = palRgb.cursorBg
+          pushQuad(this.bgBuf, frame.cursor_col * cellW, rowY, cellW, cellH, cc[0], cc[1], cc[2], 1)
+        }
+
+        // Pass 3b: OSC 8 hover link underline
+        if (isHoverRow) {
+          const tc = palRgb.termFg
+          pushQuad(
+            this.fgBuf,
+            env.hoverLink.c0 * cellW, rowY + cellH - 2,
+            (env.hoverLink.c1 - env.hoverLink.c0 + 1) * cellW, 1,
+            tc[0], tc[1], tc[2], 1,
+          )
+        }
+
+        // Pass 3c: non-block or unfocused hollow cursor
+        if (isCursorRow && !hasSolidCursor) {
+          const cx = frame.cursor_col * cellW
+          if (!env.focused) {
+            const tc = palRgb.termFg
+            pushQuad(this.fgBuf, cx, rowY, cellW, 1, tc[0], tc[1], tc[2], 1)
+            pushQuad(this.fgBuf, cx, rowY + cellH - 1, cellW, 1, tc[0], tc[1], tc[2], 1)
+            if (cellH > 2) {
+              pushQuad(this.fgBuf, cx, rowY + 1, 1, cellH - 2, tc[0], tc[1], tc[2], 1)
+              pushQuad(this.fgBuf, cx + cellW - 1, rowY + 1, 1, cellH - 2, tc[0], tc[1], tc[2], 1)
+            }
+          } else if (!blinkHidden) {
+            const cc = palRgb.cursorBg
+            if (shape === 3 || shape === 4) {
+              const h = Math.max(2, Math.round(cellH / 6))
+              pushQuad(this.fgBuf, cx, rowY + cellH - h, cellW, h, cc[0], cc[1], cc[2], 1)
+            } else if (shape === 5 || shape === 6) {
+              const bar = Math.max(2, Math.round(cellW / 5))
+              pushQuad(this.fgBuf, cx, rowY, bar, cellH, cc[0], cc[1], cc[2], 1)
+            }
+          }
+        }
+
+        if (cacheable) {
+          this._rowCache[r] = {
+            rowRef: row,
+            pal,
+            atlasEpoch: this._atlasEpoch,
+            bg: this.bgBuf.data.slice(bgStart, this.bgBuf.len),
+            glyphs: this.glyphBuf.data.slice(glyphStart, this.glyphBuf.len),
+            fg: this.fgBuf.data.slice(fgStart, this.fgBuf.len),
+          }
+        }
+      }
+
+      if (!overflow) break
+      this._resetAtlas(true)
+    }
+
+    gl.viewport(0, 0, canvasW, canvasH)
+    gl.clearColor(termBg[0], termBg[1], termBg[2], 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+
+    const drawPass = (prog, resLoc, vao, buf, count) => {
+      if (count <= 0) return
+      gl.useProgram(prog)
+      gl.uniform2f(resLoc, canvasW, canvasH)
+      gl.bindVertexArray(vao)
+      uploadBuffer(gl, buf)
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count)
+    }
+
+    drawPass(this.quadProg, this.quadResLoc, this.bgVao, this.bgBuf, this.bgBuf.len / FLOATS_PER_QUAD)
+    if (this.glyphBuf.len > 0) {
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+      drawPass(this.glyphProg, this.glyphResLoc, this.glyphVao, this.glyphBuf, this.glyphBuf.len / FLOATS_PER_GLYPH)
+    }
+    drawPass(this.quadProg, this.quadResLoc, this.fgVao, this.fgBuf, this.fgBuf.len / FLOATS_PER_QUAD)
+  }
+
+  _pushDecorations(attrs, startCol, endCell, rowY, cellW, cellH, fg, alpha) {
+    const t = Math.max(1, Math.round(cellH / 14))
+    const x = startCol * cellW
+    const width = (endCell - startCol) * cellW
+    if (width <= 0) return
+    const [r, g, b] = fg
+    if (attrs & ATTR.UNDERLINE) {
+      pushQuad(this.fgBuf, x, rowY + cellH - t * 1.5, width, t, r, g, b, alpha)
+    }
+    if (attrs & ATTR.UNDERCURL) {
+      const step = Math.max(2, Math.round(t * 2))
+      const yBase = rowY + cellH - t * 1.5
+      let cx = x
+      let up = true
+      while (cx < x + width) {
+        const w = Math.min(step, x + width - cx)
+        pushQuad(this.fgBuf, cx, up ? yBase - t : yBase, w, t, r, g, b, alpha)
+        cx += step
+        up = !up
+      }
+    }
+    if (attrs & ATTR.STRIKE) {
+      pushQuad(this.fgBuf, x, rowY + cellH / 2 - t / 2, width, t, r, g, b, alpha)
+    }
+    if (attrs & ATTR.OVERLINE) {
+      pushQuad(this.fgBuf, x, rowY + t * 0.5, width, t, r, g, b, alpha)
+    }
+  }
+
+  dispose() {
+    if (this._disposed) return
+    this._disposed = true
+    this.canvas?.removeEventListener?.('webglcontextlost', this._onContextLost)
+    const gl = this.gl
+    gl.deleteProgram(this.quadProg)
+    gl.deleteProgram(this.glyphProg)
+    gl.deleteBuffer(this.bgBuf.vbo)
+    gl.deleteBuffer(this.glyphBuf.vbo)
+    gl.deleteBuffer(this.fgBuf.vbo)
+    gl.deleteVertexArray(this.bgVao)
+    gl.deleteVertexArray(this.glyphVao)
+    gl.deleteVertexArray(this.fgVao)
+    gl.deleteTexture(this.atlasTex)
+    this.glyphMap.clear()
+    this._rowCache.length = 0
+    gl.getExtension?.('WEBGL_lose_context')?.loseContext?.()
+  }
+}
+
+export function createPaneRenderer(canvas, mode = 'auto', onFallback) {
+  if (mode !== '2d') {
+    try {
+      return new GlPaneRenderer(canvas, { onFallback })
+    } catch {
+      // Fall through to Canvas 2D on the same canvas when WebGL2 is unavailable.
+    }
+  }
+  return {
+    backend: '2d',
+    paint(frame, env) { paintPaneFrame(canvas, frame, env) },
+    dispose() {},
+  }
+}
+"##
+
 /// Binary FrameDelta v1 decoder (`opcode = 0x2`).
 pub const WEB_WIRE_JS: str = r##"// bmux web — compact binary FrameDelta v1 decoder (`opcode = 0x2`).
 // Pure, DOM-free ES module so `node --test` and browser clients share it.
@@ -2165,7 +2851,8 @@ pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, conn
 // clipboard bridge, live theme sync). Zero-npm ES module served by `bmux web`.
 
 import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
-import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
+import { measureCellMetrics, linkAt, FONT_STACK } from './renderer.js'
+import { createPaneRenderer } from './gl-renderer.js'
 import { KeyRouter } from './keymap.js'
 import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
 import { decodeBinaryFrameDelta } from './wire.js'
@@ -2182,6 +2869,8 @@ const PAD_Y = 4
 let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persisted in bmux.web.prefs
 const BLINK_MS = 530
 const SIDEBAR_TICK_MS = 120
+const rendererParam = new URLSearchParams(location.search).get('renderer')
+const rendererMode = rendererParam === '2d' || rendererParam === 'gl' ? rendererParam : 'auto'
 
 // Mouse event kinds + selection kinds (wire constants).
 const MOUSE = { PRESS: 0, RELEASE: 1, DRAG: 2, MOVE: 3, SCROLL_UP: 4, SCROLL_DOWN: 5 }
@@ -2245,7 +2934,7 @@ export class BlockMeta {
 }
 
 export class TerminalBlock {
-  constructor(meta) {
+  constructor(meta, onFallback) {
     this.kind = BlockKind.Terminal
     this.meta = meta
     this.root = document.createElement('div')
@@ -2265,6 +2954,28 @@ export class TerminalBlock {
     this.contentRect = null
     this.cellDims = { cols: 0, rows: 0 }
     this.frame = null
+    this._onFallback = onFallback || null
+    this.renderer = createPaneRenderer(this.canvas, rendererMode, () => this.fallbackTo2d())
+  }
+
+  fallbackTo2d() {
+    if (this.renderer && this.renderer.backend === '2d') return
+    this.renderer?.dispose()
+    const next = document.createElement('canvas')
+    next.width = this.canvas.width
+    next.height = this.canvas.height
+    next.style.width = this.canvas.style.width
+    next.style.height = this.canvas.style.height
+    this.canvas.replaceWith(next)
+    this.canvas = next
+    this.renderer = createPaneRenderer(next, '2d')
+    if (this._onFallback) this._onFallback(this)
+  }
+
+  dispose() {
+    this.renderer?.dispose()
+    this.renderer = null
+    this.root.remove()
   }
 
   // The shell assigns each visible block its pixel rect; the terminal canvas
@@ -2400,7 +3111,7 @@ export class BlockHost {
 
     for (const [id, block] of this.blocks) {
       if (!activeIds.has(id)) {
-        block.root.remove()
+        block.dispose()
         this.blocks.delete(id)
         this.lastSizes.delete(id)
       }
@@ -2409,7 +3120,13 @@ export class BlockHost {
       if (!activeIds.has(p.id)) continue
       let block = this.blocks.get(p.id)
       if (!block) {
-        block = new TerminalBlock(new BlockMeta({ id: p.id, workspaceId: p.workspace_id }))
+        block = new TerminalBlock(
+          new BlockMeta({ id: p.id, workspaceId: p.workspace_id }),
+          (b) => {
+            this.wireCanvasMouse(b)
+            this.scheduleLayout()
+          },
+        )
         this.blocks.set(p.id, block)
         this.blocksEl.append(block.root)
         this.wireBlockMouse(block)
@@ -2477,7 +3194,7 @@ export class BlockHost {
       if (!block || !block.rect) continue
       block.frame = p
       const env = this.paintEnv(p.pane_id, block)
-      paintPaneFrame(block.canvas, p, env)
+      block.renderer.paint(p, env)
       const prev = this.lastSizes.get(p.pane_id)
       if (!prev || prev.cols !== block.cellDims.cols || prev.rows !== block.cellDims.rows) {
         this.lastSizes.set(p.pane_id, { ...block.cellDims })
@@ -2664,12 +3381,16 @@ export class BlockHost {
 
   // --- per-canvas mouse wiring (selection, child forwarding, links, wheel) ---
 
-  wireBlockMouse(block) {
+  wireCanvasMouse(block) {
     const canvas = block.canvas
     canvas.addEventListener('pointerdown', (e) => this.onBlockPointerDown(e, block))
     canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
     canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
     canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+  }
+
+  wireBlockMouse(block) {
+    this.wireCanvasMouse(block)
     block.header.addEventListener('pointerdown', () => this.focusIfInactive(block))
   }
 
@@ -3407,6 +4128,8 @@ addEventListener('pointercancel', () => {
 window.__bmux = {
   client, host, router, sidebar, statusBar, triage, toast,
   BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions,
+  rendererMode,
+  rendererBackend: () => host.blocks.values().next().value?.renderer?.backend ?? (rendererMode === '2d' ? '2d' : null),
 }
 
 if ('serviceWorker' in navigator) {

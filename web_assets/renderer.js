@@ -13,12 +13,84 @@ export const LINE_HEIGHT = 1.25
 
 const CUBE = [0, 95, 135, 175, 215, 255]
 
+// Precomputed [r, g, b] in 0..1 for xterm-256 cube (16..231) and grayscale (232..255).
+const XTERM256_RGB = (() => {
+  const lut = new Array(256)
+  for (let n = 16; n < 232; n++) {
+    const i = n - 16
+    lut[n] = [CUBE[(i / 36) | 0] / 255, CUBE[((i / 6) | 0) % 6] / 255, CUBE[i % 6] / 255]
+  }
+  for (let n = 232; n < 256; n++) {
+    const v = (8 + (n - 232) * 10) / 255
+    lut[n] = [v, v, v]
+  }
+  return lut
+})()
+
 export const ATTR = Object.freeze({
   BOLD: 1, DIM: 2, ITALIC: 4, UNDERLINE: 8, BLINK: 16, REVERSE: 32,
   HIDDEN: 64, STRIKE: 128, UNDERCURL: 256, OVERLINE: 512,
 })
 
 const DIM_ALPHA = 0.6
+
+// Parses "#RRGGBB", "#RGB", or "rgb(r,g,b)" into [r, g, b] in 0..1.
+export function parseCssRgb(str) {
+  if (typeof str !== 'string') return [0, 0, 0]
+  const s = str.trim()
+  if (s[0] === '#') {
+    if (s.length === 7) {
+      const n = parseInt(s.slice(1), 16)
+      if (!Number.isNaN(n)) return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+    } else if (s.length === 4) {
+      const r = parseInt(s[1], 16)
+      const g = parseInt(s[2], 16)
+      const b = parseInt(s[3], 16)
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return [(r * 17) / 255, (g * 17) / 255, (b * 17) / 255]
+      }
+    }
+  } else if (s.startsWith('rgb')) {
+    const m = /rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/i.exec(s)
+    if (m) return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255]
+  }
+  return [0, 0, 0]
+}
+
+const PALETTE_RGB_CACHE = new WeakMap()
+
+// Lazily caches parsed [r, g, b] arrays by palette identity so hot render loops never parse strings or mutate frozen objects.
+export function paletteRgb(pal) {
+  let rgb = PALETTE_RGB_CACHE.get(pal)
+  if (rgb) return rgb
+  const ansi = new Array(16)
+  for (let i = 0; i < 16; i++) ansi[i] = parseCssRgb(pal.ansi?.[i])
+  rgb = {
+    termFg: parseCssRgb(pal.termFg),
+    termBg: parseCssRgb(pal.termBg),
+    cursorBg: parseCssRgb(pal.cursorBg),
+    cursorFg: parseCssRgb(pal.cursorFg),
+    selection: parseCssRgb(pal.selection),
+    selectionFg: parseCssRgb(pal.selectionFg),
+    ansi,
+  }
+  PALETTE_RGB_CACHE.set(pal, rgb)
+  return rgb
+}
+
+// Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}) to [r, g, b] in 0..1.
+export function colorRgb(wire, pal, isFg) {
+  const rgb = paletteRgb(pal)
+  if (wire == null || wire === 'Default') return isFg ? rgb.termFg : rgb.termBg
+  if (wire.Indexed) {
+    const n = wire.Indexed['0']
+    if (n < 16) return rgb.ansi[n]
+    if (n < 256) return XTERM256_RGB[n]
+    return isFg ? rgb.termFg : rgb.termBg
+  }
+  if (wire.Rgb) return [wire.Rgb.r / 255, wire.Rgb.g / 255, wire.Rgb.b / 255]
+  return isFg ? rgb.termFg : rgb.termBg
+}
 
 // Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}).
 export function colorOf(wire, pal, isFg) {
@@ -258,7 +330,7 @@ export function visualWidth(text) {
   return w
 }
 
-function isWide(c) {
+export function isWide(c) {
   return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf && c !== 0x303f) ||
     (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
     (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) ||
