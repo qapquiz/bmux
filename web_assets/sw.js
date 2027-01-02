@@ -12,6 +12,7 @@ const SHELL = [
   '/keymap.js',
   '/renderer.js',
   '/theme.js',
+  '/wire.js',
   '/manifest.webmanifest',
   '/icon.svg',
   '/icon-192.png',

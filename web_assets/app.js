@@ -7,6 +7,7 @@ import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES
 import { measureCellMetrics, paintPaneFrame, linkAt, FONT_STACK } from './renderer.js'
 import { KeyRouter } from './keymap.js'
 import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, paneDisplayName } from './chrome.js'
+import { decodeBinaryFrameDelta } from './wire.js'
 
 const MIN_DAEMON_VERSION = '0.1.15'
 const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
@@ -744,6 +745,7 @@ export class WebMuxClient {
     clearTimeout(this.countdownTimer)
     this.setState('connecting')
     const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
+    ws.binaryType = 'arraybuffer'
     this.ws = ws
     ws.onopen = () => {
       this.sendRaw('"Ping"')
@@ -756,8 +758,13 @@ export class WebMuxClient {
   }
 
   sessionQuery() {
-    const q = new URLSearchParams(location.search).get('session')
-    return q ? `?session=${encodeURIComponent(q)}` : ''
+    const src = new URLSearchParams(location.search)
+    const out = new URLSearchParams()
+    const sess = src.get('session')
+    if (sess) out.set('session', sess)
+    if (src.get('format') !== 'json') out.set('format', 'bin')
+    const q = out.toString()
+    return q ? `?${q}` : ''
   }
 
   sendRaw(text) {
@@ -769,6 +776,11 @@ export class WebMuxClient {
   }
 
   onMessage(e) {
+    if (e.data instanceof ArrayBuffer) {
+      const fd = decodeBinaryFrameDelta(e.data)
+      if (fd) this.onFrameDelta(fd)
+      return
+    }
     let msg
     try {
       msg = JSON.parse(e.data)
