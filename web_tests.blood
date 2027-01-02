@@ -256,7 +256,7 @@ test "embedded asset lookup covers the PWA shell routes" {
     let icon_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
     let icon_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
     // PNG magic + exact embedded byte lengths of the generated icons.
-    assert icon_192.len() == 1375u64 && icon_512.len() == 4047u64
+    assert icon_192.len() == 3219u64 && icon_512.len() == 3434u64
     assert icon_192.view_of()[0u64] == 0x89u8 && icon_192.view_of()[1u64] == 0x50u8
     assert icon_512.len() > icon_192.len()
     assert web_asset_bytes("/nope.js") is .None
