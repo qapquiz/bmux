@@ -3385,3 +3385,267 @@ test "verify: fail-first mutation gates prove web.blood WS, fragmentation, and O
         verify.breaks("lax_origin_prefix", p_origin, verify.BreakOptions {}),
     ])
 }
+
+// ============================================================================
+// 18. FrameDelta Diff / Apply Round-Trip Property (P4.1)
+// ============================================================================
+
+priv fn apply_frame_response(
+    move current: Option<RenderFrame>,
+    move resp_opt: Option<IpcResponse>,
+) -> Option<RenderFrame> {
+    let .Some(resp) = resp_opt else { return move current }
+    match move resp {
+        .Frame(full) => .Some(move full)
+        .FrameDelta(delta) => {
+            let .Some(base) = current else { return .None }
+            base.seq = delta.seq
+            for pd in delta.panes {
+                if pd.row_idx.len() != pd.rows.len() { return .None }
+                let pi: u64 = 0u64
+                while pi < base.panes.len() && base.panes[pi].pane_id != pd.pane_id {
+                    pi += 1u64
+                }
+                if pi == base.panes.len() { return .None }
+                base.panes[pi].cursor_visible = pd.cursor_visible
+                base.panes[pi].cursor_row = pd.cursor_row
+                base.panes[pi].cursor_col = pd.cursor_col
+                base.panes[pi].cursor_shape = pd.cursor_shape
+                base.panes[pi].scrollback_len = pd.scrollback_len
+                base.panes[pi].scroll_offset = pd.scroll_offset
+                base.panes[pi].mouse_tracking = pd.mouse_tracking
+                base.panes[pi].alt_screen = pd.alt_screen
+                base.panes[pi].kitty_event_types = pd.kitty_event_types
+                for j in 0u64..pd.row_idx.len() {
+                    let ri = pd.row_idx[j]
+                    if ri >= base.panes[pi].rows.len() { return .None }
+                    base.panes[pi].rows[ri] = pd.rows[j].clone()
+                }
+            }
+            .Some(move base)
+        }
+        _ => .None
+    }
+}
+
+priv fn make_prop_row(seed_val: u64, with_link: bool) -> WireRow {
+    let colors: [WireColor; 3] = [
+        .Default,
+        .Indexed((seed_val % 16u64).to_u8()),
+        .Rgb { r: (seed_val * 37u64 % 256u64).to_u8(), g: (seed_val * 73u64 % 256u64).to_u8(), b: 190u8 },
+    ]
+    let ci = seed_val % 3u64
+    WireRow {
+        bg_spans: if seed_val % 2u64 == 0u64 { [WireBgSpan { start_col: 0u64, end_col: 6u64, color: colors[ci] }] } else { [] },
+        runs: [WireRun {
+            start_col: 0u64,
+            text: "line-${seed_val}",
+            fg: colors[(ci + 1u64) % 3u64],
+            bg: colors[ci],
+            attrs: (seed_val % 8u64).to_u16(),
+        }],
+        links: if with_link { [WireLinkSpan { start_col: 0u64, end_col: 5u64, uri: "https://example.com/${seed_val}" }] } else { [] },
+    }
+}
+
+priv fn make_prop_pane(pid: u64, rect: Rect, n_rows: u64, base_val: u64) -> WirePaneFrame {
+    let rows: Vec<WireRow> = []
+    for r in 0u64..n_rows {
+        rows.push(make_prop_row(base_val + r, (base_val + r) % 3u64 == 0u64))
+    }
+    WirePaneFrame {
+        pane_id: pid,
+        rect,
+        cursor_visible: true,
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        cursor_shape: 2u8,
+        scrollback_len: 10u64,
+        scroll_offset: 0u64,
+        mouse_tracking: 0u8,
+        alt_screen: false,
+        kitty_event_types: false,
+        rows: move rows,
+    }
+}
+
+priv fn make_prop_pane_view(pid: u64, rows: u64, cols: u64, state_idx: u64) -> PaneView {
+    let states: [AgentState; 4] = [.Idle, .Working, .Blocked, .Done]
+    let sum = StatusTracker.new().summarize_pane(pid)
+    sum.state = states[state_idx % 4u64]
+    PaneView {
+        id: pid,
+        workspace_id: 1u64,
+        title: "pane-${pid}",
+        cwd: "/tmp",
+        command: "sh",
+        alive: true,
+        exit_code: .None,
+        rows,
+        cols,
+        status: sum,
+        created_at_ms: 100u64,
+        last_output_ms: 100u64,
+        idle_ms: 0u64,
+        status_age_ms: 0u64,
+    }
+}
+
+test "verify: FrameDelta diff/apply round-trip reconstructs every RenderFrame field"(seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9501u64 + seed, trials: 80u64, name: "bmux.protocol.frame_delta_roundtrip" }) { mut t =>
+        let expected = RenderFrame {
+            seq: 1u64,
+            cols: 80u16,
+            rows: 24u16,
+            sidebar_visible: false,
+            sidebar_width: 0u16,
+            session: SessionSnapshot {
+                session_name: "prop",
+                pid: 42u32,
+                active_ws: .Some(1u64),
+                active_pane: .Some(1u64),
+                attention_pane: .None,
+                outer_osc7501: "",
+                workspaces: [WorkspaceView {
+                    id: 1u64,
+                    name: "main",
+                    active_pane: .Some(1u64),
+                    zoomed_pane: .None,
+                    pane_ids: [1u64],
+                }],
+                panes: [make_prop_pane_view(1u64, 24u64, 80u64, 0u64)],
+            },
+            layout_tree: .Some(.Leaf { pane_id: 1u64 }),
+            dividers: [],
+            panes: [make_prop_pane(1u64, Rect.new(0u16, 0u16, 80u16, 24u16), 4u64, 1u64)],
+        }
+
+        let prev_cache: Option<RenderFrame> = .None
+        let client_frame: Option<RenderFrame> = .None
+        let last_emitted_seq: u64 = 0u64
+        let steps = t.uint_span(4u64, 10u64)
+
+        for step in 0u64..steps {
+            expected.seq = step + 1u64
+
+            // Volatile wall-clock timers mutate on every step and must not force full frames.
+            for pi in 0u64..expected.session.panes.len() {
+                expected.session.panes[pi].last_output_ms = t.uint_span(0u64, 50_000u64)
+                expected.session.panes[pi].idle_ms = t.uint_span(0u64, 50_000u64)
+                expected.session.panes[pi].status_age_ms = t.uint_span(0u64, 50_000u64)
+            }
+
+            if step > 0u64 {
+                let kind = t.uint_span(0u64, 9u64)
+                if kind <= 1u64 {
+                    // No semantic/content change -> diff_render_frame must skip (.None).
+                } else if kind <= 4u64 {
+                    // Mutate 1..all rows across panes.
+                    let pi = t.pick(expected.panes.len())
+                    let n_rows = expected.panes[pi].rows.len()
+                    if n_rows > 0u64 {
+                        let edits = t.uint_span(1u64, n_rows)
+                        for _ in 0u64..edits {
+                            let ri = t.pick(n_rows)
+                            expected.panes[pi].rows[ri] = make_prop_row(t.uint_span(1u64, 500u64), t.bool())
+                        }
+                    }
+                } else if kind <= 6u64 {
+                    // Mutate pane metadata (cursor, scroll, mouse, alt_screen, kitty_event_types) only.
+                    let pi = t.pick(expected.panes.len())
+                    let field_k = t.uint_span(0u64, 7u64)
+                    if field_k == 0u64 {
+                        expected.panes[pi].cursor_visible = !expected.panes[pi].cursor_visible
+                    } else if field_k == 1u64 {
+                        expected.panes[pi].cursor_row = t.uint_span(0u64, 5u64)
+                        expected.panes[pi].cursor_col = t.uint_span(0u64, 40u64)
+                    } else if field_k == 2u64 {
+                        expected.panes[pi].cursor_shape = t.uint_span(0u64, 6u64).to_u8()
+                    } else if field_k == 3u64 {
+                        expected.panes[pi].scrollback_len = t.uint_span(0u64, 500u64)
+                    } else if field_k == 4u64 {
+                        expected.panes[pi].scroll_offset = t.uint_span(0u64, 100u64)
+                    } else if field_k == 5u64 {
+                        expected.panes[pi].mouse_tracking = t.uint_span(0u64, 4u64).to_u8()
+                    } else if field_k == 6u64 {
+                        expected.panes[pi].alt_screen = !expected.panes[pi].alt_screen
+                    } else {
+                        expected.panes[pi].kitty_event_types = !expected.panes[pi].kitty_event_types
+                    }
+                } else {
+                    // Structural change: dimensions, session semantic fields, layout_tree, pane set/order, rect, or row count.
+                    let struct_k = t.uint_span(0u64, 5u64)
+                    if struct_k == 0u64 {
+                        expected.cols = if expected.cols == 80u16 { 100u16 } else { 80u16 }
+                        expected.rows = if expected.rows == 24u16 { 30u16 } else { 24u16 }
+                        expected.sidebar_visible = !expected.sidebar_visible
+                        expected.sidebar_width = if expected.sidebar_visible { 26u16 } else { 0u16 }
+                    } else if struct_k == 1u64 {
+                        let st = t.uint_span(0u64, 3u64)
+                        let pv = make_prop_pane_view(1u64, 24u64, 80u64, st)
+                        pv.title = if t.bool() { "pane-a" } else { "pane-b" }
+                        expected.session.panes[0u64] = pv
+                    } else if struct_k == 2u64 {
+                        // Toggle between 1-pane and 2-pane layout (with dividers + layout_tree).
+                        if expected.panes.len() == 1u64 {
+                            expected.panes[0u64].rect = Rect.new(0u16, 0u16, 40u16, 24u16)
+                            expected.panes.push(make_prop_pane(2u64, Rect.new(41u16, 0u16, 39u16, 24u16), 4u64, 50u64))
+                            expected.session.workspaces[0u64].pane_ids = [1u64, 2u64]
+                            expected.session.panes.push(make_prop_pane_view(2u64, 24u64, 39u64, 1u64))
+                            expected.layout_tree = .Some(.Split {
+                                node_id: 0u64,
+                                axis: .Horizontal,
+                                ratio_permille: 500u16,
+                                first: .Leaf { pane_id: 1u64 },
+                                second: .Leaf { pane_id: 2u64 },
+                            })
+                            expected.dividers = [Divider { axis: .Horizontal, x: 40u16, y: 0u16, len: 24u16 }]
+                        } else {
+                            expected.panes = [make_prop_pane(1u64, Rect.new(0u16, 0u16, 80u16, 24u16), 4u64, 1u64)]
+                            expected.session.workspaces[0u64].pane_ids = [1u64]
+                            expected.session.active_pane = .Some(1u64)
+                            expected.session.panes = [make_prop_pane_view(1u64, 24u64, 80u64, 0u64)]
+                            expected.layout_tree = .Some(.Leaf { pane_id: 1u64 })
+                            expected.dividers = []
+                        }
+                    } else if struct_k == 3u64 && expected.panes.len() == 2u64 {
+                        // Swap pane order and active_pane.
+                        let p0 = expected.panes[0u64].clone()
+                        expected.panes[0u64] = expected.panes[1u64].clone()
+                        expected.panes[1u64] = move p0
+                        expected.session.active_pane = .Some(expected.panes[0u64].pane_id)
+                    } else if struct_k == 4u64 {
+                        let pi = t.pick(expected.panes.len())
+                        expected.panes[pi].rect.w = if expected.panes[pi].rect.w == 40u16 { 42u16 } else { 40u16 }
+                    } else {
+                        let pi = t.pick(expected.panes.len())
+                        let new_len = t.uint_span(2u64, 6u64)
+                        let new_rows: Vec<WireRow> = []
+                        for r in 0u64..new_len {
+                            new_rows.push(make_prop_row(t.uint_span(1u64, 500u64) + r, t.bool()))
+                        }
+                        expected.panes[pi].rows = move new_rows
+                    }
+                }
+            }
+
+            let (resp_opt, next_cache) = diff_render_frame(
+                std.mem.take(mut prev_cache),
+                expected.clone(),
+            )
+            prev_cache = .Some(move next_cache)
+            if resp_opt is .Some(_) { last_emitted_seq = expected.seq }
+
+            client_frame = apply_frame_response(move client_frame, move resp_opt)
+            let .Some(actual) = client_frame else { return false }
+
+            let want = expected.clone()
+            want.seq = last_emitted_seq
+            want.session = normalize_session_identity(want.session)
+            let got = actual.clone()
+            got.session = normalize_session_identity(got.session)
+            if got != want { return false }
+        }
+        true
+    }
+}
