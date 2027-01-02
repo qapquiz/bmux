@@ -245,3 +245,99 @@ test "Orchestration v2 and fleet metadata IPC messages round-trip through JSON" 
     }
     assert std.json.decode<IpcRequest>(std.json.encode(meta))? == meta
 }
+
+test "diff_wire_rows: identical rows produce an empty delta" {
+    let rows: Vec<WireRow> = [
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "abc", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [], links: [] },
+    ]
+    match diff_wire_rows(rows.view_of(), rows.view_of()) {
+        .Delta { idx, rows: changed } => {
+            assert idx.len() == 0u64
+            assert changed.len() == 0u64
+        }
+        .Full => {
+            assert false
+            return
+        }
+    }
+}
+
+test "diff_wire_rows: reports exactly the changed row indices in order" {
+    let a: Vec<WireRow> = [
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "one", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "two", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "three", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+    ]
+    let b: Vec<WireRow> = [
+        a[0u64].clone(),
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "TWO", fg: .Indexed(1u8), bg: .Default, attrs: 1 }], links: [] },
+        a[2u64].clone(),
+    ]
+    match diff_wire_rows(a.view_of(), b.view_of()) {
+        .Delta { idx, rows } => {
+            assert idx == [1u64]
+            assert rows.len() == 1u64
+            assert rows[0u64] == b[1u64]
+        }
+        .Full => {
+            assert false
+            return
+        }
+    }
+    // every row changed
+    let all_b: Vec<WireRow> = [b[1u64].clone(), b[1u64].clone(), b[1u64].clone()]
+    match diff_wire_rows(a.view_of(), all_b.view_of()) {
+        .Delta { idx, .. } => assert idx == [0u64, 1u64, 2u64]
+        .Full => {
+            assert false
+            return
+        }
+    }
+}
+
+test "diff_wire_rows: row-count change is a full replace" {
+    let one: Vec<WireRow> = [WireRow { bg_spans: [], runs: [], links: [] }]
+    let two: Vec<WireRow> = [WireRow { bg_spans: [], runs: [], links: [] }, WireRow { bg_spans: [], runs: [], links: [] }]
+    let none: Vec<WireRow> = []
+    assert diff_wire_rows(one.view_of(), two.view_of()) is .Full
+    assert diff_wire_rows(two.view_of(), one.view_of()) is .Full
+    assert diff_wire_rows(none.view_of(), two.view_of()) is .Full
+    assert diff_wire_rows(one.view_of(), none.view_of()) is .Full
+}
+
+test "FrameDelta JSON round-trip and Attach row_diff backward compatibility" {
+    let delta = FrameDelta {
+        seq: 7u64,
+        panes: [WirePaneDelta {
+            pane_id: 2u64,
+            cursor_visible: true,
+            cursor_row: 3u64,
+            cursor_col: 9u64,
+            cursor_shape: 4u8,
+            scrollback_len: 120u64,
+            scroll_offset: 4u64,
+            mouse_tracking: 2u8,
+            alt_screen: false,
+            kitty_event_types: true,
+            row_idx: [1u64, 5u64],
+            rows: [WireRow { bg_spans: [], runs: [], links: [] }, WireRow { bg_spans: [], runs: [], links: [] }],
+        }],
+    }
+    let frame = encode_frame(IpcResponse.FrameDelta(delta.clone()))
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(frame.view_of())
+    let .Some(line) = take_line_frame(mut buf) else {
+        assert false
+        return
+    }
+    let decoded = std.json.decode_bytes<IpcResponse>(line.view_of())?
+    assert decoded == IpcResponse.FrameDelta(delta)
+    assert buf.len() == 0u64
+
+    // Old clients that omit row_diff still decode (default false).
+    let old = std.json.decode_bytes<IpcRequest>(std.bytes.of_str("{\"Attach\":{\"cols\":80,\"rows\":24,\"sidebar_visible\":false}}").view_of())?
+    assert old == IpcRequest.Attach { cols: 80u16, rows: 24u16, sidebar_visible: false }
+    let optin = std.json.decode_bytes<IpcRequest>(std.bytes.of_str("{\"Attach\":{\"cols\":80,\"rows\":24,\"sidebar_visible\":false,\"row_diff\":true}}").view_of())?
+    assert optin is IpcRequest.Attach { row_diff: true }
+}

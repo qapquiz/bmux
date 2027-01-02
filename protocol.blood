@@ -130,6 +130,35 @@ pub struct WirePaneFrame {
     pub rows: Vec<WireRow>,
 }
 
+/// Per-pane row-dirty delta (P4.1): only the changed rows plus the cursor and
+/// scroll state, which must be re-sent because cursor moves do not imply row
+/// repaints. The client splices `rows` into its cached grid at `row_idx`.
+@derive(Eq, Show, std.Json)
+pub struct WirePaneDelta {
+    pub pane_id: u64,
+    pub cursor_visible: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub cursor_shape: u8 = 0u8,
+    pub scrollback_len: u64,
+    pub scroll_offset: u64,
+    pub mouse_tracking: u8 = 0u8,
+    pub alt_screen: bool = false,
+    pub kitty_event_types: bool = false,
+    pub row_idx: Vec<u64>,
+    pub rows: Vec<WireRow>,
+}
+
+/// Row-dirty frame: sent instead of a full `Frame` when the client opted in
+/// (`Attach { row_diff: true }`) and nothing structural changed (session
+/// snapshot, layout tree, dividers, or pane row count). The client merges it
+/// into its last full `Frame` envelope.
+@derive(Eq, Show, std.Json)
+pub struct FrameDelta {
+    pub seq: u64,
+    pub panes: Vec<WirePaneDelta>,
+}
+
 @derive(Eq, Show, std.Json)
 pub enum WireLayoutNode {
     Leaf { pane_id: u64 },
@@ -202,6 +231,7 @@ pub enum IpcRequest {
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
         native_layout: bool = false,
+        row_diff: bool = false,
     },
     ResizeClient {
         cols: u16,
@@ -209,6 +239,7 @@ pub enum IpcRequest {
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
         native_layout: bool = false,
+        row_diff: bool = false,
     },
     SetPaneSizes {
         sizes: Vec<PaneSizeSpec>,
@@ -383,6 +414,7 @@ pub enum IpcResponse {
     },
     Session(SessionSnapshot),
     Frame(RenderFrame),
+    FrameDelta(FrameDelta),
     Event(DaemonEvent),
     WorkspaceCreated {
         ws_id: u64,
@@ -457,4 +489,49 @@ pub fn take_line_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
     line.push_bytes(buf.view_of()[0u64..i])
     buf.consume(i + 1u64)
     .Some(std.bytes.Bytes.into_vec(move line))
+}
+
+/// Result of comparing a pane's previously-sent rows with the new rows.
+@derive(Eq, Show)
+pub enum RowDiff {
+    /// The row counts differ: the client must receive a full pane frame.
+    Full,
+    /// Same count; `idx[i]` rows changed and are carried in `rows[i]`.
+    Delta { idx: Vec<u64>, rows: Vec<WireRow> },
+}
+
+/// Pure P4.1 helper: diffs two row slices. A count mismatch is `Full`
+/// (resize); otherwise only the unequal rows are returned (in ascending
+/// index order, which the scan order guarantees).
+pub fn diff_wire_rows(prev: [WireRow], next: [WireRow]) -> RowDiff {
+    if prev.len() != next.len() { return .Full }
+    let idx: Vec<u64> = []
+    let rows: Vec<WireRow> = []
+    let i: u64 = 0u64
+    while i < next.len() {
+        if i >= prev.len() || prev[i] != next[i] {
+            idx.push(i)
+            rows.push(next[i].clone())
+        }
+        i += 1u64
+    }
+    .Delta { idx, rows }
+}
+
+/// P4.1 helper: a copy of `snap` with the wall-clock-derived timing fields
+/// (`last_output_ms`, `idle_ms`, `status_age_ms`) zeroed on every pane, so
+/// two snapshots taken at different times compare equal unless something
+/// semantically visible (rows, titles, status, focus) actually changed.
+pub fn normalize_session_identity(snap: SessionSnapshot) -> SessionSnapshot {
+    let out = snap.clone()
+    let panes: Vec<PaneView> = []
+    for p in out.panes {
+        let q = p.clone()
+        q.last_output_ms = 0u64
+        q.idle_ms = 0u64
+        q.status_age_ms = 0u64
+        panes.push(move q)
+    }
+    out.panes = move panes
+    out
 }

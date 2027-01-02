@@ -194,6 +194,14 @@ priv fn print_response(resp: IpcResponse, as_json: bool) -> u8 needs { std.sys.S
             write_out_line("frame ${f.seq} (${f.cols}x${f.rows}, ${f.panes.len()} panes)")
             0u8
         }
+        .FrameDelta(fd) => {
+            let rows: u64 = 0u64
+            for pd in fd.panes {
+                rows += pd.rows.len()
+            }
+            write_out_line("frame-delta ${fd.seq} (${fd.panes.len()} panes, $rows rows)")
+            0u8
+        }
         .Event(ev) => {
             write_out_line("#${ev.seq} ${ev.kind}")
             0u8
