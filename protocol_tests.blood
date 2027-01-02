@@ -245,3 +245,216 @@ test "Orchestration v2 and fleet metadata IPC messages round-trip through JSON" 
     }
     assert std.json.decode<IpcRequest>(std.json.encode(meta))? == meta
 }
+
+test "diff_wire_rows: identical rows produce an empty delta" {
+    let rows: Vec<WireRow> = [
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "abc", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [], links: [] },
+    ]
+    match diff_wire_rows(rows.view_of(), rows.view_of()) {
+        .Delta { idx, rows: changed } => {
+            assert idx.len() == 0u64
+            assert changed.len() == 0u64
+        }
+        .Full => {
+            assert false
+            return
+        }
+    }
+}
+
+test "diff_wire_rows: reports exactly the changed row indices in order" {
+    let a: Vec<WireRow> = [
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "one", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "two", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "three", fg: .Default, bg: .Default, attrs: 0 }], links: [] },
+    ]
+    let b: Vec<WireRow> = [
+        a[0u64].clone(),
+        WireRow { bg_spans: [], runs: [WireRun { start_col: 0, text: "TWO", fg: .Indexed(1u8), bg: .Default, attrs: 1 }], links: [] },
+        a[2u64].clone(),
+    ]
+    match diff_wire_rows(a.view_of(), b.view_of()) {
+        .Delta { idx, rows } => {
+            assert idx == [1u64]
+            assert rows.len() == 1u64
+            assert rows[0u64] == b[1u64]
+        }
+        .Full => {
+            assert false
+            return
+        }
+    }
+    // every row changed
+    let all_b: Vec<WireRow> = [b[1u64].clone(), b[1u64].clone(), b[1u64].clone()]
+    match diff_wire_rows(a.view_of(), all_b.view_of()) {
+        .Delta { idx, .. } => assert idx == [0u64, 1u64, 2u64]
+        .Full => {
+            assert false
+            return
+        }
+    }
+}
+
+test "diff_wire_rows: row-count change is a full replace" {
+    let one: Vec<WireRow> = [WireRow { bg_spans: [], runs: [], links: [] }]
+    let two: Vec<WireRow> = [WireRow { bg_spans: [], runs: [], links: [] }, WireRow { bg_spans: [], runs: [], links: [] }]
+    let none: Vec<WireRow> = []
+    assert diff_wire_rows(one.view_of(), two.view_of()) is .Full
+    assert diff_wire_rows(two.view_of(), one.view_of()) is .Full
+    assert diff_wire_rows(none.view_of(), two.view_of()) is .Full
+    assert diff_wire_rows(one.view_of(), none.view_of()) is .Full
+}
+
+test "FrameDelta JSON round-trip and Attach row_diff backward compatibility" {
+    let delta = FrameDelta {
+        seq: 7u64,
+        panes: [WirePaneDelta {
+            pane_id: 2u64,
+            cursor_visible: true,
+            cursor_row: 3u64,
+            cursor_col: 9u64,
+            cursor_shape: 4u8,
+            scrollback_len: 120u64,
+            scroll_offset: 4u64,
+            mouse_tracking: 2u8,
+            alt_screen: false,
+            kitty_event_types: true,
+            row_idx: [1u64, 5u64],
+            rows: [WireRow { bg_spans: [], runs: [], links: [] }, WireRow { bg_spans: [], runs: [], links: [] }],
+        }],
+    }
+    let frame = encode_frame(IpcResponse.FrameDelta(delta.clone()))
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(frame.view_of())
+    let .Some(line) = take_line_frame(mut buf) else {
+        assert false
+        return
+    }
+    let decoded = std.json.decode_bytes<IpcResponse>(line.view_of())?
+    assert decoded == IpcResponse.FrameDelta(delta)
+    assert buf.len() == 0u64
+
+    // Old clients that omit row_diff still decode (default false).
+    let old = std.json.decode_bytes<IpcRequest>(std.bytes.of_str("{\"Attach\":{\"cols\":80,\"rows\":24,\"sidebar_visible\":false}}").view_of())?
+    assert old == IpcRequest.Attach { cols: 80u16, rows: 24u16, sidebar_visible: false }
+    let optin = std.json.decode_bytes<IpcRequest>(std.bytes.of_str("{\"Attach\":{\"cols\":80,\"rows\":24,\"sidebar_visible\":false,\"row_diff\":true}}").view_of())?
+    assert optin is IpcRequest.Attach { row_diff: true }
+}
+
+priv fn make_test_row(text: str) -> WireRow {
+    WireRow {
+        bg_spans: [],
+        runs: [WireRun { start_col: 0u64, text: text.clone(), fg: .Default, bg: .Default, attrs: 0u16 }],
+        links: [],
+    }
+}
+
+priv fn make_test_render_frame(seq: u64) -> RenderFrame {
+    RenderFrame {
+        seq,
+        cols: 80u16,
+        rows: 24u16,
+        sidebar_visible: false,
+        sidebar_width: 0u16,
+        session: SessionSnapshot {
+            session_name: "test",
+            pid: 123u32,
+            active_ws: .Some(1u64),
+            active_pane: .Some(1u64),
+            attention_pane: .None,
+            outer_osc7501: "",
+            workspaces: [WorkspaceView { id: 1u64, name: "main", active_pane: .Some(1u64), zoomed_pane: .None, pane_ids: [1u64] }],
+            panes: [PaneView {
+                id: 1u64, workspace_id: 1u64, title: "sh", cwd: "/tmp", command: "sh",
+                alive: true, exit_code: .None, rows: 24u64, cols: 80u64,
+                status: StatusTracker.new().summarize_pane(1u64),
+                created_at_ms: 100u64, last_output_ms: 200u64, idle_ms: 50u64, status_age_ms: 10u64,
+            }],
+        },
+        layout_tree: .Some(.Leaf { pane_id: 1u64 }),
+        dividers: [],
+        panes: [WirePaneFrame {
+            pane_id: 1u64,
+            rect: Rect.new(0u16, 0u16, 80u16, 24u16),
+            cursor_visible: true, cursor_row: 0u64, cursor_col: 0u64, cursor_shape: 2u8,
+            scrollback_len: 10u64, scroll_offset: 0u64, mouse_tracking: 0u8,
+            alt_screen: false, kitty_event_types: false,
+            rows: [make_test_row("row0"), make_test_row("row1"), make_test_row("row2")],
+        }],
+    }
+}
+
+test "diff_render_frame: skip, row delta, metadata-only delta, and structural full frame" {
+    let f1 = make_test_render_frame(1u64)
+    let (r1, cache1) = diff_render_frame(.None, f1.clone())
+    assert r1 == .Some(.Frame(f1))
+
+    // Volatile-timer-only bump is skipped (.None).
+    let f2 = make_test_render_frame(2u64)
+    f2.session.panes[0u64].last_output_ms = 9999u64
+    f2.session.panes[0u64].idle_ms = 8888u64
+    f2.session.panes[0u64].status_age_ms = 7777u64
+    let (r2, cache2) = diff_render_frame(.Some(cache1), f2)
+    assert r2 is .None
+
+    // Single-row edit emits FrameDelta with exact row_idx and rows.
+    let f3 = make_test_render_frame(3u64)
+    f3.panes[0u64].rows[1u64] = make_test_row("row1-updated")
+    let (r3, _) = diff_render_frame(.Some(cache2), f3)
+    assert r3 is .Some(.FrameDelta(fd)) && fd.seq == 3u64 && fd.panes.len() == 1u64 && fd.panes[0u64].pane_id == 1u64 && fd.panes[0u64].row_idx == [1u64] && fd.panes[0u64].rows == [make_test_row("row1-updated")]
+
+    // All 5 previously-dropped metadata-only fields emit FrameDelta with empty row_idx.
+    let (_, base_cache) = diff_render_frame(.None, make_test_render_frame(1u64))
+    let cache_opt: Option<RenderFrame> = .Some(move base_cache)
+
+    let f_sb = make_test_render_frame(4u64)
+    f_sb.panes[0u64].scrollback_len = 42u64
+    let (r_sb, _) = diff_render_frame(cache_opt, f_sb)
+    assert r_sb is .Some(.FrameDelta(d_sb)) && d_sb.panes.len() == 1u64 && d_sb.panes[0u64].row_idx.is_empty() && d_sb.panes[0u64].scrollback_len == 42u64
+
+    let f_so = make_test_render_frame(5u64)
+    f_so.panes[0u64].scroll_offset = 5u64
+    let (r_so, _) = diff_render_frame(cache_opt, f_so)
+    assert r_so is .Some(.FrameDelta(d_so)) && d_so.panes.len() == 1u64 && d_so.panes[0u64].row_idx.is_empty() && d_so.panes[0u64].scroll_offset == 5u64
+
+    let f_mt = make_test_render_frame(6u64)
+    f_mt.panes[0u64].mouse_tracking = 3u8
+    let (r_mt, _) = diff_render_frame(cache_opt, f_mt)
+    assert r_mt is .Some(.FrameDelta(d_mt)) && d_mt.panes.len() == 1u64 && d_mt.panes[0u64].row_idx.is_empty() && d_mt.panes[0u64].mouse_tracking == 3u8
+
+    let f_as = make_test_render_frame(7u64)
+    f_as.panes[0u64].alt_screen = true
+    let (r_as, _) = diff_render_frame(cache_opt, f_as)
+    assert r_as is .Some(.FrameDelta(d_as)) && d_as.panes.len() == 1u64 && d_as.panes[0u64].row_idx.is_empty() && d_as.panes[0u64].alt_screen
+
+    let f_ke = make_test_render_frame(8u64)
+    f_ke.panes[0u64].kitty_event_types = true
+    let (r_ke, _) = diff_render_frame(cache_opt, f_ke)
+    assert r_ke is .Some(.FrameDelta(d_ke)) && d_ke.panes.len() == 1u64 && d_ke.panes[0u64].row_idx.is_empty() && d_ke.panes[0u64].kitty_event_types
+
+    // Core structural fallbacks -> full Frame (pane.rect, cols, rows.len(), pane drop).
+    let f_rect = make_test_render_frame(9u64)
+    f_rect.panes[0u64].rect = Rect.new(1u16, 0u16, 79u16, 24u16)
+    let (r_rect, _) = diff_render_frame(cache_opt, f_rect.clone())
+    assert r_rect == .Some(.Frame(f_rect))
+
+    let f_cols = make_test_render_frame(10u64)
+    f_cols.cols = 100u16
+    let (r_cols, _) = diff_render_frame(cache_opt, f_cols.clone())
+    assert r_cols == .Some(.Frame(f_cols))
+
+    let f_rc = make_test_render_frame(11u64)
+    f_rc.panes[0u64].rows.push(make_test_row("row3"))
+    let (r_rc, _) = diff_render_frame(cache_opt, f_rc.clone())
+    assert r_rc == .Some(.Frame(f_rc))
+
+    let two = make_test_render_frame(12u64)
+    let p2 = two.panes[0u64].clone()
+    p2.pane_id = 2u64
+    two.panes.push(move p2)
+    let (_, cache_two) = diff_render_frame(.None, two)
+    let dropped = make_test_render_frame(13u64)
+    let (r_drop, _) = diff_render_frame(.Some(cache_two), dropped.clone())
+    assert r_drop == .Some(.Frame(dropped))
+}

@@ -1,0 +1,4254 @@
+/// Embedded PWA assets served by `bmux web`. Source of truth is the
+/// `web_assets/` directory; `web_tests.blood` verifies the embedded copies
+/// match disk byte-for-byte (PNG icons are embedded base64-encoded).
+namespace bmux
+
+/// App shell: WCO titlebar, sidebar + main stage, status bar, triage overlay, connection card.
+pub const WEB_INDEX_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0d121b">
+<meta name="description" content="bmux — agent-aware terminal multiplexer desktop client">
+<title>bmux</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header id="titlebar">
+  <div id="brand"><img src="/icon.svg" alt="" width="16" height="16"><span>bmux</span></div>
+  <div id="session-chip" class="chip" hidden></div>
+  <div class="spacer"></div>
+  <button id="sidebar-btn" class="tb-btn" aria-label="Toggle sidebar" title="Toggle sidebar (Alt+b)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="2" width="5" height="10" rx="1" fill="currentColor"/><path d="M8.5 2v10M11.5 2v10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+  <button id="fullscreen-btn" class="tb-btn" aria-label="Toggle fullscreen" title="Toggle fullscreen (F11)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 1H1v3M10 1h3v3M13 10v3h-3M1 10v3h3"/></svg></button>
+  <span id="state-pill" class="pill connecting">connecting</span>
+</header>
+<main id="stage">
+  <aside id="sidebar"></aside>
+  <div id="sb-resizer" aria-hidden="true"></div>
+  <section id="main">
+    <div id="blocks" hidden></div>
+    <section id="conn-card">
+      <h1 id="conn-title">Connecting…</h1>
+      <p id="conn-sub">Reaching the bmux daemon over its Unix socket.</p>
+      <pre id="conn-hint" hidden>Start the server with: <code id="conn-cmd" title="Click to copy">bmux web</code></pre>
+      <button id="reconnect-btn" hidden>Reconnect</button>
+    </section>
+  </section>
+</main>
+<footer id="statusbar">
+  <span id="mode-pill" class="pill">NORMAL</span>
+  <span id="status-session" class="chip"></span>
+  <span id="status-counts" class="sb-counts" title="Open attention triage (Ctrl+b A)"></span>
+  <span id="status-flash"></span>
+  <span class="spacer"></span>
+  <span id="status-hints">Ctrl+b % split · Ctrl+b z zoom · Ctrl+b d detach</span>
+</footer>
+<div id="triage" hidden></div>
+<div id="toast" hidden></div>
+<noscript><p style="padding:16px">bmux web requires JavaScript.</p></noscript>
+<textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
+</body>
+</html>
+"##
+
+/// Installable PWA manifest (standalone + window-controls-overlay).
+pub const WEB_MANIFEST_JSON: str = r##"{
+  "name": "bmux",
+  "short_name": "bmux",
+  "description": "Agent-aware terminal multiplexer desktop client",
+  "id": "bmux-web",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay"],
+  "background_color": "#0d121b",
+  "theme_color": "#0d121b",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
+"##
+
+/// Network-first shell cache with offline fallback for installed launches.
+pub const WEB_SW_JS: str = r##"// bmux web service worker — network-first shell cache with offline fallback.
+// `bmux web` serves assets with Cache-Control: no-cache, so every reload gets
+// the current binary's assets; the cache exists so an installed PWA launched
+// while `bmux web` is down still boots to its Disconnected card instead of a
+// blank screen.
+const CACHE = 'bmux-shell-v1'
+const SHELL = [
+  '/',
+  '/app.css',
+  '/app.js',
+  '/chrome.js',
+  '/keymap.js',
+  '/renderer.js',
+  '/gl-renderer.js',
+  '/theme.js',
+  '/wire.js',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+]
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  )
+})
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  )
+})
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request
+  if (req.method !== 'GET' || !req.url.startsWith('http')) return
+  const url = new URL(req.url)
+  if (url.pathname === '/ws') return // WebSocket upgrade — never intercept
+
+  e.respondWith((async () => {
+    try {
+      const resp = await fetch(req)
+      if (resp.ok && SHELL.includes(url.pathname)) {
+        const c = await caches.open(CACHE)
+        c.put(req, resp.clone())
+      }
+      return resp
+    } catch {
+      // Offline: serve the precached shell; offline navigations get `/` so the
+      // app boots to its Disconnected card.
+      return (await caches.match(req)) || (await caches.match('/')) || Response.error()
+    }
+  })())
+})
+"##
+
+/// Vector app icon.
+pub const WEB_ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+<defs><clipPath id="r"><rect width="40" height="40" rx="7"/></clipPath></defs>
+<g clip-path="url(#r)" shape-rendering="crispEdges">
+<rect width="40" height="40" fill="#db1938"/>
+<path fill="#0e0e0d" d="M10 4h2v1h-2zM29 4h2v1h-2zM9 5h1v2h-1zM12 5h1v1h-1zM28 5h1v1h-1zM31 5h1v6h-1zM13 6h1v1h-1zM27 6h1v1h-1zM8 7h1v7h-1zM14 7h1v1h-1zM26 7h1v1h-1zM15 8h1v1h-1zM25 8h1v1h-1zM16 9h9v1h-9zM17 10h1v1h-1zM27 11h1v1h-1zM30 11h1v3h-1zM28 12h1v1h-1zM9 14h1v3h-1zM29 14h1v1h-1zM30 15h1v3h-1zM8 17h1v3h-1zM14 17h6v1h-6zM26 17h4v1h-4zM15 18h1v2h-1zM18 18h1v2h-1zM20 18h1v3h-1zM25 18h1v1h-1zM27 18h1v2h-1zM29 18h1v1h-1zM31 18h1v2h-1zM17 19h1v1h-1zM26 19h1v1h-1zM7 20h1v2h-1zM16 20h1v1h-1zM19 20h1v1h-1zM25 20h1v1h-1zM28 20h1v1h-1zM32 20h1v1h-1zM8 21h1v1h-1zM31 21h1v2h-1zM9 22h1v1h-1zM22 22h1v1h-1zM25 22h1v1h-1zM8 23h1v1h-1zM23 23h1v1h-1zM9 24h1v1h-1zM30 24h1v1h-1zM10 25h1v2h-1zM8 26h2v1h-2zM11 26h1v4h-1zM28 26h2v1h-2zM7 27h1v3h-1zM12 27h2v4h-2zM27 27h1v2h-1zM10 28h1v1h-1zM14 28h2v1h-2zM25 28h2v4h-2zM21 29h4v1h-4zM28 29h1v1h-1zM6 30h1v4h-1zM14 30h1v2h-1zM24 30h1v1h-1zM29 30h1v3h-1zM15 31h1v1h-1zM7 32h3v1h-3zM16 32h2v1h-2zM24 32h2v1h-2zM5 33h1v1h-1zM10 33h2v1h-2zM18 33h1v1h-1zM24 33h1v1h-1zM28 33h1v1h-1zM30 33h1v1h-1zM4 34h1v1h-1zM12 34h2v1h-2zM19 34h1v1h-1zM23 34h1v1h-1zM27 34h1v1h-1zM31 34h1v1h-1zM3 35h1v3h-1zM6 35h1v1h-1zM14 35h3v1h-3zM18 35h1v5h-1zM20 35h3v1h-3zM24 35h1v5h-1zM26 35h1v5h-1zM32 35h1v2h-1zM7 36h1v1h-1zM16 36h1v4h-1zM19 36h1v1h-1zM21 36h1v1h-1zM23 36h1v1h-1zM8 37h1v1h-1zM33 37h1v2h-1zM2 38h1v2h-1zM9 38h1v2h-1zM31 38h1v2h-1zM34 39h1v1h-1z"/>
+<path fill="#353534" d="M10 5h2v1h-2zM29 5h2v1h-2zM12 6h1v1h-1zM28 6h1v1h-1zM9 7h1v5h-1zM13 7h1v1h-1zM27 7h1v1h-1zM14 8h1v2h-1zM26 8h1v7h-1zM15 9h1v2h-1zM16 10h1v7h-1zM17 11h1v6h-1zM20 11h1v2h-1zM23 11h1v9h-1zM25 11h1v2h-1zM14 12h2v5h-2zM18 12h1v2h-1zM21 12h1v2h-1zM27 12h1v2h-1zM13 13h1v5h-1zM19 13h1v2h-1zM24 13h1v1h-1zM28 13h1v4h-1zM12 14h1v4h-1zM20 14h1v4h-1zM22 14h1v8h-1zM25 14h1v4h-1zM11 15h1v1h-1zM18 15h1v2h-1zM27 15h1v2h-1zM29 15h1v2h-1zM19 16h1v1h-1zM21 16h1v6h-1zM24 16h1v4h-1zM26 16h1v1h-1zM11 17h1v2h-1zM10 18h1v1h-1zM13 19h2v3h-2zM29 19h2v2h-2zM12 20h1v2h-1zM15 20h1v3h-1zM31 20h1v1h-1zM11 21h1v2h-1zM16 21h5v1h-5zM25 21h5v1h-5zM16 22h4v1h-4zM27 22h2v1h-2zM13 24h5v1h-5zM24 24h1v1h-1zM15 26h3v1h-3zM16 27h3v1h-3zM18 28h2v1h-2zM16 30h2v1h-2zM17 31h2v1h-2zM18 32h1v1h-1z"/>
+<path fill="#b5ada2" d="M10 6h1v1h-1zM30 6h1v1h-1zM11 7h1v1h-1zM29 7h1v1h-1zM12 8h1v4h-1zM28 8h1v1h-1zM11 9h1v1h-1zM29 9h1v1h-1zM13 10h1v1h-1zM27 10h2v1h-2zM11 11h1v1h-1zM28 11h1v1h-1zM11 13h1v1h-1zM10 14h1v1h-1zM18 14h1v1h-1zM27 14h1v1h-1zM26 15h1v1h-1zM18 23h1v1h-1zM28 23h2v1h-2zM18 25h1v2h-1zM27 25h3v1h-3zM19 26h2v1h-2zM26 26h1v1h-1zM19 27h1v1h-1zM25 27h1v1h-1zM20 28h2v1h-2zM24 28h1v1h-1zM19 32h2v2h-2zM22 32h2v2h-2zM21 33h1v2h-1zM20 34h1v1h-1zM22 34h1v1h-1z"/>
+<path fill="#1f1f1f" d="M11 6h1v1h-1zM29 6h1v1h-1zM12 7h1v1h-1zM28 7h1v1h-1zM13 8h1v2h-1zM27 8h1v2h-1zM25 9h1v2h-1zM14 10h1v2h-1zM18 10h7v1h-7zM13 11h1v2h-1zM15 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h1v2h-1zM9 12h1v2h-1zM12 12h1v2h-1zM19 12h1v1h-1zM22 12h1v2h-1zM20 13h1v1h-1zM25 13h1v1h-1zM29 13h1v1h-1zM11 14h1v1h-1zM21 14h1v2h-1zM24 14h1v2h-1zM10 15h1v3h-1zM19 15h1v1h-1zM11 16h1v1h-1zM9 17h1v5h-1zM12 18h3v1h-3zM30 18h1v1h-1zM10 19h3v1h-3zM8 20h1v1h-1zM10 20h2v1h-2zM10 21h1v4h-1zM30 21h1v2h-1zM12 22h3v1h-3zM23 22h2v1h-2zM29 22h1v1h-1zM9 23h1v1h-1zM11 23h2v3h-2zM24 23h1v1h-1zM13 25h2v1h-2zM23 25h2v1h-2zM12 26h2v1h-2zM21 26h2v1h-2zM14 27h1v1h-1zM26 27h1v1h-1zM16 28h2v2h-2zM14 29h2v1h-2zM18 29h3v2h-3zM27 29h1v1h-1zM15 30h1v1h-1zM21 30h3v2h-3zM19 31h2v1h-2zM24 31h1v1h-1zM21 32h1v1h-1z"/>
+<path fill="#e4e1da" d="M10 7h1v7h-1zM30 7h1v4h-1zM11 8h1v1h-1zM29 8h1v1h-1zM28 9h1v1h-1zM11 10h1v1h-1zM29 10h1v3h-1zM11 12h1v1h-1zM17 18h1v1h-1zM26 18h1v1h-1zM20 22h2v4h-2zM26 22h1v4h-1zM13 23h5v1h-5zM19 23h1v3h-1zM22 23h1v3h-1zM25 23h1v3h-1zM27 23h1v2h-1zM30 23h4v1h-4zM18 24h1v1h-1zM23 24h1v1h-1zM15 25h3v1h-3zM30 25h2v1h-2zM14 26h1v1h-1zM23 26h2v2h-2zM32 26h1v1h-1zM20 27h3v1h-3zM22 28h2v1h-2z"/>
+<path fill="#b47a37" d="M16 18h1v1h-1zM19 18h1v1h-1zM28 18h1v1h-1z"/>
+<path fill="#e2b251" d="M16 19h1v1h-1zM19 19h1v1h-1zM25 19h1v1h-1zM28 19h1v1h-1zM17 20h2v1h-2zM26 20h2v1h-2z"/>
+<path fill="#575754" d="M23 20h2v2h-2z"/>
+<path fill="#2e2e2c" d="M28 24h2v1h-2z"/>
+<path fill="#242423" d="M25 26h1v1h-1zM27 26h1v1h-1zM15 27h1v1h-1zM8 28h1v2h-1zM9 29h2v2h-2zM11 30h1v3h-1zM28 30h1v2h-1zM10 31h1v1h-1zM12 31h2v2h-2zM27 31h1v3h-1zM14 32h2v3h-2zM26 32h1v3h-1zM13 33h1v1h-1zM16 33h2v1h-2zM25 33h1v2h-1zM6 34h5v1h-5zM17 34h2v1h-2zM24 34h1v1h-1zM29 34h2v6h-2zM7 35h6v1h-6zM19 35h1v1h-1zM23 35h1v1h-1zM28 35h1v5h-1zM31 35h1v2h-1zM4 36h3v4h-3zM8 36h7v1h-7zM20 36h1v4h-1zM22 36h1v4h-1zM27 36h1v4h-1zM7 37h1v3h-1zM9 37h7v1h-7zM19 37h1v3h-1zM21 37h1v3h-1zM23 37h1v3h-1zM32 37h1v3h-1zM3 38h1v2h-1zM8 38h1v2h-1zM10 38h6v1h-6zM11 39h5v1h-5zM33 39h1v1h-1z"/>
+<path fill="#1a1a1a" d="M8 27h3v1h-3zM9 28h1v1h-1zM7 30h2v2h-2zM27 30h1v1h-1zM9 31h1v1h-1zM16 31h1v1h-1zM10 32h1v1h-1zM28 32h1v1h-1zM7 33h3v1h-3zM12 33h1v1h-1zM29 33h1v1h-1zM5 34h1v2h-1zM11 34h1v1h-1zM16 34h1v1h-1zM28 34h1v1h-1zM4 35h1v1h-1zM13 35h1v1h-1zM27 35h1v1h-1zM15 36h1v1h-1zM31 37h1v1h-1zM10 39h1v1h-1z"/>
+<path fill="#40403f" d="M17 35h1v5h-1zM25 35h1v5h-1z"/>
+</g>
+</svg>
+"##
+
+/// Shell chrome styles: sidebar, dividers, triage overlay, toast, status bar.
+pub const WEB_APP_CSS: str = r##"/* bmux web PWA shell — Window Controls Overlay titlebar, stage, status bar.
+   Dark tokens are the defaults here so there is no flash before app.js/theme.js
+   apply the active palette. */
+
+:root {
+  --term-bg: #0f1520; --term-fg: #e7effa; --bg: #0d121b;
+  --panel: #18202e; --panel-hi: #223048; --border: #2a364c;
+  --fg: #e7effa; --dim: #8ea1bc; --accent: #7aa2f7;
+  --working: #4bc2c5; --blocked: #f0a830; --error: #e85d6b;
+  --done: #56c288; --idle: #5c6f8c;
+  --status-bg: #0d121b; --status-fg: #8ea1bc;
+  color-scheme: dark light;
+}
+
+* { box-sizing: border-box; }
+/* `hidden` must beat any explicit display property on toggled panels. */
+#sidebar[hidden], #sidebar:empty, #triage[hidden], #toast[hidden], #blocks[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  margin: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: var(--bg); color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  overscroll-behavior: none;
+  user-select: none;
+}
+.spacer { flex: 1; }
+
+/* ---- Titlebar (drags the window under Window Controls Overlay) ---- */
+#titlebar {
+  flex: none;
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 10px;
+  padding-left: max(10px, env(titlebar-area-x, 0px));
+  width: env(titlebar-area-width, 100%);
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag; app-region: drag;
+  white-space: nowrap;
+}
+#brand { display: flex; align-items: center; gap: 7px; font-weight: 600; letter-spacing: 0.2px; }
+#brand img { border-radius: 4px; display: block; }
+.chip {
+  background: var(--panel-hi); color: var(--dim);
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+}
+.pill {
+  border-radius: 4px; padding: 2px 8px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace; font-weight: 600;
+}
+.pill.connecting { color: var(--working); background: color-mix(in srgb, var(--working) 16%, transparent); }
+.pill.attached { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
+.pill.disconnected { color: var(--error); background: color-mix(in srgb, var(--error) 16%, transparent); }
+
+/* ---- Stage (sidebar + main) ---- */
+#stage { flex: 1; position: relative; display: flex; overflow: hidden; background: var(--term-bg); }
+#sidebar {
+  flex: none; width: 220px;
+  display: flex; flex-direction: column;
+  background: var(--panel); border-right: 1px solid var(--panel-sep);
+  font: 12px ui-monospace, Menlo, Consolas, monospace;
+  user-select: none; overflow-y: auto; overflow-x: hidden;
+}
+#main { flex: 1; position: relative; margin-right: 3px; background: var(--term-bg); overflow: hidden; }
+#sb-resizer {
+  flex: none; width: 5px; margin: 0 -2px;
+  cursor: ew-resize; position: relative; z-index: 6; touch-action: none;
+}
+#sb-resizer.dragging { background: color-mix(in srgb, var(--accent) 60%, transparent); }
+#sidebar[hidden] + #sb-resizer, #sidebar:empty + #sb-resizer { display: none; }
+
+/* Sidebar */
+.sb-ws {
+  flex: none; display: flex; align-items: center; gap: 5px;
+  padding: 6px 10px 4px; color: var(--dim); cursor: pointer;
+}
+.sb-ws:hover, .sb-pane:hover, #status-counts:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
+.sb-ws.active { background: var(--panel-hi); color: var(--fg); }
+.sb-ws.active .sb-ws-name { color: var(--fg); font-weight: 700; }
+.sb-ws-index { color: var(--idle); }
+.sb-ws-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-chevron { color: var(--accent); padding: 0 2px; }
+.sb-dot { font-size: 10px; }
+.sb-dot.blocked { color: var(--blocked); }
+.sb-dot.error { color: var(--error); }
+.sb-zoom { color: var(--accent); font-weight: 700; }
+.sb-count, .sb-badge { font-variant-numeric: tabular-nums; }
+.sb-count { color: var(--dim); font-size: 10px; }
+.sb-pane { padding: 4px 10px 4px 12px; cursor: pointer; }
+.sb-pane.active { background: var(--panel-active); }
+.sb-pane.blocked { background: var(--blocked-bg); }
+.sb-pane.error { background: var(--error-bg); }
+.sb-pane-title { display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; }
+.sb-pane-bar { color: var(--idle); }
+.sb-pane.active .sb-pane-bar { color: var(--accent); }
+.sb-pane.blocked .sb-pane-bar { color: var(--blocked); }
+.sb-pane.error .sb-pane-bar { color: var(--error); }
+.sb-pane-id { color: var(--idle); font-size: 10px; min-width: 2.2em; font-variant-numeric: tabular-nums; }
+.sb-pane-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+.sb-pane.active .sb-pane-name, .sb-pane.blocked .sb-pane-name { color: var(--fg); }
+.sb-badge { font-size: 10px; margin-left: auto; }
+.st-working { color: var(--working); }
+.st-blocked { color: var(--blocked); }
+.st-error, .st-exit { color: var(--error); }
+.st-done { color: var(--done); }
+.st-idle { color: var(--idle); }
+.sb-pane-msg { display: flex; align-items: center; gap: 4px; padding-left: 12px; color: var(--dim); font-size: 10px; white-space: nowrap; overflow: hidden; }
+.sb-progress { letter-spacing: 0; color: var(--working); }
+.sb-pane.blocked .sb-progress { color: var(--blocked); }
+.sb-pct { color: var(--dim); }
+
+/* Dividers */
+.divider { position: absolute; z-index: 5; touch-action: none; }
+.divider::after {
+  content: ''; position: absolute; inset: -4px;
+}
+.divider.h { cursor: ew-resize; }
+.divider.v { cursor: ns-resize; }
+.divider.dragging { background: color-mix(in srgb, var(--accent) 60%, transparent); }
+
+/* Titlebar buttons */
+.tb-btn {
+  -webkit-app-region: no-drag; app-region: no-drag;
+  background: transparent; color: var(--dim);
+  border: 0; border-radius: 4px; padding: 2px 8px;
+  font: 13px ui-monospace, Menlo, monospace; cursor: pointer;
+}
+.tb-btn:hover { background: var(--panel-hi); color: var(--fg); }
+.tb-btn svg { display: block; }
+.tb-btn:focus-visible, #reconnect-btn:focus-visible, #status-counts:focus-visible,
+.sb-ws:focus-visible, .sb-pane:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+#conn-card {
+  position: absolute; inset: 0; margin: auto;
+  width: fit-content; height: fit-content;
+  max-width: min(440px, 92%); text-align: center;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 22px 28px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+#conn-title { margin: 0 0 6px; font-size: 15px; }
+#conn-sub { margin: 0 0 12px; color: var(--dim); }
+#conn-hint {
+  margin: 0 0 12px; padding: 8px 10px; text-align: left;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace;
+  user-select: text;
+}
+#conn-hint code {
+  background: var(--panel-hi); padding: 1px 6px; border-radius: 4px;
+  cursor: pointer; user-select: none;
+}
+#reconnect-btn {
+  -webkit-app-region: no-drag; app-region: no-drag;
+  background: var(--accent); color: var(--term-bg);
+  border: 0; border-radius: 6px; padding: 6px 18px;
+  font: 600 12px system-ui, sans-serif; cursor: pointer;
+}
+#reconnect-btn:hover { filter: brightness(1.1); }
+
+#blocks {
+  position: absolute; inset: 0;
+  background: var(--border); /* crisp DIVIDER_PX gaps between pane blocks */
+  overflow: hidden;
+}
+.block {
+  position: absolute;
+  display: flex; flex-direction: column;
+  background: var(--term-bg);
+}
+.block.active::after {
+  content: ''; position: absolute; inset: 0;
+  border: 1px solid var(--accent); pointer-events: none; z-index: 4;
+}
+.block-header {
+  flex: none; height: 22px;
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: var(--pane-hdr); color: var(--pane-hdr-dim);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+.block-header.active { background: var(--pane-hdr-active); color: var(--pane-hdr-fg); }
+.block-header.blocked { background: var(--blocked-bg); color: var(--pane-hdr-fg); }
+.block-header.error { background: var(--error-bg); color: var(--pane-hdr-fg); }
+.dot { color: var(--idle); }
+.dot.active { color: var(--accent); }
+.block-header .title { overflow: hidden; text-overflow: ellipsis; color: var(--pane-hdr-dim); }
+.block-header.active .title, .block-header.blocked .title, .block-header.error .title { color: var(--pane-hdr-fg); }
+.badge { margin-left: auto; color: var(--idle); }
+.badge.st-working { color: var(--working); }
+.badge.st-blocked { color: var(--blocked); }
+.badge.st-error { color: var(--error); }
+.badge.st-done { color: var(--done); }
+.badge.st-exit { color: var(--error); }
+.block canvas {
+  display: block;
+  /* 4px 6px = PAD_Y PAD_X in app.js — keep in sync. */
+  margin: 4px 6px;
+}
+
+/* ---- Hidden IME textarea (composition host, anchored at the cursor) ---- */
+#ime {
+  position: fixed;
+  width: 2px; height: 1em;
+  opacity: 0;
+  border: 0; padding: 0; margin: 0;
+  resize: none; outline: none;
+  background: transparent; color: transparent; caret-color: transparent;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* ---- Status bar ---- */
+#statusbar {
+  flex: none;
+  display: flex; align-items: center; gap: 10px;
+  height: 26px; padding: 0 10px;
+  background: var(--status-bg); color: var(--status-fg);
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+  white-space: nowrap; overflow: hidden;
+}
+#mode-pill { color: var(--fg); background: var(--panel-hi); }
+#status-session { background: var(--status-chip); color: var(--status-hi); }
+.sb-counts { color: var(--status-fg); cursor: pointer; }
+.sb-counts.blocked { color: var(--blocked); font-weight: 700; }
+.sb-counts.error { color: var(--error); }
+.sb-counts.working { color: var(--working); }
+#status-flash { color: var(--flash); overflow: hidden; text-overflow: ellipsis; }
+#status-hints { color: var(--dim); }
+@media (max-width: 720px) { #status-hints { display: none; } }
+
+/* Triage overlay */
+#triage {
+  position: fixed; inset: 0; z-index: 40;
+  display: flex; align-items: center; justify-content: center;
+  background: rgb(0 0 0 / 0.45);
+}
+.triage-card {
+  min-width: min(480px, 92vw); max-width: 92vw; max-height: 70vh; overflow: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.5);
+  font: 12px ui-monospace, Menlo, Consolas, monospace;
+}
+.triage-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; background: var(--panel-header); border-bottom: 1px solid var(--panel-sep);
+}
+.triage-title { color: var(--blocked); font-weight: 700; }
+.triage-hint { color: var(--dim); font-size: 10px; }
+.triage-empty { padding: 14px; color: var(--dim); }
+.triage-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 14px; cursor: pointer; white-space: nowrap;
+}
+.triage-row.selected { background: var(--panel-hi); outline: 1px solid var(--accent); }
+.triage-name { color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
+.triage-msg { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+
+/* Toast */
+#toast {
+  position: fixed; right: 14px; bottom: 34px; z-index: 60;
+  background: var(--panel-hi); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 14px; cursor: pointer;
+  font: 12px ui-monospace, Menlo, monospace;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
+}
+"##
+
+/// All 10 theme.blood presets as tokens + CSS vars + applyTheme.
+pub const WEB_THEME_JS: str = r##"// bmux web theme tokens — the 10 built-in presets ported from bmux theme.blood
+// (chrome tokens extracted from source; terminal palettes are the canonical
+// per-theme values the TUI inherits from its host terminal).
+
+export const THEME_NAMES = ["dark", "light", "ansi", "tokyoNight", "catppuccinMocha", "catppuccinLatte", "gruvboxDark", "nord", "dracula", "crimson"]
+
+export const THEME_ALIASES = { blood: "crimson", terminal: "ansi" }
+
+export const THEMES = {
+  dark: {
+    isLight: false,
+    bg: "#18202e",
+    panel: "#18202e",
+    panelHeader: "#1d2636",
+    panelHi: "#223048",
+    panelActive: "#212c40",
+    panelSep: "#141b26",
+    border: "#2a364c",
+    fg: "#e7effa",
+    dim: "#8ea1bc",
+    accent: "#7aa2f7",
+    paneHdr: "#192232",
+    paneHdrActive: "#223048",
+    paneHdrFg: "#e7effa",
+    paneHdrDim: "#8ea1bc",
+    blockedBg: "#3d2e17",
+    errorBg: "#3e1b23",
+    working: "#4bc2c5",
+    blocked: "#f0a830",
+    error: "#e85d6b",
+    done: "#56c288",
+    idle: "#5c6f8c",
+    selectionFg: "#f5f9ff",
+    selection: "#3460a8",
+    statusBg: "#0d121b",
+    statusFg: "#8ea1bc",
+    statusHi: "#e7effa",
+    statusChip: "#223048",
+    flash: "#56c288",
+    termBg: "#0f1520", termFg: "#e7effa",
+    cursorBg: "#7aa2f7", cursorFg: "#0f1520",
+    ansi: ["#1a2232", "#e85d6b", "#56c288", "#f0a830", "#7aa2f7", "#bb9af7", "#4bc2c5", "#c8d6eb", "#5c6f8c", "#ff7a87", "#76dda5", "#facc15", "#99bbff", "#d2b8ff", "#73dfe2", "#f5f9ff"],
+  },
+  light: {
+    isLight: true,
+    bg: "#edf1f7",
+    panel: "#edf1f7",
+    panelHeader: "#e4eaf3",
+    panelHi: "#dae5f7",
+    panelActive: "#dfe7f4",
+    panelSep: "#f6f8fb",
+    border: "#c5d1e2",
+    fg: "#1a2434",
+    dim: "#4c5e78",
+    accent: "#2e64d6",
+    paneHdr: "#e8eef6",
+    paneHdrActive: "#dae5f7",
+    paneHdrFg: "#1a2434",
+    paneHdrDim: "#4c5e78",
+    blockedBg: "#faeccf",
+    errorBg: "#fadde1",
+    working: "#0f7e83",
+    blocked: "#b86f00",
+    error: "#c73244",
+    done: "#1f8750",
+    idle: "#7788a1",
+    selectionFg: "#ffffff",
+    selection: "#2e64d6",
+    statusBg: "#dde5f0",
+    statusFg: "#4c5e78",
+    statusHi: "#1a2434",
+    statusChip: "#dae5f7",
+    flash: "#1f8750",
+    termBg: "#f8fafc", termFg: "#1a2434",
+    cursorBg: "#2e64d6", cursorFg: "#ffffff",
+    ansi: ["#1a2434", "#c73244", "#1f8750", "#b86f00", "#2e64d6", "#7c3aed", "#0f7e83", "#4c5e78", "#64748b", "#dc2626", "#16a34a", "#ca8a04", "#2563eb", "#9333ea", "#0891b2", "#0f172a"],
+  },
+  ansi: {
+    isLight: false,
+    bg: "#18202e",
+    panel: "#18202e",
+    panelHeader: "#1d2636",
+    panelHi: "#223048",
+    panelActive: "#212c40",
+    panelSep: "#141b26",
+    border: "#2a364c",
+    fg: "#e7effa",
+    dim: "#8ea1bc",
+    accent: "#7aa2f7",
+    paneHdr: "#192232",
+    paneHdrActive: "#223048",
+    paneHdrFg: "#e7effa",
+    paneHdrDim: "#8ea1bc",
+    blockedBg: "#3d2e17",
+    errorBg: "#3e1b23",
+    working: "#4bc2c5",
+    blocked: "#f0a830",
+    error: "#e85d6b",
+    done: "#56c288",
+    idle: "#5c6f8c",
+    selectionFg: "#f5f9ff",
+    selection: "#3460a8",
+    statusBg: "#0d121b",
+    statusFg: "#8ea1bc",
+    statusHi: "#e7effa",
+    statusChip: "#223048",
+    flash: "#56c288",
+    termBg: "#101010", termFg: "#d6d6d6",
+    cursorBg: "#d6d6d6", cursorFg: "#101010",
+    ansi: ["#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee", "#cd00cd", "#00cdcd", "#e5e5e5", "#7f7f7f", "#ff0000", "#00ff00", "#ffff00", "#5c5cff", "#ff00ff", "#00ffff", "#ffffff"],
+  },
+  tokyoNight: {
+    isLight: false,
+    bg: "#16161e",
+    panel: "#16161e",
+    panelHeader: "#1a1b26",
+    panelHi: "#283457",
+    panelActive: "#24283b",
+    panelSep: "#16161e",
+    border: "#3b4261",
+    fg: "#c0caf5",
+    dim: "#787c99",
+    accent: "#7aa2f7",
+    paneHdr: "#16161e",
+    paneHdrActive: "#292e42",
+    paneHdrFg: "#c0caf5",
+    paneHdrDim: "#787c99",
+    blockedBg: "#42341c",
+    errorBg: "#48202c",
+    working: "#7dcfff",
+    blocked: "#e0af68",
+    error: "#f7768e",
+    done: "#9ece6a",
+    idle: "#565f89",
+    selectionFg: "#e6ecff",
+    selection: "#33467c",
+    statusBg: "#16161e",
+    statusFg: "#a9b1d6",
+    statusHi: "#c0caf5",
+    statusChip: "#292e42",
+    flash: "#9ece6a",
+    termBg: "#1a1b26", termFg: "#c0caf5",
+    cursorBg: "#7aa2f7", cursorFg: "#1a1b26",
+    ansi: ["#15161e", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6", "#414868", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5"],
+  },
+  catppuccinMocha: {
+    isLight: false,
+    bg: "#181825",
+    panel: "#181825",
+    panelHeader: "#1e1e2e",
+    panelHi: "#313244",
+    panelActive: "#27283a",
+    panelSep: "#11111b",
+    border: "#45475a",
+    fg: "#cdd6f4",
+    dim: "#9399b2",
+    accent: "#89b4fa",
+    paneHdr: "#181825",
+    paneHdrActive: "#313244",
+    paneHdrFg: "#cdd6f4",
+    paneHdrDim: "#9399b2",
+    blockedBg: "#4a3e26",
+    errorBg: "#4c2430",
+    working: "#94e2d5",
+    blocked: "#f9e2af",
+    error: "#f38ba8",
+    done: "#a6e3a1",
+    idle: "#6c7086",
+    selectionFg: "#cdd6f4",
+    selection: "#45476e",
+    statusBg: "#11111b",
+    statusFg: "#a6adc8",
+    statusHi: "#cdd6f4",
+    statusChip: "#313244",
+    flash: "#a6e3a1",
+    termBg: "#1e1e2e", termFg: "#cdd6f4",
+    cursorBg: "#f5e0dc", cursorFg: "#1e1e2e",
+    ansi: ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de", "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8"],
+  },
+  catppuccinLatte: {
+    isLight: true,
+    bg: "#e6e9ef",
+    panel: "#e6e9ef",
+    panelHeader: "#dce0e8",
+    panelHi: "#ccd0da",
+    panelActive: "#d6dae4",
+    panelSep: "#dce0e8",
+    border: "#acb0be",
+    fg: "#4c4f69",
+    dim: "#6c6f85",
+    accent: "#1e66f5",
+    paneHdr: "#e6e9ef",
+    paneHdrActive: "#ccd0da",
+    paneHdrFg: "#4c4f69",
+    paneHdrDim: "#6c6f85",
+    blockedBg: "#f9e8c8",
+    errorBg: "#f8d8de",
+    working: "#179299",
+    blocked: "#df8e1d",
+    error: "#d20f39",
+    done: "#40a02b",
+    idle: "#8c8fa1",
+    selectionFg: "#ffffff",
+    selection: "#1e66f5",
+    statusBg: "#dce0e8",
+    statusFg: "#6c6f85",
+    statusHi: "#4c4f69",
+    statusChip: "#ccd0da",
+    flash: "#40a02b",
+    termBg: "#eff1f5", termFg: "#4c4f69",
+    cursorBg: "#dd7878", cursorFg: "#eff1f5",
+    ansi: ["#5c5f77", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#8839ef", "#179299", "#6c6f85", "#9ca0b0", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#8839ef", "#179299", "#6c6f85"],
+  },
+  gruvboxDark: {
+    isLight: false,
+    bg: "#282828",
+    panel: "#282828",
+    panelHeader: "#32302f",
+    panelHi: "#3c3836",
+    panelActive: "#383432",
+    panelSep: "#1d2021",
+    border: "#504945",
+    fg: "#ebdbb2",
+    dim: "#a89984",
+    accent: "#83a598",
+    paneHdr: "#282828",
+    paneHdrActive: "#3c3836",
+    paneHdrFg: "#ebdbb2",
+    paneHdrDim: "#a89984",
+    blockedBg: "#564018",
+    errorBg: "#54201c",
+    working: "#8ec07c",
+    blocked: "#fabd2f",
+    error: "#fb4934",
+    done: "#b8bb26",
+    idle: "#928374",
+    selectionFg: "#fbf1c7",
+    selection: "#458588",
+    statusBg: "#1d2021",
+    statusFg: "#a89984",
+    statusHi: "#ebdbb2",
+    statusChip: "#3c3836",
+    flash: "#b8bb26",
+    termBg: "#282828", termFg: "#ebdbb2",
+    cursorBg: "#fabd2f", cursorFg: "#282828",
+    ansi: ["#282828", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a", "#a89984", "#928374", "#fb4934", "#b8bb26", "#fabd2f", "#83a598", "#d3869b", "#8ec07c", "#ebdbb2"],
+  },
+  nord: {
+    isLight: false,
+    bg: "#2e3440",
+    panel: "#2e3440",
+    panelHeader: "#3b4252",
+    panelHi: "#434c5e",
+    panelActive: "#3b4252",
+    panelSep: "#242933",
+    border: "#4c566a",
+    fg: "#eceff4",
+    dim: "#d8dee9",
+    accent: "#88c0d0",
+    paneHdr: "#2e3440",
+    paneHdrActive: "#434c5e",
+    paneHdrFg: "#eceff4",
+    paneHdrDim: "#909cb2",
+    blockedBg: "#564a2e",
+    errorBg: "#52282e",
+    working: "#88c0d0",
+    blocked: "#ebcb8b",
+    error: "#bf616a",
+    done: "#a3be8c",
+    idle: "#818ea6",
+    selectionFg: "#eceff4",
+    selection: "#4c6a8a",
+    statusBg: "#242933",
+    statusFg: "#b4bed0",
+    statusHi: "#eceff4",
+    statusChip: "#434c5e",
+    flash: "#a3be8c",
+    termBg: "#2e3440", termFg: "#d8dee9",
+    cursorBg: "#88c0d0", cursorFg: "#2e3440",
+    ansi: ["#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0", "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#8fbcbb", "#eceff4"],
+  },
+  dracula: {
+    isLight: false,
+    bg: "#21222c",
+    panel: "#21222c",
+    panelHeader: "#282a36",
+    panelHi: "#44475a",
+    panelActive: "#343746",
+    panelSep: "#191a21",
+    border: "#44475a",
+    fg: "#f8f8f2",
+    dim: "#9aa2c2",
+    accent: "#bd93f9",
+    paneHdr: "#21222c",
+    paneHdrActive: "#44475a",
+    paneHdrFg: "#f8f8f2",
+    paneHdrDim: "#9aa2c2",
+    blockedBg: "#564420",
+    errorBg: "#562028",
+    working: "#8be9fd",
+    blocked: "#ffb86c",
+    error: "#ff5555",
+    done: "#50fa7b",
+    idle: "#6272a4",
+    selectionFg: "#f8f8f2",
+    selection: "#444778",
+    statusBg: "#191a21",
+    statusFg: "#9aa2c2",
+    statusHi: "#f8f8f2",
+    statusChip: "#44475a",
+    flash: "#50fa7b",
+    termBg: "#282a36", termFg: "#f8f8f2",
+    cursorBg: "#f8f8f2", cursorFg: "#282a36",
+    ansi: ["#21222c", "#ff5555", "#50fa7b", "#f1fa8c", "#bd93f9", "#ff79c6", "#8be9fd", "#f8f8f2", "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5", "#d6acff", "#ff92df", "#a4ffff", "#ffffff"],
+  },
+  crimson: {
+    isLight: false,
+    bg: "#191417",
+    panel: "#191417",
+    panelHeader: "#211a1e",
+    panelHi: "#341f26",
+    panelActive: "#2a1d22",
+    panelSep: "#131013",
+    border: "#453139",
+    fg: "#f5ecef",
+    dim: "#ae9aa2",
+    accent: "#c7313a",
+    paneHdr: "#1c1619",
+    paneHdrActive: "#341f26",
+    paneHdrFg: "#f5ecef",
+    paneHdrDim: "#ae9aa2",
+    blockedBg: "#3e2e16",
+    errorBg: "#4a1c24",
+    working: "#58c7ce",
+    blocked: "#f2b441",
+    error: "#ff6b7a",
+    done: "#63c991",
+    idle: "#7a666e",
+    selectionFg: "#faf5f5",
+    selection: "#78242d",
+    statusBg: "#100d10",
+    statusFg: "#ae9aa2",
+    statusHi: "#f5ecef",
+    statusChip: "#26181d",
+    flash: "#63c991",
+    termBg: "#120e10", termFg: "#f5ecef",
+    cursorBg: "#c7313a", cursorFg: "#faf5f5",
+    ansi: ["#1d161a", "#d94854", "#63c991", "#f2b441", "#7aa2f7", "#d6709a", "#58c7ce", "#d9cbd0", "#7a666e", "#ff6b7a", "#82e0ab", "#ffd166", "#9cbcff", "#f092b8", "#7ee0e6", "#faf5f5"],
+  },
+}
+
+let mode = 'dark'
+
+export function currentTheme() {
+  return mode
+}
+
+export function activePalette() {
+  return THEMES[mode] || THEMES.dark
+}
+
+export function systemPrefersDark() {
+  return matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+export function applyTheme(name) {
+  const canonical = THEME_ALIASES[name] || name
+  mode = THEMES[canonical] ? canonical : 'dark'
+  const t = THEMES[mode]
+  const s = document.documentElement.style
+  const vars = {
+    '--bg': t.bg, '--panel': t.panel, '--panel-header': t.panelHeader,
+    '--panel-hi': t.panelHi, '--panel-active': t.panelActive, '--panel-sep': t.panelSep,
+    '--border': t.border, '--fg': t.fg, '--dim': t.dim, '--accent': t.accent,
+    '--pane-hdr': t.paneHdr, '--pane-hdr-active': t.paneHdrActive, '--pane-hdr-fg': t.paneHdrFg,
+    '--pane-hdr-dim': t.paneHdrDim, '--blocked-bg': t.blockedBg, '--error-bg': t.errorBg,
+    '--working': t.working, '--blocked': t.blocked, '--error': t.error,
+    '--done': t.done, '--idle': t.idle,
+    '--selection-fg': t.selectionFg, '--selection': t.selection, '--flash': t.flash,
+    '--status-bg': t.statusBg, '--status-fg': t.statusFg, '--status-hi': t.statusHi,
+    '--status-chip': t.statusChip,
+    '--term-bg': t.termBg, '--term-fg': t.termFg,
+    '--cursor-bg': t.cursorBg, '--cursor-fg': t.cursorFg,
+  }
+  for (const k of Object.keys(vars)) s.setProperty(k, vars[k])
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.statusBg)
+  document.documentElement.dataset.theme = mode
+}
+"##
+
+/// Sidebar, status bar, attention triage overlay, clipboard toast (DOM module).
+pub const WEB_CHROME_JS: str = r##"// bmux web — shell chrome: sidebar, status bar, attention triage overlay, and
+// the clipboard toast. DOM module consumed by app.js; mirrors the bmux TUI
+// sidebar/badge/status-bar semantics from render.blood.
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+export function brailleSpinner(tick) {
+  return SPINNER[((tick % SPINNER.length) + SPINNER.length) % SPINNER.length]
+}
+
+// "45s" / "2m" / "1h"; "" under 1s (parity with render.blood).
+export function formatDurationCompact(ms) {
+  if (ms < 1000) return ''
+  const secs = Math.floor(ms / 1000)
+  if (secs < 60) return `${secs}s`
+  const mins = Math.floor(secs / 60)
+  if (mins < 60) return `${mins}m`
+  return `${Math.floor(mins / 60)}h`
+}
+
+export function paneDisplayName(p) {
+  return p.name || p.status?.title || p.status?.app || p.title || 'shell'
+}
+
+// ◆ perm / ✕ err / ⠋ 68% / ✓ done / · idle (+ " +N" subrecords, + elapsed).
+function compactBadge(status, tick) {
+  const s = status
+  switch (s.state) {
+    case 'Blocked': {
+      const tag = s.kind === 'permission' ? 'perm' : s.kind === 'question' ? 'ask' : s.kind === 'auth' ? 'auth' : s.kind || 'blk'
+      return `◆ ${tag}`
+    }
+    case 'Error': return '✕ err'
+    case 'Working': {
+      const sp = brailleSpinner(tick)
+      return s.progress != null ? `${sp} ${Math.min(s.progress, 100)}%` : `${sp} run`
+    }
+    case 'Done': return '✓ done'
+    default: return '· idle'
+  }
+}
+
+export function paneBadge(p, tick) {
+  if (!p.alive && p.status.state === 'Idle') {
+    return p.exit_code != null ? `exit ${p.exit_code}` : 'exited'
+  }
+  let out = compactBadge(p.status, tick)
+  if (p.status.record_count > 1) out += ` +${p.status.record_count - 1}`
+  if ((p.status.state === 'Working' || p.status.state === 'Blocked') && p.status_age_ms >= 1000) {
+    out += ` ${formatDurationCompact(p.status_age_ms)}`
+  }
+  return out
+}
+
+export function attentionCounts(session) {
+  let blocked = 0
+  let error = 0
+  let working = 0
+  for (const p of session.panes) {
+    if (p.status.state === 'Blocked') blocked++
+    else if (p.status.state === 'Error' && p.status.needs_attention) error++
+    else if (p.status.state === 'Working') working++
+  }
+  return { blocked, error, working }
+}
+
+// Pane ids needing attention, by tier: Blocked > unacked Error > unacked Done
+// (parity with render.blood collect_attention_items).
+export function collectAttentionItems(session) {
+  const tiers = [3, 2, 1]
+  const out = []
+  const seen = new Set()
+  for (const tier of tiers) {
+    for (const p of session.panes) {
+      if (seen.has(p.id)) continue
+      const t = p.status.state === 'Blocked' ? 3
+        : p.status.state === 'Error' && p.status.needs_attention ? 2
+        : p.status.state === 'Done' && p.status.needs_attention ? 1 : 0
+      if (t === tier) { out.push(p.id); seen.add(p.id) }
+    }
+  }
+  return out
+}
+
+function wsAttention(session, wsId) {
+  let blocked = false
+  let error = false
+  for (const p of session.panes) {
+    if (p.workspace_id !== wsId) continue
+    if (p.status.state === 'Blocked') blocked = true
+    else if (p.status.state === 'Error' && p.status.needs_attention) error = true
+  }
+  return { blocked, error }
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  if (text != null) e.textContent = text
+  return e
+}
+
+function trunc(s, max) {
+  const t = s || ''
+  return [...t].length > max ? [...t].slice(0, max - 1).join('') + '…' : t
+}
+
+// Row that acts as a button: keyboard-reachable, Enter/Space activate.
+export function actAsButton(row, onClick) {
+  row.tabIndex = 0
+  row.setAttribute('role', 'button')
+  row.addEventListener('click', onClick)
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    // Stop here: the window keydown handler would otherwise also forward
+    // this key to the active pane's PTY (Enter would run a shell command).
+    e.preventDefault()
+    e.stopPropagation()
+    onClick()
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+export class Sidebar {
+  constructor(el, { onWorkspace, onPane } = {}) {
+    this.el = el
+    this.onWorkspace = onWorkspace
+    this.onPane = onPane
+    this.collapsed = new Set() // ws ids collapsed locally
+    this.workingBadges = []    // [{ el, pane }] for smooth in-place spinner ticks
+    this.sig = ''
+  }
+
+  toggle() {
+    this.el.hidden = !this.el.hidden
+    return !this.el.hidden
+  }
+
+  get visible() {
+    return !this.el.hidden
+  }
+
+  render(session, tick) {
+    const sig = JSON.stringify([session, [...this.collapsed]])
+    if (sig === this.sig) {
+      this.tickSpinner(tick)
+      return
+    }
+    this.sig = sig
+    this.workingBadges = []
+    this.el.textContent = ''
+
+    session.workspaces.forEach((w, wi) => {
+      const isWsActive = session.active_ws === w.id
+      const isCollapsed = this.collapsed.has(w.id)
+      const att = wsAttention(session, w.id)
+      const row = el('div', 'sb-ws' + (isWsActive ? ' active' : ''))
+      row.dataset.ws = w.id
+      const chevron = el('span', 'sb-chevron', isCollapsed ? '▸' : '▾')
+      row.append(chevron)
+      row.append(el('span', 'sb-ws-index', `${wi + 1}`))
+      row.append(el('span', 'sb-ws-name', w.name))
+      if (!isWsActive && (att.blocked || att.error)) {
+        row.append(el('span', 'sb-dot ' + (att.blocked ? 'blocked' : 'error'), '◆'))
+      }
+      if (w.zoomed_pane != null) row.append(el('span', 'sb-zoom', 'Z'))
+      row.append(el('span', 'sb-count', `${w.pane_ids.length}p`))
+      // Clicking the active workspace toggles collapse; an inactive one is
+      // focused first (the chevron is a visual indicator only).
+      actAsButton(row, () => {
+        if (isWsActive) {
+          if (isCollapsed) this.collapsed.delete(w.id)
+          else this.collapsed.add(w.id)
+          this.sig = ''
+          this.render(session, tick)
+        } else if (this.onWorkspace) this.onWorkspace(w.id)
+      })
+      this.el.append(row)
+
+      if (isCollapsed) return
+      for (const p of session.panes) {
+        if (p.workspace_id !== w.id) continue
+        this.el.append(this.paneCard(p, session, tick))
+      }
+    })
+  }
+
+  paneCard(p, session, tick) {
+    const isActive = session.active_pane === p.id
+    const state = !p.alive ? 'exit' : (p.status.state || 'Idle').toLowerCase()
+    const card = el('div', `sb-pane ${state}` + (isActive ? ' active' : ''))
+    card.dataset.pane = p.id
+
+    const title = el('div', 'sb-pane-title')
+    const hasParent = p.parent_pane_id != null &&
+      session.panes.some((q) => q.id === p.parent_pane_id && q.workspace_id === p.workspace_id)
+    title.append(el('span', 'sb-pane-bar', '▎'))
+    title.append(el('span', 'sb-pane-id', (hasParent ? '└ ' : '') + `p${p.id}`))
+    if (session.workspaces.some((w) => w.zoomed_pane === p.id)) title.append(el('span', 'sb-zoom', 'Z'))
+    title.append(el('span', 'sb-pane-name', trunc(paneDisplayName(p), 18)))
+    const badge = el('span', 'sb-badge st-' + state, paneBadge(p, tick))
+    badge.title = p.status.msg || ''
+    if (p.alive && p.status.state === 'Working') {
+      this.workingBadges.push({ el: badge, pane: p })
+    }
+    title.append(badge)
+    card.append(title)
+
+    const st = p.status
+    const msgRow = el('div', 'sb-pane-msg')
+    if ((st.state === 'Working' || st.state === 'Blocked') && st.progress != null) {
+      const bar = el('span', 'sb-progress')
+      const width = 14
+      const filled = Math.max(st.progress > 0 ? 1 : 0, Math.round((width * st.progress) / 100))
+      bar.textContent = '━'.repeat(filled) + '─'.repeat(width - filled)
+      msgRow.append(bar)
+      msgRow.append(el('span', 'sb-pct', ` ${st.progress}%`))
+    } else if (st.msg) {
+      msgRow.append(el('span', 'sb-msg-text', trunc(st.msg, 24)))
+    }
+    if (msgRow.childNodes.length) card.append(msgRow)
+
+    actAsButton(card, () => this.onPane && this.onPane(p.id))
+    return card
+  }
+
+  tickSpinner(tick) {
+    for (const { el: badge, pane } of this.workingBadges) {
+      badge.textContent = paneBadge(pane, tick)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Status bar
+// ---------------------------------------------------------------------------
+
+export class StatusBar {
+  constructor(root) {
+    this.root = root
+    this.modePill = root.querySelector('#mode-pill')
+    this.sessionChip = root.querySelector('#status-session')
+    this.counts = root.querySelector('#status-counts')
+    this.flashEl = root.querySelector('#status-flash')
+    this.sig = ''
+  }
+
+  // Flash text is owned by the client's flash callback; `update` covers the
+  // session-derived segments only.
+  update(session, mode, tick = 0) {
+    const counts = session ? attentionCounts(session) : { blocked: 0, error: 0, working: 0 }
+    let countText = '✓ all clear'
+    if (counts.blocked) countText = `◆ ${counts.blocked} blocked`
+    else if (counts.error) countText = `✕ ${counts.error} error`
+    else if (counts.working) countText = `${brailleSpinner(tick)} ${counts.working} working`
+    const sig = `${mode}|${session ? session.session_name : ''}|${countText}`
+    if (sig === this.sig) return
+    this.sig = sig
+    this.modePill.textContent = mode
+    this.modePill.dataset.mode = mode
+    if (session) this.sessionChip.textContent = `bmux:${session.session_name}`
+    this.counts.textContent = countText
+    this.counts.className = 'sb-counts' + (counts.blocked ? ' blocked' : counts.error ? ' error' : counts.working ? ' working' : '')
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attention triage overlay (Ctrl+b A)
+// ---------------------------------------------------------------------------
+
+export class TriageOverlay {
+  constructor(root, { onFocus, onAck } = {}) {
+    this.root = root
+    this.onFocus = onFocus
+    this.onAck = onAck
+    this.open = false
+    this.idx = 0
+    this.items = []
+    this.session = null
+    this.tick = 0
+    root.addEventListener('click', (e) => {
+      if (e.target === root) this.close()
+    })
+  }
+
+  show(session, tick) {
+    this.session = session
+    this.tick = tick
+    this.items = collectAttentionItems(session)
+    this.idx = 0
+    this.open = true
+    this.render()
+    this.root.hidden = false
+  }
+
+  close() {
+    this.open = false
+    this.root.hidden = true
+  }
+
+  move(delta) {
+    if (!this.items.length) return
+    this.idx = (this.idx + delta + this.items.length) % this.items.length
+    this.render()
+  }
+
+  selected() {
+    return this.items[this.idx] ?? null
+  }
+
+  select() {
+    const id = this.selected()
+    if (id == null) return
+    this.close()
+    this.onFocus && this.onFocus(id)
+    this.onAck && this.onAck(id)
+  }
+
+  handleKey(e) {
+    if (!this.open) return false
+    switch (e.key) {
+      case 'j': case 'ArrowDown': case 'Tab':
+        this.move(1); return true
+      case 'k': case 'ArrowUp':
+        this.move(-1); return true
+      case 'Enter':
+        this.select(); return true
+      case 'a':
+        if (this.selected() != null) this.onAck && this.onAck(this.selected())
+        this.render(); return true
+      case 'Escape': case 'q':
+        this.close(); return true
+      default:
+        return true // overlay consumes everything while open
+    }
+  }
+
+  render() {
+    this.root.textContent = ''
+    const card = el('div', 'triage-card')
+    const head = el('div', 'triage-head')
+    head.append(el('span', 'triage-title', '◆ Attention'))
+    head.append(el('span', 'triage-hint', 'j/k move · Enter focus+ack · a ack · q close'))
+    card.append(head)
+
+    if (!this.items.length) {
+      card.append(el('div', 'triage-empty', 'All clear — no panes need attention.'))
+    }
+    this.items.forEach((paneId, i) => {
+      const p = this.session.panes.find((x) => x.id === paneId)
+      if (!p) return
+      const row = el('div', 'triage-row' + (i === this.idx ? ' selected' : ''))
+      row.append(el('span', 'sb-badge st-' + (!p.alive ? 'exit' : p.status.state.toLowerCase()), paneBadge(p, this.tick)))
+      row.append(el('span', 'triage-name', `p${p.id} ${trunc(paneDisplayName(p), 26)}`))
+      if (p.status.msg) row.append(el('span', 'triage-msg', trunc(p.status.msg, 30)))
+      row.addEventListener('click', () => { this.idx = i; this.select() })
+      card.append(row)
+    })
+    this.root.append(card)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard toast (fallback when an unfocused tab denies clipboard write)
+// ---------------------------------------------------------------------------
+
+export class Toast {
+  constructor(root) {
+    this.root = root
+    this.timer = 0
+    this.pending = null
+    root.addEventListener('click', async () => {
+      const text = this.pending
+      try {
+        await navigator.clipboard.writeText(text)
+        this.show('copied ✓')
+      } catch {
+        this.show('copy failed — select and Ctrl+Shift+C')
+      }
+    })
+  }
+
+  // Writes to the clipboard; returns true on success, else arms the toast.
+  async deliver(text) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      this.pending = text
+      this.show(`copy blocked — click here to copy ${text.length} chars`)
+      return false
+    }
+  }
+
+  show(text) {
+    this.root.textContent = text
+    this.root.hidden = false
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.root.hidden = true }, 2500)
+  }
+}
+"##
+
+/// Browser keyboard mapping + Ctrl+b prefix KeyRouter (pure, node-testable).
+pub const WEB_KEYMAP_JS: str = r##"// bmux web — browser keyboard mapping + KeyRouter (P1.4). Port of the TUI
+// keymap.blood router semantics to the browser: standalone-modifier filtering,
+// Ctrl+b prefix chords (double-tap literal, unknown chord consumed silently),
+// direct Alt chords, and browser-only shortcuts (paste, fullscreen Keyboard
+// Lock, font zoom). Pure module: no DOM access, so `node --test` can drive it.
+
+export const MOD = Object.freeze({
+  SHIFT: 1, ALT: 2, CTRL: 4, SUPER: 8, HYPER: 16, META: 32, CAPS_LOCK: 64, NUM_LOCK: 128,
+})
+
+// Functional key codes (Kitty/UI private-use), per the wire spec.
+export const KEY = Object.freeze({
+  TAB: 9, ENTER: 13, ESCAPE: 27, BACKSPACE: 127,
+  INSERT: 57348, DELETE: 57349, LEFT: 57350, RIGHT: 57351, UP: 57352, DOWN: 57353,
+  PAGE_UP: 57354, PAGE_DOWN: 57355, HOME: 57356, END: 57357, MENU: 57363, F1: 57364,
+})
+
+export const KIND = Object.freeze({ PRESS: 1, REPEAT: 2, RELEASE: 3 })
+
+const FUNCTIONAL_BY_KEY = {
+  Enter: KEY.ENTER, Tab: KEY.TAB, Backspace: KEY.BACKSPACE, Escape: KEY.ESCAPE,
+  Insert: KEY.INSERT, Delete: KEY.DELETE,
+  ArrowLeft: KEY.LEFT, ArrowRight: KEY.RIGHT, ArrowUp: KEY.UP, ArrowDown: KEY.DOWN,
+  PageUp: KEY.PAGE_UP, PageDown: KEY.PAGE_DOWN, Home: KEY.HOME, End: KEY.END, Menu: KEY.MENU,
+}
+
+// Standalone modifier / lock keys never route and never cancel prefix mode.
+export const STANDALONE_KEYS = new Set([
+  'Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock',
+  'ScrollLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock',
+])
+
+// Unshifted US-QWERTY base scalars by `e.code` (0 = unused).
+const US_KEY_BY_CODE = {
+  KeyA: 97, KeyB: 98, KeyC: 99, KeyD: 100, KeyE: 101, KeyF: 102, KeyG: 103,
+  KeyH: 104, KeyI: 105, KeyJ: 106, KeyK: 107, KeyL: 108, KeyM: 109, KeyN: 110,
+  KeyO: 111, KeyP: 112, KeyQ: 113, KeyR: 114, KeyS: 115, KeyT: 116, KeyU: 117,
+  KeyV: 118, KeyW: 119, KeyX: 120, KeyY: 121, KeyZ: 122,
+  Digit0: 48, Digit1: 49, Digit2: 50, Digit3: 51, Digit4: 52,
+  Digit5: 53, Digit6: 54, Digit7: 55, Digit8: 56, Digit9: 57,
+  Minus: 45, Equal: 61, BracketLeft: 91, BracketRight: 93, Backslash: 92,
+  Semicolon: 59, Quote: 39, Backquote: 96, Comma: 44, Period: 46, Slash: 47,
+  Space: 32, IntlBackslash: 92, IntlRo: 47,
+}
+
+export function usKeyForCode(code) {
+  return US_KEY_BY_CODE[code] ?? 0
+}
+
+function functionalKeyCode(keyText) {
+  const direct = FUNCTIONAL_BY_KEY[keyText]
+  if (direct != null) return direct
+  const f = /^F(\d{1,2})$/.exec(keyText)
+  if (f) {
+    const n = Number(f[1])
+    if (n >= 1 && n <= 35) return KEY.F1 + n - 1
+  }
+  return 0
+}
+
+// Printable Unicode scalar for `e.key` (excludes surrogates + PUA), else 0.
+export function printableScalar(keyText) {
+  const chars = [...keyText]
+  if (chars.length !== 1) return 0
+  const c = chars[0].codePointAt(0)
+  if (c < 0x20 || c === 0x7f) return 0
+  if (c >= 0xe000 && c <= 0xf8ff) return 0
+  return c
+}
+
+function eventMods(e) {
+  let mods = 0
+  if (e.shiftKey) mods |= MOD.SHIFT
+  if (e.altKey) mods |= MOD.ALT
+  if (e.ctrlKey) mods |= MOD.CTRL
+  if (e.metaKey) mods |= MOD.META
+  if (e.getModifierState) {
+    if (e.getModifierState('Hyper')) mods |= MOD.HYPER
+    if (e.getModifierState('Super')) mods |= MOD.SUPER
+    if (e.getModifierState('CapsLock')) mods |= MOD.CAPS_LOCK
+    if (e.getModifierState('NumLock')) mods |= MOD.NUM_LOCK
+  }
+  return mods
+}
+
+// Encodes a browser keydown/keyup into the wire-spec Key event fields.
+export function encodeKey(e, kind) {
+  let mods0 = eventMods(e)
+  const printable = printableScalar(e.key)
+  const functional = functionalKeyCode(e.key)
+  const usKey = usKeyForCode(e.code)
+  let code = printable || functional
+  let key = 0
+  if (printable) {
+    // `key` is the unshifted scalar: exact when Shift is up; with Shift, fall
+    // back to the US base layout (letters unshift via code, symbols too).
+    key = !(mods0 & MOD.SHIFT) ? printable : (usKey || printable)
+    // AltGr produces printable characters with ctrl+alt set — strip both so it
+    // reaches the shell as a normal character (international keyboards).
+    if (e.getModifierState && e.getModifierState('AltGraph') && printable >= 0x20) {
+      mods0 &= ~(MOD.CTRL | MOD.ALT)
+    }
+  }
+  if (code === 0) return null
+  return { code, mods: mods0, kind, key, us_key: usKey }
+}
+
+// ---------------------------------------------------------------------------
+// KeyRouter
+// ---------------------------------------------------------------------------
+
+function isPrefixKey(prefixChar, e, mods) {
+  if (mods & MOD.ALT) return false
+  if (!(mods & MOD.CTRL)) return false
+  const c = printableScalar(e.key)
+  const lower = prefixChar.toLowerCase().codePointAt(0)
+  const upper = prefixChar.toUpperCase().codePointAt(0)
+  const ctrlCode = lower - 96
+  return c === lower || c === upper || e.code === `Key${prefixChar.toUpperCase()}` || c === ctrlCode
+}
+
+// `handlers`:
+//   sendKey(ev)      — forward an encoded Key event to the active pane
+//   sendRaw(text)    — SendInput bytes (prefix literal, escape hatch)
+//   action(name, arg) — named shell command (splitH, detach, focusDir, ...)
+// `opts`: { prefixKey = 'b' }
+export class KeyRouter {
+  constructor(handlers, opts = {}) {
+    this.handlers = handlers
+    this.prefixKey = opts.prefixKey || 'b'
+    this.prefixActive = false
+  }
+
+  // Returns 'consumed' | 'forwarded' | 'ignored'. The caller preventDefaults
+  // everything except 'ignored'.
+  keydown(e) {
+    const mods = eventMods(e)
+    if (STANDALONE_KEYS.has(e.key)) return 'ignored'
+
+    // Browser-only shortcuts.
+    if (mods & MOD.CTRL && mods & MOD.SHIFT && !(mods & MOD.ALT)) {
+      const k = e.key.toUpperCase()
+      if (k === 'V' || e.code === 'KeyV') return this.act('pasteFromClipboard')
+      if (k === 'C' || e.code === 'KeyC') return this.act('copySelection')
+      if (k === 'F' || e.code === 'KeyF') return this.act('toggleFullscreen')
+      if (k === 'W' || e.code === 'KeyW') {
+        // Windowed browsers may still swallow this; Ctrl+b w always works.
+        this.handlers.sendRaw('\x17')
+        return 'consumed'
+      }
+    }
+    if ((mods & MOD.CTRL) && !(mods & (MOD.ALT | MOD.SHIFT))) {
+      const c = printableScalar(e.key)
+      if (c === '+'.codePointAt(0) || c === '='.codePointAt(0)) {
+        this.handlers.action('fontZoom', 1)
+        return 'consumed'
+      }
+      if (c === '-'.codePointAt(0)) {
+        this.handlers.action('fontZoom', -1)
+        return 'consumed'
+      }
+      if (c === '0'.codePointAt(0)) {
+        this.handlers.action('fontZoom', 0)
+        return 'consumed'
+      }
+    }
+    if (e.key === 'F11' && !(mods & (MOD.CTRL | MOD.ALT | MOD.META))) {
+      this.handlers.action('toggleFullscreen')
+      return 'consumed'
+    }
+
+    // Ctrl+b prefix mode.
+    if (isPrefixKey(this.prefixKey, e, mods)) {
+      if (this.prefixActive) {
+        this.prefixActive = false
+        this.handlers.sendRaw(String.fromCharCode(this.prefixKey.toLowerCase().charCodeAt(0) - 96))
+        return 'consumed'
+      }
+      this.prefixActive = true
+      return 'consumed'
+    }
+
+    // Prefix chords (unknown chords are consumed silently, matching the TUI).
+    if (this.prefixActive) {
+      this.prefixActive = false
+      const shift = (mods & MOD.SHIFT) !== 0
+      const plain = shift && printableScalar(e.key) !== 0
+        ? String.fromCodePoint(printableScalar(e.key))
+        : e.key
+      switch (plain) {
+        case '%': case '|': return this.act('splitH')
+        case '"': case '-': return this.act('splitV')
+        case 'd': case 'D': return this.act('detach')
+        case 'x': return this.act('closePane')
+        case 'z': return this.act('toggleZoom')
+        case 'b': return this.act('toggleSidebar')
+        case 'a': return this.act('nextAttention')
+        case 'A': return this.act('triage')
+        case 'c': return this.act('createWorkspace')
+        case 'n': return this.act('nextWorkspace')
+        case 'p': return this.act('prevWorkspace')
+        case ',': return this.act('deferred', 'workspace rename (P2.1)')
+        case 'r': return this.act('resetTheme')
+        case 'T': return this.act('cycleTheme')
+        case '[': return this.act('deferred', 'copy mode (P2.2)')
+        case 'w': this.handlers.sendRaw('\x17'); return 'consumed'
+        case '1': case '2': case '3': case '4': case '5':
+        case '6': case '7': case '8': case '9':
+          return this.act('focusWsIndex', Number(plain) - 1)
+        case 'ArrowLeft': return this.act('focusDir', 'left')
+        case 'ArrowRight': return this.act('focusDir', 'right')
+        case 'ArrowUp': return this.act('focusDir', 'up')
+        case 'ArrowDown': return this.act('focusDir', 'down')
+        case 'H': return this.act('resize', ['h', -50])
+        case 'L': return this.act('resize', ['h', 50])
+        case 'K': return this.act('resize', ['v', -50])
+        case 'J': return this.act('resize', ['v', 50])
+        default: return 'consumed'
+      }
+    }
+
+    // Direct Alt chords (no Ctrl), matching keymap.blood.
+    if ((mods & MOD.ALT) && !(mods & MOD.CTRL) && !(mods & MOD.META)) {
+      const c = printableScalar(e.key)
+      const lower = String.fromCodePoint(c).toLowerCase()
+      if (lower === 'n') return this.act('nextAttention')
+      if (lower === 'b') return this.act('toggleSidebar')
+      if (lower === 'h') return this.act('focusDir', 'left')
+      if (lower === 'j') return this.act('focusDir', 'down')
+      if (lower === 'k') return this.act('focusDir', 'up')
+      if (lower === 'l') return this.act('focusDir', 'right')
+      if (c >= '1'.codePointAt(0) && c <= '9'.codePointAt(0)) {
+        return this.act('focusWsIndex', c - '1'.codePointAt(0))
+      }
+    }
+
+    // Everything else forwards to the active pane.
+    const kind = e.repeat ? KIND.REPEAT : KIND.PRESS
+    const encoded = encodeKey(e, kind)
+    if (encoded) {
+      this.handlers.sendKey(encoded)
+      return 'forwarded'
+    }
+    return 'ignored'
+  }
+
+  // Release events: forwarded directly (never through prefix state), same as
+  // the TUI router; callers gate on the active pane's kitty_event_types.
+  keyup(e) {
+    if (STANDALONE_KEYS.has(e.key)) return 'ignored'
+    if (this.prefixActive) return 'ignored'
+    const encoded = encodeKey(e, KIND.RELEASE)
+    if (encoded) {
+      this.handlers.sendKey(encoded)
+      return 'forwarded'
+    }
+    return 'ignored'
+  }
+
+  act(name, arg) {
+    this.handlers.action(name, arg)
+    return 'consumed'
+  }
+}
+
+// Normalizes browser WheelEvent deltas into signed terminal scroll steps
+// (deltaY < 0 -> positive = UP, matching OS scroll settings and vt.ScrollTarget.Delta).
+export function accumulateWheel(acc = 0, deltaY, deltaMode, cellHCss, rows, linesPerStep = 1) {
+  if (!deltaY) return { steps: 0, acc }
+  const lines = deltaMode === 1 ? -deltaY : deltaMode === 2 ? -deltaY * rows : -deltaY / cellHCss
+  let delta = lines / linesPerStep
+  if (deltaMode === 1 && Math.abs(delta) < 1) delta = Math.sign(delta)
+  const next = (acc && Math.sign(acc) !== Math.sign(delta)) ? delta : acc + delta
+  const steps = Math.trunc(next)
+  return { steps, acc: next - steps }
+}
+"##
+
+/// WireRow canvas renderer: SGR attrs, colors, DECSCUSR cursor, crisp glyphs, selection + link overlays.
+pub const WEB_RENDERER_JS: str = r##"// bmux web — WireRow canvas renderer (P1.3). All drawing happens in device
+// pixels: the caller sizes the canvas backing store to round(css * dpr) and
+// measures monospace cells snapped to integer device pixels, so there are no
+// subpixel seams between cells at any zoom level.
+//
+// Row paint order per the wire spec: clear the row to term_bg, fill every
+// WireBgSpan quad across [start_col, end_col), then draw every WireRun
+// (run.bg cell span, then shaped text with SGR decorations), then the
+// DECSCUSR cursor. Changed rows only (row-signature diffing per canvas).
+
+export const FONT_STACK = "'Cascadia Mono', 'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace"
+export const LINE_HEIGHT = 1.25
+
+const CUBE = [0, 95, 135, 175, 215, 255]
+
+// Precomputed [r, g, b] in 0..1 for xterm-256 cube (16..231) and grayscale (232..255).
+const XTERM256_RGB = (() => {
+  const lut = new Array(256)
+  for (let n = 16; n < 232; n++) {
+    const i = n - 16
+    lut[n] = [CUBE[(i / 36) | 0] / 255, CUBE[((i / 6) | 0) % 6] / 255, CUBE[i % 6] / 255]
+  }
+  for (let n = 232; n < 256; n++) {
+    const v = (8 + (n - 232) * 10) / 255
+    lut[n] = [v, v, v]
+  }
+  return lut
+})()
+
+export const ATTR = Object.freeze({
+  BOLD: 1, DIM: 2, ITALIC: 4, UNDERLINE: 8, BLINK: 16, REVERSE: 32,
+  HIDDEN: 64, STRIKE: 128, UNDERCURL: 256, OVERLINE: 512,
+})
+
+const DIM_ALPHA = 0.6
+
+// Parses "#RRGGBB", "#RGB", or "rgb(r,g,b)" into [r, g, b] in 0..1.
+export function parseCssRgb(str) {
+  if (typeof str !== 'string') return [0, 0, 0]
+  const s = str.trim()
+  if (s[0] === '#') {
+    if (s.length === 7) {
+      const n = parseInt(s.slice(1), 16)
+      if (!Number.isNaN(n)) return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+    } else if (s.length === 4) {
+      const r = parseInt(s[1], 16)
+      const g = parseInt(s[2], 16)
+      const b = parseInt(s[3], 16)
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return [(r * 17) / 255, (g * 17) / 255, (b * 17) / 255]
+      }
+    }
+  } else if (s.startsWith('rgb')) {
+    const m = /rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/i.exec(s)
+    if (m) return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255]
+  }
+  return [0, 0, 0]
+}
+
+const PALETTE_RGB_CACHE = new WeakMap()
+
+// Lazily caches parsed [r, g, b] arrays by palette identity so hot render loops never parse strings or mutate frozen objects.
+export function paletteRgb(pal) {
+  let rgb = PALETTE_RGB_CACHE.get(pal)
+  if (rgb) return rgb
+  const ansi = new Array(16)
+  for (let i = 0; i < 16; i++) ansi[i] = parseCssRgb(pal.ansi?.[i])
+  rgb = {
+    termFg: parseCssRgb(pal.termFg),
+    termBg: parseCssRgb(pal.termBg),
+    cursorBg: parseCssRgb(pal.cursorBg),
+    cursorFg: parseCssRgb(pal.cursorFg),
+    selection: parseCssRgb(pal.selection),
+    selectionFg: parseCssRgb(pal.selectionFg),
+    ansi,
+  }
+  PALETTE_RGB_CACHE.set(pal, rgb)
+  return rgb
+}
+
+// Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}) to [r, g, b] in 0..1.
+export function colorRgb(wire, pal, isFg) {
+  const rgb = paletteRgb(pal)
+  if (wire == null || wire === 'Default') return isFg ? rgb.termFg : rgb.termBg
+  if (wire.Indexed) {
+    const n = wire.Indexed['0']
+    if (n < 16) return rgb.ansi[n]
+    if (n < 256) return XTERM256_RGB[n]
+    return isFg ? rgb.termFg : rgb.termBg
+  }
+  if (wire.Rgb) return [wire.Rgb.r / 255, wire.Rgb.g / 255, wire.Rgb.b / 255]
+  return isFg ? rgb.termFg : rgb.termBg
+}
+
+// Resolves one WireColor ("Default" | {"Indexed":{"0":n}} | {"Rgb":{r,g,b}}).
+export function colorOf(wire, pal, isFg) {
+  if (wire == null || wire === 'Default') return isFg ? pal.termFg : pal.termBg
+  if (wire.Indexed) {
+    const n = wire.Indexed['0']
+    if (n < 16) return pal.ansi[n]
+    if (n < 232) {
+      const i = n - 16
+      return `rgb(${CUBE[(i / 36) | 0]},${CUBE[((i / 6) | 0) % 6]},${CUBE[i % 6]})`
+    }
+    const v = 8 + (n - 232) * 10
+    return `rgb(${v},${v},${v})`
+  }
+  if (wire.Rgb) return `rgb(${wire.Rgb.r},${wire.Rgb.g},${wire.Rgb.b})`
+  return isFg ? pal.termFg : pal.termBg
+}
+
+// Snaps monospace cell metrics to integer device pixels.
+export function measureCellMetrics(fontSizeCss, dpr) {
+  const probe = document.createElement('canvas')
+  const ctx = probe.getContext('2d')
+  const fontPx = fontSizeCss * dpr
+  ctx.font = `400 ${fontPx}px ${FONT_STACK}`
+  // Average over a run of glyphs for sub-cell-width precision, then ceil-snap.
+  const m = ctx.measureText('MMMMMMMMMM')
+  const cellW = Math.max(1, Math.ceil(m.width / 10))
+  const cellH = Math.max(1, Math.ceil(fontSizeCss * LINE_HEIGHT * dpr))
+  return { cellW, cellH, fontPx }
+}
+
+// ---------------------------------------------------------------------------
+// Crisp geometric glyphs (box drawing, block elements, braille). Returns true
+// when the code point was handled; unknown glyphs fall back to the font.
+// ---------------------------------------------------------------------------
+
+// Box drawing: arms mask (U|D|L|R) with per-axis weights; shape 0 = square,
+// 1 = rounded corner arc, 2 = double (two offset bands).
+const U = 1, D = 2, L = 4, R = 8
+const BOX = new Map([
+  [0x2500, { a: L | R, h: 1 }], [0x2501, { a: L | R, h: 2 }],
+  [0x2502, { a: U | D, v: 1 }], [0x2503, { a: U | D, v: 2 }],
+  [0x250c, { a: R | D, h: 1, v: 1 }], [0x2510, { a: L | D, h: 1, v: 1 }],
+  [0x2514, { a: R | U, h: 1, v: 1 }], [0x2518, { a: L | U, h: 1, v: 1 }],
+  [0x250f, { a: R | D, h: 2, v: 2 }], [0x2513, { a: L | D, h: 2, v: 2 }],
+  [0x2517, { a: R | U, h: 2, v: 2 }], [0x251b, { a: L | U, h: 2, v: 2 }],
+  [0x251c, { a: U | D | R, h: 1, v: 1 }], [0x2524, { a: U | D | L, h: 1, v: 1 }],
+  [0x252c, { a: L | R | D, h: 1, v: 1 }], [0x2534, { a: L | R | U, h: 1, v: 1 }],
+  [0x253c, { a: U | D | L | R, h: 1, v: 1 }],
+  [0x2523, { a: U | D | R, h: 2, v: 2 }], [0x252b, { a: U | D | L, h: 2, v: 2 }],
+  [0x2533, { a: L | R | D, h: 2, v: 2 }], [0x253b, { a: L | R | U, h: 2, v: 2 }],
+  [0x254b, { a: U | D | L | R, h: 2, v: 2 }],
+  // Half lines and heavy halves.
+  [0x2574, { a: L, h: 1 }], [0x2575, { a: U, v: 1 }], [0x2576, { a: R, h: 1 }], [0x2577, { a: D, v: 1 }],
+  [0x2578, { a: L, h: 2 }], [0x2579, { a: U, v: 2 }], [0x257a, { a: R, h: 2 }], [0x257b, { a: D, v: 2 }],
+  // Dashed variants rendered as their solid base (dash phase is not
+  // discernible at terminal cell sizes).
+  [0x2504, { a: L | R, h: 1 }], [0x2505, { a: L | R, h: 2 }],
+  [0x2506, { a: U | D, v: 1 }], [0x2507, { a: U | D, v: 2 }],
+  [0x2508, { a: L | R, h: 1 }], [0x2509, { a: L | R, h: 2 }],
+  [0x254c, { a: L | R, h: 1 }], [0x254d, { a: L | R, h: 2 }],
+  [0x254e, { a: U | D, v: 1 }], [0x254f, { a: U | D, v: 2 }],
+  // Double lines: two offset bands per arm.
+  [0x2550, { a: L | R, h: 1, s: 2 }], [0x2551, { a: U | D, v: 1, s: 2 }],
+  [0x2554, { a: R | D, h: 1, v: 1, s: 2 }], [0x2557, { a: L | D, h: 1, v: 1, s: 2 }],
+  [0x255a, { a: R | U, h: 1, v: 1, s: 2 }], [0x255d, { a: L | U, h: 1, v: 1, s: 2 }],
+  [0x2560, { a: U | D | R, h: 1, v: 1, s: 2 }], [0x2563, { a: U | D | L, h: 1, v: 1, s: 2 }],
+  [0x2566, { a: L | R | D, h: 1, v: 1, s: 2 }], [0x2569, { a: L | R | U, h: 1, v: 1, s: 2 }],
+  [0x256c, { a: U | D | L | R, h: 1, v: 1, s: 2 }],
+  // Rounded corners.
+  [0x256d, { a: R | D, s: 1 }], [0x256e, { a: L | D, s: 1 }],
+  [0x256f, { a: L | U, s: 1 }], [0x2570, { a: R | U, s: 1 }],
+])
+
+const DIAG = new Map([
+  [0x2571, 'ne'], [0x2572, 'nw'], [0x2573, 'x'],
+])
+
+function drawBoxArms(ctx, entry, x, y, cw, ch) {
+  const unit = Math.min(cw, ch)
+  const t1 = Math.max(1, Math.round(unit / 8))
+  const strokeSeg = (x0, y0, x1, y1, weight) => {
+    const t = weight === 2 ? t1 * 2 : t1
+    if (Math.abs(y0 - y1) < 0.01) ctx.fillRect(x + x0 * cw, y + y0 * ch - t / 2, (x1 - x0) * cw, t)
+    else ctx.fillRect(x + x0 * cw - t / 2, y + y0 * ch, t, (y1 - y0) * ch)
+  }
+  const a = entry.a
+  if (entry.s === 1) {
+    // Rounded corner: quarter arc joining the two arms seamlessly at cell edges.
+    const midX = x + cw / 2
+    const midY = y + ch / 2
+    const hx = (a & R) ? x + cw : x
+    const vy = (a & D) ? y + ch : y
+    ctx.beginPath()
+    ctx.lineWidth = t1
+    ctx.strokeStyle = ctx.fillStyle
+    ctx.moveTo(hx, midY)
+    ctx.arcTo(midX, midY, midX, vy, unit / 2)
+    ctx.lineTo(midX, vy)
+    ctx.stroke()
+    return
+  }
+  const off = 0.16
+  const armSegs = []
+  if (a & U) armSegs.push([0.5, 0, 0.5, 0.5, entry.v || 1])
+  if (a & D) armSegs.push([0.5, 0.5, 0.5, 1, entry.v || 1])
+  if (a & L) armSegs.push([0, 0.5, 0.5, 0.5, entry.h || 1])
+  if (a & R) armSegs.push([0.5, 0.5, 1, 0.5, entry.h || 1])
+  for (const [x0, y0, x1, y1, w] of armSegs) {
+    if (entry.s === 2) {
+      // Double: offset each arm perpendicular to its axis.
+      if (y0 === y1) { strokeSeg(x0, y0 - off, x1, y1 - off, w); strokeSeg(x0, y0 + off, x1, y1 + off, w) }
+      else { strokeSeg(x0 - off, y0, x1 - off, y1, w); strokeSeg(x0 + off, y0, x1 + off, y1, w) }
+    } else {
+      strokeSeg(x0, y0, x1, y1, w)
+    }
+  }
+  if (entry.s === 2 && (a === (R | D) || a === (L | D) || a === (R | U) || a === (L | U))) {
+    // Corner connector: join the offset bands with a small elbow.
+    const sx = (a & L) ? off : 1 - off
+    const sy = (a & U) ? off : 1 - off
+    strokeSeg(sx, sy, (a & L) ? off + 1 - off : sx, sy, 1)
+    strokeSeg(sx, sy, sx, (a & U) ? 1 : 1 - off, 1)
+  }
+}
+
+function drawDiagGlyph(ctx, kind, x, y, cw, ch) {
+  const t = Math.max(1, Math.round(Math.min(cw, ch) / 8))
+  ctx.beginPath()
+  ctx.lineWidth = kind === 'x' ? t : t * 2
+  ctx.strokeStyle = ctx.fillStyle
+  if (kind === 'ne') { ctx.moveTo(x, y + ch); ctx.lineTo(x + cw, y) }
+  else if (kind === 'nw') { ctx.moveTo(x, y); ctx.lineTo(x + cw, y + ch) }
+  else {
+    ctx.moveTo(x, y + ch); ctx.lineTo(x + cw, y)
+    ctx.moveTo(x, y); ctx.lineTo(x + cw, y + ch)
+  }
+  ctx.stroke()
+  ctx.lineWidth = 0
+}
+
+const BRAILLE_DOTS = [
+  [0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3],
+]
+
+export function hasCustomGlyph(code) {
+  return (code >= 0x2800 && code <= 0x28ff) ||
+    (code >= 0x2580 && code <= 0x259f) ||
+    DIAG.has(code) ||
+    BOX.has(code)
+}
+
+export function drawGlyph(ctx, code, x, y, cw, ch, color) {
+  // Braille (U+2800..U+28FF): dot bitfield, drawn as crisp round dots.
+  if (code >= 0x2800 && code <= 0x28ff) {
+    const bits = code - 0x2800
+    if (bits === 0) return true
+    ctx.fillStyle = color
+    const dw = cw / 2
+    const dh = ch / 4
+    const r = Math.max(1, Math.min(dw, dh) * 0.38)
+    for (let i = 0; i < 8; i++) {
+      if (!(bits & (1 << i))) continue
+      const [col, row] = BRAILLE_DOTS[i]
+      ctx.beginPath()
+      ctx.arc(x + dw * (col + 0.5), y + dh * (row + 0.5), r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    return true
+  }
+
+  // Block elements (U+2580..U+259F). Snap splits to integer device pixels so
+  // adjacent half-blocks/quadrants tile seamlessly with zero subpixel seams.
+  if (code >= 0x2580 && code <= 0x259f) {
+    ctx.fillStyle = color
+    const topH = Math.floor(ch / 2)
+    const botH = ch - topH
+    const leftW = Math.round(cw / 2)
+    const rightW = cw - leftW
+    if (code === 0x2580) { ctx.fillRect(x, y, cw, topH); return true }
+    if (code <= 0x2588) {
+      const h = Math.max(1, Math.round(ch * (code - 0x2580) / 8))
+      ctx.fillRect(x, y + ch - h, cw, h)
+      return true
+    }
+    if (code <= 0x258f) {
+      ctx.fillRect(x, y, Math.max(1, Math.round(cw * (0x2590 - code) / 8)), ch)
+      return true
+    }
+    if (code === 0x2590) { ctx.fillRect(x + leftW, y, rightW, ch); return true }
+    if (code === 0x2591 || code === 0x2592 || code === 0x2593) {
+      const prev = ctx.globalAlpha
+      ctx.globalAlpha = prev * (code === 0x2591 ? 0.25 : code === 0x2592 ? 0.5 : 0.75)
+      ctx.fillRect(x, y, cw, ch)
+      ctx.globalAlpha = prev
+      return true
+    }
+    if (code === 0x2594) { ctx.fillRect(x, y, cw, Math.max(1, Math.round(ch / 8))); return true }
+    if (code === 0x2595) {
+      const w = Math.max(1, Math.round(cw / 8))
+      ctx.fillRect(x + cw - w, y, w, ch)
+      return true
+    }
+    const q = quadrantMask(code)
+    if (q & 1) ctx.fillRect(x, y, leftW, topH)
+    if (q & 2) ctx.fillRect(x + leftW, y, rightW, topH)
+    if (q & 4) ctx.fillRect(x, y + topH, leftW, botH)
+    if (q & 8) ctx.fillRect(x + leftW, y + topH, rightW, botH)
+    return q !== 0
+  }
+
+  // Diagonals (╱ ╲ ╳).
+  const diag = DIAG.get(code)
+  if (diag) {
+    ctx.fillStyle = color
+    drawDiagGlyph(ctx, diag, x, y, cw, ch)
+    return true
+  }
+
+  // Box drawing.
+  const box = BOX.get(code)
+  if (box) {
+    ctx.fillStyle = color
+    drawBoxArms(ctx, box, x, y, cw, ch)
+    return true
+  }
+  return false
+}
+
+function quadrantMask(code) {
+  switch (code) {
+    case 0x2596: return 4 // ▖ LL
+    case 0x2597: return 8 // ▗ LR
+    case 0x2598: return 1 // ▘ UL
+    case 0x2599: return 1 | 4 | 8 // ▙ UL+LL+LR
+    case 0x259a: return 1 | 8 // ▚ UL+LR
+    case 0x259b: return 1 | 2 | 4 // ▛
+    case 0x259c: return 1 | 2 | 8 // ▜ UL+UR+LR
+    case 0x259d: return 2 // ▝ UR
+    case 0x259e: return 2 | 4 // ▞ UR+LL
+    case 0x259f: return 2 | 4 | 8 // ▟ UR+LL+LR
+    default: return 0
+  }
+}
+
+// Approximate visual width in cells (wide CJK/fullwidth ranges count 2).
+export function visualWidth(text) {
+  let w = 0
+  for (const ch of text) {
+    w += isWide(ch.codePointAt(0)) ? 2 : 1
+  }
+  return w
+}
+
+export function isWide(c) {
+  return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf && c !== 0x303f) ||
+    (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x20000 && c <= 0x3fffd)
+}
+
+// ---------------------------------------------------------------------------
+// Pane painting
+// ---------------------------------------------------------------------------
+
+// Finds the character displayed at 0-based `col` on a WireRow (for the cursor
+// glyph inversion).
+function cellCharAt(row, col) {
+  for (const run of row.runs || []) {
+    let c = run.start_col
+    for (const ch of run.text) {
+      const w = isWide(ch.codePointAt(0)) ? 2 : 1
+      if (col >= c && col < c + w) return ch
+      c += w
+    }
+  }
+  return ''
+}
+
+function rowSignature(row) {
+  let sig = ''
+  for (const s of row.bg_spans || []) sig += `B${s.start_col}-${s.end_col}${colorKey(s.color)};`
+  for (const r of row.runs || []) sig += `R${r.start_col}${r.text}|${colorKey(r.fg)}|${colorKey(r.bg)}|${r.attrs};`
+  return sig
+}
+
+function colorKey(wire) {
+  if (wire == null || wire === 'Default') return 'D'
+  if (wire.Indexed) return `i${wire.Indexed['0']}`
+  if (wire.Rgb) return `r${wire.Rgb.r},${wire.Rgb.g},${wire.Rgb.b}`
+  return String(wire)
+}
+
+// Paints one WirePaneFrame onto its canvas, redrawing changed rows only.
+export function paintPaneFrame(canvas, frame, env) {
+  const ctx = canvas.getContext('2d')
+  const pal = env.palette
+  const { cellW, cellH } = env
+  const rows = frame.rows || []
+  const rowCount = rows.length
+  const canvasW = canvas.width
+  const canvasH = canvas.height
+
+  ctx.textBaseline = 'middle'
+
+  // Full repaint when the canvas was resized or the row count changed
+  // (resize race: frame dims may lag SetPaneSizes briefly).
+  const resizeKey = `${canvasW}x${canvasH}x${rowCount}`
+  if (canvas._resizeKey !== resizeKey) {
+    canvas._resizeKey = resizeKey
+    canvas._sigs = null
+    ctx.fillStyle = pal.termBg
+    ctx.fillRect(0, 0, canvasW, canvasH)
+  }
+  // Selection or hover-link changes force the affected rows to repaint.
+  const selEpoch = env.selectionEpoch || 0
+  if (canvas._selEpoch !== selEpoch) {
+    canvas._selEpoch = selEpoch
+    canvas._sigs = null
+  }
+  const palEpoch = env.paletteEpoch || 0
+  if (canvas._palEpoch !== palEpoch) {
+    canvas._palEpoch = palEpoch
+    canvas._sigs = null
+    ctx.fillStyle = pal.termBg
+    ctx.fillRect(0, 0, canvasW, canvasH)
+  }
+  const hoverKey = env.hoverLink ? `${env.hoverLink.row}:${env.hoverLink.c0}:${env.hoverLink.c1}` : ''
+  if (canvas._hoverKey !== hoverKey) {
+    const prev = canvas._hoverKey
+    canvas._hoverKey = hoverKey
+    if (canvas._sigs) {
+      for (const part of [prev, hoverKey]) {
+        if (!part) continue
+        const r = Number(part.split(':')[0])
+        if (r < rowCount) canvas._sigs[r] = null
+      }
+    }
+  }
+  if (!canvas._sigs) canvas._sigs = new Array(rowCount).fill(null)
+  const sigs = canvas._sigs
+
+  // Force-repaint cursor rows when the cursor moves, blinks, changes shape,
+  // or focus flips (hollow cursor).
+  const curKey = `${frame.cursor_visible}|${frame.cursor_shape}|${env.blinkOn}|${env.focused}|${frame.cursor_row}|${frame.cursor_col}`
+  const cursorRow = frame.cursor_visible && frame.cursor_row < rowCount ? frame.cursor_row : -1
+  if (canvas._curKey !== curKey) {
+    const prev = canvas._curRow
+    if (prev != null && prev >= 0 && prev < rowCount) sigs[prev] = null
+    canvas._curKey = curKey
+  }
+  canvas._curRow = cursorRow
+
+  for (let r = 0; r < rowCount; r++) {
+    const row = rows[r] || { bg_spans: [], runs: [] }
+    const sig = rowSignature(row)
+    const force = r === cursorRow
+    if (!force && sigs[r] === sig) continue
+    sigs[r] = sig
+    const y = r * cellH
+    ctx.fillStyle = pal.termBg
+    ctx.fillRect(0, y, canvasW, cellH)
+    for (const span of row.bg_spans || []) {
+      ctx.fillStyle = colorOf(span.color, pal, false)
+      ctx.fillRect(span.start_col * cellW, y, (span.end_col - span.start_col) * cellW, cellH)
+    }
+    paintRuns(ctx, row, y, cellW, cellH, pal, env)
+    if (env.selection && r >= env.selection.r0 && r <= env.selection.r1) {
+      const c0 = r === env.selection.r0 ? env.selection.c0 : 0
+      const c1 = r === env.selection.r1 ? env.selection.c1 : (env.cols || 1e9)
+      if (c1 >= c0) paintSelectionSpan(ctx, row, c0, c1, y, cellW, cellH, pal, env)
+    }
+    if (env.hoverLink && env.hoverLink.row === r) {
+      ctx.fillStyle = pal.termFg
+      ctx.fillRect(env.hoverLink.c0 * cellW, y + cellH - 2, (env.hoverLink.c1 - env.hoverLink.c0 + 1) * cellW, 1)
+    }
+    if (force) drawCursor(ctx, frame, y, cellW, cellH, pal, env)
+  }
+}
+
+function paintRuns(ctx, row, rowY, cellW, cellH, pal, env) {
+  const baseline = rowY + cellH / 2
+  const runs = row.runs || []
+  // Pass 1: paint all run backgrounds first so a following run's bg never
+  // clips a preceding wide symbol (●, ○, ▸, ◆) or italic overhang.
+  for (const run of runs) {
+    const attrs = run.attrs | 0
+    const bg = (attrs & ATTR.REVERSE) ? colorOf(run.fg, pal, true) : colorOf(run.bg, pal, false)
+    if (bg !== pal.termBg || (attrs & ATTR.REVERSE)) {
+      ctx.fillStyle = bg
+      ctx.fillRect(run.start_col * cellW, rowY, visualWidth(run.text) * cellW, cellH)
+    }
+  }
+  // Pass 2: paint glyphs and SGR decorations over all backgrounds.
+  for (const run of runs) {
+    const attrs = run.attrs | 0
+    if (attrs & ATTR.HIDDEN) continue
+    const fg = (attrs & ATTR.REVERSE) ? colorOf(run.bg, pal, false) : colorOf(run.fg, pal, true)
+    const dim = (attrs & ATTR.DIM) !== 0
+    ctx.globalAlpha = dim ? DIM_ALPHA : 1
+    ctx.fillStyle = fg
+    ctx.font = `${attrs & ATTR.BOLD ? 700 : 400} ${attrs & ATTR.ITALIC ? 'italic ' : ''}${env.fontPx}px ${FONT_STACK}`
+    // Split the run: geometric glyphs at exact cell positions, text chunks via
+    // fillText (monospace advance keeps column alignment).
+    let chunkStart = -1
+    let chunk = ''
+    let cell = run.start_col
+    const flushChunk = () => {
+      if (chunk) ctx.fillText(chunk, chunkStart * cellW, baseline)
+      chunk = ''
+      chunkStart = -1
+    }
+    for (const ch of run.text) {
+      const code = ch.codePointAt(0)
+      if (drawGlyph(ctx, code, cell * cellW, rowY, cellW, cellH, fg)) {
+        flushChunk()
+      } else if (code > 0x7e) {
+        // Non-ASCII symbols/Nerd Font glyphs may have wider advances than cellW;
+        // draw individually so subsequent characters stay locked to the cell grid.
+        flushChunk()
+        ctx.fillText(ch, cell * cellW, baseline)
+      } else {
+        if (chunkStart < 0) chunkStart = cell
+        chunk += ch
+      }
+      cell += isWide(code) ? 2 : 1
+    }
+    flushChunk()
+    ctx.globalAlpha = 1
+    if (attrs & (ATTR.UNDERLINE | ATTR.UNDERCURL | ATTR.STRIKE | ATTR.OVERLINE)) {
+      drawDecorations(ctx, attrs, run.start_col, cell, rowY, cellW, cellH, fg)
+    }
+  }
+}
+
+function drawDecorations(ctx, attrs, startCol, endCell, rowY, cellW, cellH, fg) {
+  ctx.fillStyle = fg
+  ctx.globalAlpha = (attrs & ATTR.DIM) ? DIM_ALPHA : 1
+  const t = Math.max(1, Math.round(cellH / 14))
+  const width = (endCell - startCol) * cellW
+  const x = startCol * cellW
+  if (attrs & ATTR.UNDERLINE) ctx.fillRect(x, rowY + cellH - t * 1.5, width, t)
+  if (attrs & ATTR.UNDERCURL) {
+    const r = Math.max(1.5, t * 1.2)
+    const y = rowY + cellH - t * 1.5 - r * 0.4
+    const n = Math.max(1, Math.round(width / (r * 2)))
+    ctx.beginPath()
+    for (let i = 0; i < n; i++) {
+      const cx = x + i * r * 2 + r
+      ctx.moveTo(cx - r, y + r * 0.5)
+      ctx.arc(cx, y + r * 0.5, r, Math.PI, 0, false)
+    }
+    ctx.lineWidth = Math.max(1, t - 1)
+    ctx.strokeStyle = fg
+    ctx.stroke()
+    ctx.lineWidth = 0
+  }
+  if (attrs & ATTR.STRIKE) ctx.fillRect(x, rowY + cellH / 2 - t / 2, width, t)
+  if (attrs & ATTR.OVERLINE) ctx.fillRect(x, rowY + t * 0.5, width, t)
+  ctx.globalAlpha = 1
+}
+
+// DECSCUSR shapes: 0 default (block), 1 block-blink, 2 block, 3/4 underline,
+// 5/6 bar; odd shapes blink, unfocused draws a hollow outline instead.
+function drawCursor(ctx, frame, rowY, cellW, cellH, pal, env) {
+  if (!frame.cursor_visible) return
+  const shape = frame.cursor_shape | 0
+  const x = frame.cursor_col * cellW
+  if (!env.focused) {
+    ctx.strokeStyle = pal.termFg
+    ctx.lineWidth = 1
+    ctx.strokeRect(x + 0.5, rowY + 0.5, cellW - 1, cellH - 1)
+    ctx.lineWidth = 0
+    return
+  }
+  if ((shape === 1 || shape === 3 || shape === 5) && !env.blinkOn) return
+  ctx.fillStyle = pal.cursorBg
+  if (shape === 3 || shape === 4) {
+    const h = Math.max(2, Math.round(cellH / 6))
+    ctx.fillRect(x, rowY + cellH - h, cellW, h)
+    return
+  }
+  if (shape === 5 || shape === 6) {
+    const bar = Math.max(2, Math.round(cellW / 5))
+    ctx.fillRect(x, rowY, bar, cellH)
+    return
+  }
+  // Block (shape 0, 1, 2)
+  ctx.fillRect(x, rowY, cellW, cellH)
+  const row = (frame.rows || [])[frame.cursor_row]
+  const ch = row ? cellCharAt(row, frame.cursor_col) : ''
+  if (ch) {
+    ctx.fillStyle = pal.cursorFg
+    ctx.font = `400 ${env.fontPx}px ${FONT_STACK}`
+    ctx.fillText(ch, x, rowY + cellH / 2)
+  }
+}
+
+// Selection overlay: fill the selected span, then redraw its glyphs in
+// selectionFg so text stays legible over the highlight.
+function paintSelectionSpan(ctx, row, c0, c1, rowY, cellW, cellH, pal, env) {
+  ctx.fillStyle = pal.selection
+  ctx.fillRect(c0 * cellW, rowY, (c1 - c0 + 1) * cellW, cellH)
+  const fgSel = pal.selectionFg
+  const baseline = rowY + cellH / 2
+  let chunk = ''
+  let chunkStart = -1
+  const flushChunk = () => {
+    if (chunk) ctx.fillText(chunk, chunkStart * cellW, baseline)
+    chunk = ''
+    chunkStart = -1
+  }
+  for (const run of row.runs || []) {
+    // Cells advance within each run from its own start column; resetting per
+    // run keeps sparse/indented rows aligned with the painted columns.
+    let cell = run.start_col
+    ctx.fillStyle = fgSel
+    ctx.font = `${run.attrs & ATTR.BOLD ? 700 : 400} ${run.attrs & ATTR.ITALIC ? 'italic ' : ''}${env.fontPx}px ${FONT_STACK}`
+    for (const ch of run.text) {
+      const code = ch.codePointAt(0)
+      const wCells = isWide(code) ? 2 : 1
+      if (cell + wCells - 1 >= c0 && cell <= c1) {
+        if (drawGlyph(ctx, code, cell * cellW, rowY, cellW, cellH, fgSel)) {
+          flushChunk()
+        } else if (code > 0x7e) {
+          flushChunk()
+          ctx.fillText(ch, cell * cellW, baseline)
+        } else {
+          if (chunkStart < 0) chunkStart = cell
+          chunk += ch
+        }
+      }
+      cell += wCells
+    }
+    flushChunk()
+  }
+}
+
+// Finds the OSC 8 hyperlink span covering 0-based (col, row), if any.
+export function linkAt(rows, col, row) {
+  const r = rows[row]
+  if (!r || !r.links) return null
+  for (const link of r.links) {
+    if (col >= link.start_col && col < link.end_col) return link
+  }
+  return null
+}
+"##
+
+/// WebGL2 instanced glyph-atlas pane renderer.
+pub const WEB_GL_RENDERER_JS: str = r##"// bmux web — WebGL2 instanced glyph-atlas pane renderer (P4.3).
+// Shares color/glyph helpers from renderer.js with zero duplication, packs
+// glyphs lazily into a 1024x1024 RGBA8 atlas via texSubImage2D (zero
+// getImageData readback), and renders each frame in 2-3 instanced draw calls.
+
+import {
+  FONT_STACK, ATTR, isWide, visualWidth, hasCustomGlyph, drawGlyph,
+  colorRgb, paletteRgb, paintPaneFrame,
+} from './renderer.js'
+
+const ATLAS_SIZE = 1024
+const FLOATS_PER_QUAD = 8   // a_rect(4) + a_color(4)
+const FLOATS_PER_GLYPH = 12 // a_rect(4) + a_uv(4) + a_color(4)
+const DIM_ALPHA = 0.6
+
+// True for pictographic/emoji code points or variation-selector emoji sequences,
+// keeping BMP symbols (✓, ◆, ✕, ⠋, box drawing, braille) monochrome-tinted.
+export function isColorEmoji(ch, code = ch ? ch.codePointAt(0) : 0) {
+  return code >= 0x1f300 || (typeof ch === 'string' && ch.includes('\ufe0f'))
+}
+
+// Pure shelf rectangle packer with configurable padding (default 1 px) so
+// neighboring glyphs never bleed into each other.
+export class AtlasPacker {
+  constructor(width = ATLAS_SIZE, height = ATLAS_SIZE, padding = 1) {
+    this.width = width
+    this.height = height
+    this.padding = padding
+    this.x = 0
+    this.y = 0
+    this.shelfH = 0
+  }
+
+  alloc(w, h) {
+    if (w <= 0 || h <= 0 || w > this.width || h > this.height) return null
+    if (this.x + w > this.width) {
+      this.y += this.shelfH + this.padding
+      this.x = 0
+      this.shelfH = 0
+    }
+    if (this.y + h > this.height) return null
+    const pos = { x: this.x, y: this.y }
+    this.x += w + this.padding
+    if (h > this.shelfH) this.shelfH = h
+    return pos
+  }
+
+  reset() {
+    this.x = 0
+    this.y = 0
+    this.shelfH = 0
+  }
+}
+
+const QUAD_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in vec4 a_color;
+uniform vec2 u_res;
+out vec4 v_color;
+void main() {
+  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 px = a_rect.xy + corner * a_rect.zw;
+  vec2 clip = (px / u_res) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_color = a_color;
+}`
+
+const QUAD_FS = `#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 outColor;
+void main() {
+  outColor = v_color;
+}`
+
+const GLYPH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in vec4 a_uv;
+layout(location = 2) in vec4 a_color;
+uniform vec2 u_res;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 px = a_rect.xy + corner * a_rect.zw;
+  vec2 clip = (px / u_res) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_uv = mix(a_uv.xy, a_uv.zw, corner);
+  v_color = a_color;
+}`
+
+const GLYPH_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_atlas;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(u_atlas, v_uv);
+  if (v_color.a >= 0.0) {
+    outColor = vec4(v_color.rgb, v_color.a * tex.a);
+  } else {
+    outColor = vec4(tex.rgb, tex.a * (-v_color.a));
+  }
+}`
+
+function compileShader(gl, type, src) {
+  const sh = gl.createShader(type)
+  gl.shaderSource(sh, src)
+  gl.compileShader(sh)
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(sh) || 'shader compile failed'
+    gl.deleteShader(sh)
+    throw new Error(info)
+  }
+  return sh
+}
+
+function linkProgram(gl, vsSrc, fsSrc) {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc)
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc)
+  const prog = gl.createProgram()
+  gl.attachShader(prog, vs)
+  gl.attachShader(prog, fs)
+  gl.linkProgram(prog)
+  gl.deleteShader(vs)
+  gl.deleteShader(fs)
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) || 'program link failed'
+    gl.deleteProgram(prog)
+    throw new Error(info)
+  }
+  return prog
+}
+
+function makeBufferState(gl, initialFloats) {
+  return {
+    data: new Float32Array(initialFloats),
+    len: 0,
+    gpuCapBytes: 0,
+    vbo: gl.createBuffer(),
+  }
+}
+
+function ensureCap(buf, extraFloats) {
+  const need = buf.len + extraFloats
+  if (need <= buf.data.length) return
+  let cap = buf.data.length * 2
+  while (cap < need) cap *= 2
+  const next = new Float32Array(cap)
+  next.set(buf.data.subarray(0, buf.len))
+  buf.data = next
+}
+
+function pushQuad(buf, x, y, w, h, r, g, b, a) {
+  ensureCap(buf, FLOATS_PER_QUAD)
+  const d = buf.data
+  let o = buf.len
+  d[o++] = x; d[o++] = y; d[o++] = w; d[o++] = h
+  d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a
+  buf.len = o
+}
+
+function pushGlyph(buf, x, y, w, h, u0, v0, u1, v1, r, g, b, a) {
+  ensureCap(buf, FLOATS_PER_GLYPH)
+  const d = buf.data
+  let o = buf.len
+  d[o++] = x; d[o++] = y; d[o++] = w; d[o++] = h
+  d[o++] = u0; d[o++] = v0; d[o++] = u1; d[o++] = v1
+  d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a
+  buf.len = o
+}
+
+function appendSlice(buf, slice) {
+  if (slice.length === 0) return
+  ensureCap(buf, slice.length)
+  buf.data.set(slice, buf.len)
+  buf.len += slice.length
+}
+
+function uploadBuffer(gl, buf) {
+  const bytes = buf.len * 4
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo)
+  if (bytes > buf.gpuCapBytes) {
+    const allocBytes = Math.max(bytes, buf.data.byteLength)
+    gl.bufferData(gl.ARRAY_BUFFER, allocBytes, gl.DYNAMIC_DRAW)
+    buf.gpuCapBytes = allocBytes
+  }
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.data.subarray(0, buf.len))
+}
+
+export class GlPaneRenderer {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas
+    this.backend = 'webgl2'
+    this._onFallback = opts.onFallback || null
+    this._disposed = false
+
+    const gl = opts.gl || canvas?.getContext?.('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+    })
+    if (!gl) throw new Error('WebGL2 context unavailable')
+    this.gl = gl
+
+    this._onContextLost = (e) => {
+      e.preventDefault()
+      if (this._disposed) return
+      if (this._onFallback) this._onFallback()
+    }
+    canvas?.addEventListener?.('webglcontextlost', this._onContextLost)
+
+    this.quadProg = linkProgram(gl, QUAD_VS, QUAD_FS)
+    this.glyphProg = linkProgram(gl, GLYPH_VS, GLYPH_FS)
+    this.quadResLoc = gl.getUniformLocation(this.quadProg, 'u_res')
+    this.glyphResLoc = gl.getUniformLocation(this.glyphProg, 'u_res')
+    this.glyphAtlasLoc = gl.getUniformLocation(this.glyphProg, 'u_atlas')
+
+    gl.useProgram(this.glyphProg)
+    gl.uniform1i(this.glyphAtlasLoc, 0)
+
+    this.bgBuf = makeBufferState(gl, 512 * FLOATS_PER_QUAD)
+    this.glyphBuf = makeBufferState(gl, 2048 * FLOATS_PER_GLYPH)
+    this.fgBuf = makeBufferState(gl, 256 * FLOATS_PER_QUAD)
+
+    this.bgVao = this._makeVao(this.bgBuf.vbo, 2)
+    this.fgVao = this._makeVao(this.fgBuf.vbo, 2)
+    this.glyphVao = this._makeVao(this.glyphBuf.vbo, 3)
+
+    this.atlasTex = gl.createTexture()
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+
+    gl.enable(gl.BLEND)
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+    this.packer = new AtlasPacker(ATLAS_SIZE, ATLAS_SIZE, 1)
+    this.glyphMap = new Map()
+    this._rowCache = []
+    this._atlasEpoch = 0
+    this._metricsKey = ''
+
+    this._scratch = opts.scratchCanvas || null
+  }
+
+  _makeVao(vbo, vec4Count) {
+    const gl = this.gl
+    const vao = gl.createVertexArray()
+    const stride = vec4Count * 16
+    gl.bindVertexArray(vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
+    for (let loc = 0; loc < vec4Count; loc++) {
+      gl.enableVertexAttribArray(loc)
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, loc * 16)
+      gl.vertexAttribDivisor(loc, 1)
+    }
+    gl.bindVertexArray(null)
+    return vao
+  }
+
+  _getScratch(tileW, tileH) {
+    let c = this._scratch
+    if (!c) {
+      c = document.createElement('canvas')
+      this._scratch = c
+    }
+    if (c.width !== tileW) c.width = tileW
+    if (c.height !== tileH) c.height = tileH
+    return c
+  }
+
+  _resetAtlas(clearTexture) {
+    this.packer.reset()
+    this.glyphMap.clear()
+    this._rowCache.length = 0
+    this._atlasEpoch++
+    if (clearTexture) {
+      const gl = this.gl
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    }
+  }
+
+  _ensureGlyph(ch, code, bold, italic, cellW, cellH, fontPx) {
+    const key = `${ch}|${bold ? 1 : 0}|${italic ? 1 : 0}`
+    let entry = this.glyphMap.get(key)
+    if (entry) return entry
+
+    const baseW = isWide(code) ? cellW * 2 : cellW
+    const tileH = cellH
+    let padLeft = 0
+    let tileW = baseW
+    const custom = hasCustomGlyph(code)
+    const font = custom ? '' : `${bold ? 700 : 400} ${italic ? 'italic ' : ''}${fontPx}px ${FONT_STACK}`
+
+    if (!custom) {
+      // Measure actual glyph ink bounds so wide symbols (●, ○, ▸, ◆), emoji,
+      // and italic overhangs never clip at cellW.
+      const mCtx = this._getScratch(baseW, tileH).getContext('2d')
+      mCtx.font = font
+      mCtx.textBaseline = 'middle'
+      const m = mCtx.measureText?.(ch)
+      if (m) {
+        padLeft = Math.min(cellW, Math.max(0, Math.ceil(m.actualBoundingBoxLeft || 0)))
+        const right = Math.min(baseW + cellW * 2, Math.max(baseW, Math.ceil(m.actualBoundingBoxRight ?? m.width ?? 0)))
+        tileW = padLeft + right
+      }
+    }
+
+    const pos = this.packer.alloc(tileW, tileH)
+    if (!pos) return null
+
+    const scratch = this._getScratch(tileW, tileH)
+    const ctx = scratch.getContext('2d')
+    ctx.clearRect(0, 0, tileW, tileH)
+    ctx.globalAlpha = 1
+    ctx.textBaseline = 'middle'
+
+    if (custom) {
+      drawGlyph(ctx, code, 0, 0, cellW, cellH, '#ffffff')
+    } else {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = font
+      ctx.fillText(ch, padLeft, cellH / 2)
+    }
+
+    const gl = this.gl
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, pos.x, pos.y, gl.RGBA, gl.UNSIGNED_BYTE, scratch)
+
+    entry = {
+      padLeft,
+      tileW,
+      tileH,
+      u0: pos.x / ATLAS_SIZE,
+      v0: pos.y / ATLAS_SIZE,
+      u1: (pos.x + tileW) / ATLAS_SIZE,
+      v1: (pos.y + tileH) / ATLAS_SIZE,
+    }
+    this.glyphMap.set(key, entry)
+    return entry
+  }
+
+  paint(frame, env) {
+    if (this._disposed) return
+    const gl = this.gl
+    const pal = env.palette
+    const palRgb = paletteRgb(pal)
+    const termBg = palRgb.termBg
+    const { cellW, cellH, fontPx } = env
+    const canvasW = this.canvas.width
+    const canvasH = this.canvas.height
+    if (canvasW < 1 || canvasH < 1 || cellW < 1 || cellH < 1) return
+
+    const metricsKey = `${cellW}|${cellH}|${fontPx}`
+    if (this._metricsKey !== metricsKey) {
+      if (this._metricsKey !== '') this._resetAtlas(true)
+      this._metricsKey = metricsKey
+    }
+
+    const rows = frame.rows || []
+    const rowCount = rows.length
+    if (this._rowCache.length > rowCount) this._rowCache.length = rowCount
+
+    const curRow = frame.cursor_visible && frame.cursor_row < rowCount ? frame.cursor_row : -1
+    const shape = frame.cursor_shape | 0
+    const blinkHidden = (shape === 1 || shape === 3 || shape === 5) && !env.blinkOn
+    const hasSolidCursor = curRow >= 0 && env.focused && !blinkHidden && (shape === 0 || shape === 1 || shape === 2)
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.bgBuf.len = 0
+      this.glyphBuf.len = 0
+      this.fgBuf.len = 0
+      let overflow = false
+
+      for (let r = 0; r < rowCount; r++) {
+        const row = rows[r] || { bg_spans: [], runs: [] }
+        const isCursorRow = r === curRow
+        const isSelRow = env.selection != null && r >= env.selection.r0 && r <= env.selection.r1
+        const isHoverRow = env.hoverLink != null && env.hoverLink.row === r
+        const cacheable = !isCursorRow && !isSelRow && !isHoverRow
+
+        if (cacheable) {
+          const cached = this._rowCache[r]
+          if (
+            cached &&
+            cached.rowRef === row &&
+            cached.pal === pal &&
+            cached.atlasEpoch === this._atlasEpoch
+          ) {
+            appendSlice(this.bgBuf, cached.bg)
+            appendSlice(this.glyphBuf, cached.glyphs)
+            appendSlice(this.fgBuf, cached.fg)
+            continue
+          }
+        }
+
+        const bgStart = this.bgBuf.len
+        const glyphStart = this.glyphBuf.len
+        const fgStart = this.fgBuf.len
+        const rowY = r * cellH
+
+        let selC0 = 0
+        let selC1 = -1
+        if (isSelRow) {
+          selC0 = r === env.selection.r0 ? env.selection.c0 : 0
+          selC1 = r === env.selection.r1 ? env.selection.c1 : (env.cols || 1e9)
+        }
+
+        // Pass 1a: WireBgSpans
+        for (const span of row.bg_spans || []) {
+          const c = colorRgb(span.color, pal, false)
+          pushQuad(this.bgBuf, span.start_col * cellW, rowY, (span.end_col - span.start_col) * cellW, cellH, c[0], c[1], c[2], 1)
+        }
+
+        // Pass 1b + Pass 2 + Pass 3a: WireRuns
+        for (const run of row.runs || []) {
+          const attrs = run.attrs | 0
+          let fg = colorRgb(run.fg, pal, true)
+          let bg = colorRgb(run.bg, pal, false)
+          if (attrs & ATTR.REVERSE) [fg, bg] = [bg, fg]
+
+          const wCells = visualWidth(run.text)
+
+          if ((attrs & ATTR.REVERSE) || bg[0] !== termBg[0] || bg[1] !== termBg[1] || bg[2] !== termBg[2]) {
+            pushQuad(this.bgBuf, run.start_col * cellW, rowY, wCells * cellW, cellH, bg[0], bg[1], bg[2], 1)
+          }
+
+          if (attrs & ATTR.HIDDEN) continue
+
+          const bold = (attrs & ATTR.BOLD) !== 0
+          const italic = (attrs & ATTR.ITALIC) !== 0
+          const baseAlpha = (attrs & ATTR.DIM) ? DIM_ALPHA : 1
+          let cell = run.start_col
+
+          for (const ch of run.text) {
+            const code = ch.codePointAt(0)
+            const chCells = isWide(code) ? 2 : 1
+
+            if (code !== 0x20 && code !== 0) {
+              const gEntry = this._ensureGlyph(ch, code, bold, italic, cellW, cellH, fontPx)
+              if (!gEntry) {
+                if (attempt === 0) { overflow = true; break }
+                cell += chCells
+                continue
+              }
+
+              let gCol = fg
+              let gAlpha = baseAlpha
+              if (isCursorRow && hasSolidCursor && frame.cursor_col >= cell && frame.cursor_col < cell + chCells) {
+                gCol = palRgb.cursorFg
+                gAlpha = 1
+              } else if (selC1 >= selC0 && cell + chCells - 1 >= selC0 && cell <= selC1) {
+                gCol = palRgb.selectionFg
+                gAlpha = 1
+              }
+
+              const signedAlpha = isColorEmoji(ch, code) ? -gAlpha : gAlpha
+              pushGlyph(
+                this.glyphBuf,
+                cell * cellW - gEntry.padLeft, rowY, gEntry.tileW, gEntry.tileH,
+                gEntry.u0, gEntry.v0, gEntry.u1, gEntry.v1,
+                gCol[0], gCol[1], gCol[2], signedAlpha,
+              )
+            }
+            cell += chCells
+          }
+          if (overflow) break
+
+          if (attrs & (ATTR.UNDERLINE | ATTR.UNDERCURL | ATTR.STRIKE | ATTR.OVERLINE)) {
+            this._pushDecorations(attrs, run.start_col, cell, rowY, cellW, cellH, fg, baseAlpha)
+          }
+        }
+        if (overflow) break
+
+        // Pass 1c: selection background
+        if (isSelRow && selC1 >= selC0) {
+          const sc = palRgb.selection
+          pushQuad(this.bgBuf, selC0 * cellW, rowY, (selC1 - selC0 + 1) * cellW, cellH, sc[0], sc[1], sc[2], 1)
+        }
+
+        // Pass 1d: solid block cursor fill
+        if (hasSolidCursor && isCursorRow) {
+          const cc = palRgb.cursorBg
+          pushQuad(this.bgBuf, frame.cursor_col * cellW, rowY, cellW, cellH, cc[0], cc[1], cc[2], 1)
+        }
+
+        // Pass 3b: OSC 8 hover link underline
+        if (isHoverRow) {
+          const tc = palRgb.termFg
+          pushQuad(
+            this.fgBuf,
+            env.hoverLink.c0 * cellW, rowY + cellH - 2,
+            (env.hoverLink.c1 - env.hoverLink.c0 + 1) * cellW, 1,
+            tc[0], tc[1], tc[2], 1,
+          )
+        }
+
+        // Pass 3c: non-block or unfocused hollow cursor
+        if (isCursorRow && !hasSolidCursor) {
+          const cx = frame.cursor_col * cellW
+          if (!env.focused) {
+            const tc = palRgb.termFg
+            pushQuad(this.fgBuf, cx, rowY, cellW, 1, tc[0], tc[1], tc[2], 1)
+            pushQuad(this.fgBuf, cx, rowY + cellH - 1, cellW, 1, tc[0], tc[1], tc[2], 1)
+            if (cellH > 2) {
+              pushQuad(this.fgBuf, cx, rowY + 1, 1, cellH - 2, tc[0], tc[1], tc[2], 1)
+              pushQuad(this.fgBuf, cx + cellW - 1, rowY + 1, 1, cellH - 2, tc[0], tc[1], tc[2], 1)
+            }
+          } else if (!blinkHidden) {
+            const cc = palRgb.cursorBg
+            if (shape === 3 || shape === 4) {
+              const h = Math.max(2, Math.round(cellH / 6))
+              pushQuad(this.fgBuf, cx, rowY + cellH - h, cellW, h, cc[0], cc[1], cc[2], 1)
+            } else if (shape === 5 || shape === 6) {
+              const bar = Math.max(2, Math.round(cellW / 5))
+              pushQuad(this.fgBuf, cx, rowY, bar, cellH, cc[0], cc[1], cc[2], 1)
+            }
+          }
+        }
+
+        if (cacheable) {
+          this._rowCache[r] = {
+            rowRef: row,
+            pal,
+            atlasEpoch: this._atlasEpoch,
+            bg: this.bgBuf.data.slice(bgStart, this.bgBuf.len),
+            glyphs: this.glyphBuf.data.slice(glyphStart, this.glyphBuf.len),
+            fg: this.fgBuf.data.slice(fgStart, this.fgBuf.len),
+          }
+        }
+      }
+
+      if (!overflow) break
+      this._resetAtlas(true)
+    }
+
+    gl.viewport(0, 0, canvasW, canvasH)
+    gl.clearColor(termBg[0], termBg[1], termBg[2], 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+
+    const drawPass = (prog, resLoc, vao, buf, count) => {
+      if (count <= 0) return
+      gl.useProgram(prog)
+      gl.uniform2f(resLoc, canvasW, canvasH)
+      gl.bindVertexArray(vao)
+      uploadBuffer(gl, buf)
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count)
+    }
+
+    drawPass(this.quadProg, this.quadResLoc, this.bgVao, this.bgBuf, this.bgBuf.len / FLOATS_PER_QUAD)
+    if (this.glyphBuf.len > 0) {
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex)
+      drawPass(this.glyphProg, this.glyphResLoc, this.glyphVao, this.glyphBuf, this.glyphBuf.len / FLOATS_PER_GLYPH)
+    }
+    drawPass(this.quadProg, this.quadResLoc, this.fgVao, this.fgBuf, this.fgBuf.len / FLOATS_PER_QUAD)
+  }
+
+  _pushDecorations(attrs, startCol, endCell, rowY, cellW, cellH, fg, alpha) {
+    const t = Math.max(1, Math.round(cellH / 14))
+    const x = startCol * cellW
+    const width = (endCell - startCol) * cellW
+    if (width <= 0) return
+    const [r, g, b] = fg
+    if (attrs & ATTR.UNDERLINE) {
+      pushQuad(this.fgBuf, x, rowY + cellH - t * 1.5, width, t, r, g, b, alpha)
+    }
+    if (attrs & ATTR.UNDERCURL) {
+      const step = Math.max(2, Math.round(t * 2))
+      const yBase = rowY + cellH - t * 1.5
+      let cx = x
+      let up = true
+      while (cx < x + width) {
+        const w = Math.min(step, x + width - cx)
+        pushQuad(this.fgBuf, cx, up ? yBase - t : yBase, w, t, r, g, b, alpha)
+        cx += step
+        up = !up
+      }
+    }
+    if (attrs & ATTR.STRIKE) {
+      pushQuad(this.fgBuf, x, rowY + cellH / 2 - t / 2, width, t, r, g, b, alpha)
+    }
+    if (attrs & ATTR.OVERLINE) {
+      pushQuad(this.fgBuf, x, rowY + t * 0.5, width, t, r, g, b, alpha)
+    }
+  }
+
+  dispose() {
+    if (this._disposed) return
+    this._disposed = true
+    this.canvas?.removeEventListener?.('webglcontextlost', this._onContextLost)
+    const gl = this.gl
+    gl.deleteProgram(this.quadProg)
+    gl.deleteProgram(this.glyphProg)
+    gl.deleteBuffer(this.bgBuf.vbo)
+    gl.deleteBuffer(this.glyphBuf.vbo)
+    gl.deleteBuffer(this.fgBuf.vbo)
+    gl.deleteVertexArray(this.bgVao)
+    gl.deleteVertexArray(this.glyphVao)
+    gl.deleteVertexArray(this.fgVao)
+    gl.deleteTexture(this.atlasTex)
+    this.glyphMap.clear()
+    this._rowCache.length = 0
+    gl.getExtension?.('WEBGL_lose_context')?.loseContext?.()
+  }
+}
+
+export function createPaneRenderer(canvas, mode = 'auto', onFallback) {
+  if (mode !== '2d') {
+    try {
+      return new GlPaneRenderer(canvas, { onFallback })
+    } catch {
+      // Fall through to Canvas 2D on the same canvas when WebGL2 is unavailable.
+    }
+  }
+  return {
+    backend: '2d',
+    paint(frame, env) { paintPaneFrame(canvas, frame, env) },
+    dispose() {},
+  }
+}
+"##
+
+/// Binary FrameDelta v1 decoder (`opcode = 0x2`).
+pub const WEB_WIRE_JS: str = r##"// bmux web — compact binary FrameDelta v1 decoder (`opcode = 0x2`).
+// Pure, DOM-free ES module so `node --test` and browser clients share it.
+
+const BIN_FRAME_MAGIC = 0x42
+const BIN_FRAME_DELTA_V1 = 0x01
+const UTF8 = new TextDecoder('utf-8', { fatal: true })
+const BAD = {}
+
+/**
+ * Decodes one `BMUX Binary FrameDelta v1` message from an ArrayBuffer or Uint8Array.
+ * Returns `{ seq, panes: [...] }` matching the JSON `FrameDelta` shape, or `null`
+ * on any malformed, truncated, or trailing-byte input.
+ */
+export function decodeBinaryFrameDelta(input) {
+  const bytes =
+    input instanceof ArrayBuffer ? new Uint8Array(input) :
+    input instanceof Uint8Array ? input : null
+  if (!bytes) return null
+
+  let pos = 0
+
+  function readU8() {
+    if (pos >= bytes.length) throw BAD
+    return bytes[pos++]
+  }
+
+  // Overflow-safe unsigned LEB128 without 32-bit bitwise shifts (up to 8 bytes / MAX_SAFE_INTEGER).
+  function readUvar() {
+    let v = 0
+    let mul = 1
+    for (let i = 0; i < 8; i++) {
+      const b = readU8()
+      v += (b & 0x7f) * mul
+      if (v > Number.MAX_SAFE_INTEGER) throw BAD
+      if ((b & 0x80) === 0) return v
+      mul *= 128
+    }
+    throw BAD
+  }
+
+  function readColor() {
+    const tag = readU8()
+    if (tag === 0) return 'Default'
+    if (tag === 1) return { Indexed: { 0: readU8() } }
+    if (tag === 2) return { Rgb: { r: readU8(), g: readU8(), b: readU8() } }
+    throw BAD
+  }
+
+  function readUtf8() {
+    const len = readUvar()
+    if (len > bytes.length - pos) throw BAD
+    const slice = bytes.subarray(pos, pos + len)
+    pos += len
+    try {
+      return UTF8.decode(slice)
+    } catch {
+      throw BAD
+    }
+  }
+
+  try {
+    if (readU8() !== BIN_FRAME_MAGIC || readU8() !== BIN_FRAME_DELTA_V1) throw BAD
+
+    const seq = readUvar()
+    const paneCount = readUvar()
+    const panes = []
+
+    for (let pi = 0; pi < paneCount; pi++) {
+      const paneId = readUvar()
+      const flags = readU8()
+      if ((flags & ~0x07) !== 0) throw BAD
+      const cursorShape = readU8()
+      const mouseTracking = readU8()
+      const cursorRow = readUvar()
+      const cursorCol = readUvar()
+      const scrollbackLen = readUvar()
+      const scrollOffset = readUvar()
+      const rowCount = readUvar()
+
+      const rowIdx = []
+      const rows = []
+      for (let ri = 0; ri < rowCount; ri++) {
+        rowIdx.push(readUvar())
+        const rflags = readU8()
+        if ((rflags & ~0x07) !== 0) throw BAD
+
+        const bgSpans = []
+        if ((rflags & 0x01) !== 0) {
+          const n = readUvar()
+          for (let i = 0; i < n; i++) {
+            bgSpans.push({ start_col: readUvar(), end_col: readUvar(), color: readColor() })
+          }
+        }
+
+        const runs = []
+        if ((rflags & 0x02) !== 0) {
+          const n = readUvar()
+          for (let i = 0; i < n; i++) {
+            const startCol = readUvar()
+            const attrs = readUvar()
+            if (attrs > 0xffff) throw BAD
+            const fg = readColor()
+            const bg = readColor()
+            const text = readUtf8()
+            runs.push({ start_col: startCol, text, fg, bg, attrs })
+          }
+        }
+
+        const row = { bg_spans: bgSpans, runs }
+        if ((rflags & 0x04) !== 0) {
+          const n = readUvar()
+          const links = []
+          for (let i = 0; i < n; i++) {
+            links.push({ start_col: readUvar(), end_col: readUvar(), uri: readUtf8() })
+          }
+          row.links = links
+        }
+        rows.push(row)
+      }
+
+      panes.push({
+        pane_id: paneId,
+        cursor_visible: (flags & 0x01) !== 0,
+        cursor_row: cursorRow,
+        cursor_col: cursorCol,
+        cursor_shape: cursorShape,
+        scrollback_len: scrollbackLen,
+        scroll_offset: scrollOffset,
+        mouse_tracking: mouseTracking,
+        alt_screen: (flags & 0x02) !== 0,
+        kitty_event_types: (flags & 0x04) !== 0,
+        row_idx: rowIdx,
+        rows,
+      })
+    }
+
+    if (pos !== bytes.length) throw BAD
+    return { seq, panes }
+  } catch (e) {
+    if (e === BAD) return null
+    throw e
+  }
+}
+"##
+
+/// WS client, Block seam, layout walker + SetSplitRatio dividers + SetPaneSizes, row-dirty FrameDelta merging, mouse/selection/wheel, clipboard bridge, theme sync.
+pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, connection state machine, Block seam
+// with the pixel layout walker, keyboard/IME/paste input, and the native-feel
+// chrome wiring (sidebar, status bar, triage overlay, dividers, selection,
+// clipboard bridge, live theme sync). Zero-npm ES module served by `bmux web`.
+
+import { applyTheme, currentTheme, activePalette, systemPrefersDark, THEME_NAMES } from './theme.js'
+import { measureCellMetrics, linkAt, FONT_STACK } from './renderer.js'
+import { createPaneRenderer } from './gl-renderer.js'
+import { KeyRouter, accumulateWheel } from './keymap.js'
+import { Sidebar, StatusBar, TriageOverlay, Toast, attentionCounts, actAsButton, brailleSpinner, paneDisplayName } from './chrome.js'
+import { decodeBinaryFrameDelta } from './wire.js'
+
+const MIN_DAEMON_VERSION = '0.1.15'
+const RECONNECT_DELAYS_MS = [250, 500, 1000, 2000]
+const RECONNECT_MAX_MS = 5000
+const PONG_TIMEOUT_MS = 5000
+
+const HEADER_H = 22     // must match .block-header height in app.css
+const DIVIDER_PX = 2    // crisp pixel gap between panes (SetSplitRatio span)
+const PAD_X = 6         // terminal canvas inner padding, CSS px (keep in sync with .block canvas margins in app.css)
+const PAD_Y = 4
+let fontSizeCss = 13 // Ctrl+= / Ctrl+- / Ctrl+0 zooms; persisted in bmux.web.prefs
+const BLINK_MS = 530
+const SIDEBAR_TICK_MS = 120
+const rendererParam = new URLSearchParams(location.search).get('renderer')
+const rendererMode = rendererParam === '2d' || rendererParam === 'gl' ? rendererParam : 'auto'
+
+// Mouse event kinds + selection kinds (wire constants).
+const MOUSE = { PRESS: 0, RELEASE: 1, DRAG: 2, MOVE: 3, SCROLL_UP: 4, SCROLL_DOWN: 5 }
+const SEL_KIND = { CHAR: 0, WORD: 1, LINE: 2 }
+
+const $ = (id) => document.getElementById(id)
+
+function setText(id, text) {
+  const el = $(id)
+  if (el.textContent !== text) el.textContent = text
+}
+
+function show(el, on) {
+  el.hidden = !on
+}
+
+// --- persisted UI prefs (single localStorage key, best-effort) ---
+const PREFS_KEY = 'bmux.web.prefs'
+let prefs = loadPrefs()
+
+function loadPrefs() {
+  try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {} } catch { return {} }
+}
+
+function savePrefs(patch) {
+  prefs = { ...prefs, ...patch }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch {}
+}
+
+// Numeric-aware semver compare ("0.1.9" < "0.1.15").
+export function compareVersions(a, b) {
+  const pa = String(a).split('.')
+  const pb = String(b).split('.')
+  for (let i = 0; i < 3; i++) {
+    const d = (Number(pa[i]) || 0) - (Number(pb[i]) || 0)
+    if (d) return d
+  }
+  return 0
+}
+
+// ---------------------------------------------------------------------------
+// Block seam — the shell owns chrome & pixel layout; each Block owns its
+// content rect. Only BlockKind.Terminal exists today; future dynamic UI blocks
+// (approvals, diffs, viewers) plug into the same workspace/zoom/focus system.
+// ---------------------------------------------------------------------------
+
+export const BlockKind = Object.freeze({ Terminal: 'terminal' })
+
+export class BlockMeta {
+  constructor({ id, workspaceId, title = '', subtitle = '', alive = false, zoomed = false, active = false, status = null, exitCode = null }) {
+    this.id = id
+    this.workspaceId = workspaceId
+    this.title = title
+    this.subtitle = subtitle
+    this.alive = alive
+    this.zoomed = zoomed
+    this.active = active
+    this.status = status
+    this.exitCode = exitCode
+  }
+}
+
+export class TerminalBlock {
+  constructor(meta, onFallback) {
+    this.kind = BlockKind.Terminal
+    this.meta = meta
+    this.root = document.createElement('div')
+    this.root.className = 'block'
+    this.header = document.createElement('div')
+    this.header.className = 'block-header'
+    this.dotEl = document.createElement('span')
+    this.dotEl.className = 'dot'
+    this.titleEl = document.createElement('span')
+    this.titleEl.className = 'title'
+    this.badgeEl = document.createElement('span')
+    this.badgeEl.className = 'badge'
+    this.header.append(this.dotEl, this.titleEl, this.badgeEl)
+    this.canvas = document.createElement('canvas')
+    this.root.append(this.header, this.canvas)
+    this.rect = null
+    this.contentRect = null
+    this.cellDims = { cols: 0, rows: 0 }
+    this.frame = null
+    this._onFallback = onFallback || null
+    this.renderer = createPaneRenderer(this.canvas, rendererMode, () => this.fallbackTo2d())
+  }
+
+  fallbackTo2d() {
+    if (this.renderer && this.renderer.backend === '2d') return
+    this.renderer?.dispose()
+    const next = document.createElement('canvas')
+    next.width = this.canvas.width
+    next.height = this.canvas.height
+    next.style.width = this.canvas.style.width
+    next.style.height = this.canvas.style.height
+    this.canvas.replaceWith(next)
+    this.canvas = next
+    this.renderer = createPaneRenderer(next, '2d')
+    if (this._onFallback) this._onFallback(this)
+  }
+
+  dispose() {
+    this.renderer?.dispose()
+    this.renderer = null
+    this.root.remove()
+  }
+
+  // The shell assigns each visible block its pixel rect; the terminal canvas
+  // lives in the content rect below the block header. Pinning edge panes with
+  // right/bottom: 0 avoids fractional-DPR overflow against #blocks' clip rect.
+  layout(rect, contentRect, stageW, stageH) {
+    this.rect = rect
+    this.contentRect = contentRect
+    const s = this.root.style
+    const atRight = rect.x + rect.width === stageW
+    const atBottom = rect.y + rect.height === stageH
+    s.left = `${rect.x}px`
+    s.top = `${rect.y}px`
+    s.right = atRight ? '0' : ''
+    s.width = atRight ? '' : `${rect.width}px`
+    s.bottom = atBottom ? '0' : ''
+    s.height = atBottom ? '' : `${rect.height}px`
+  }
+
+  renderHeader(tick = 0) {
+    const m = this.meta
+    this.dotEl.textContent = m.alive ? '●' : '○'
+    this.dotEl.classList.toggle('active', m.active)
+    const zoomTag = m.zoomed ? ' [Z]' : ''
+    const scrollTag = m.scrollOffset > 0 ? ` [+${m.scrollOffset}]` : ''
+    this.titleEl.textContent = `${m.title || `pane ${m.id}`}${zoomTag}${scrollTag}${m.subtitle ? ' — ' + m.subtitle : ''}`
+    const st = m.status
+    let badge = ''
+    if (!m.alive) badge = `exit ${m.exitCode ?? '?'}`
+    else if (st && st.state === 'Blocked') badge = `◆ ${st.kind || st.state.toLowerCase()}`
+    else if (st && st.state === 'Error') badge = '✕ err'
+    else if (st && st.state === 'Done' && st.needs_attention) badge = '✓ done'
+    else if (st && st.state === 'Working') {
+      const sp = brailleSpinner(tick)
+      badge = st.progress != null ? `${sp} ${st.progress}%` : `${sp} run`
+    }
+    this.badgeEl.textContent = badge
+    this.badgeEl.className = `badge st-${(!m.alive ? 'error' : (st?.state || 'idle')).toLowerCase()}`
+    this.header.classList.toggle('active', m.active)
+    this.root.classList.toggle('active', m.active)
+    this.header.classList.toggle('blocked', m.alive && st?.state === 'Blocked')
+    this.header.classList.toggle('error', !m.alive || (st?.state === 'Error' && st.needs_attention))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BlockHost — pixel layout, dividers, selection, mouse routing
+// ---------------------------------------------------------------------------
+
+export class BlockHost {
+  constructor(stageEl, blocksEl, client) {
+    this.stage = stageEl
+    this.blocksEl = blocksEl
+    this.client = client
+    client.host = this
+    this.blocks = new Map() // pane id -> TerminalBlock
+    this.dividerEls = new Map() // "nodeId:axis" -> {el, span, nodeId, axis}
+    this.cellW = 0
+    this.cellH = 0
+    this.fontPx = 0
+    this.dpr = 1
+    this.lastFrame = null
+    this.lastSizes = new Map() // pane id -> {cols, rows}
+    this.blinkOn = true
+    this.focused = document.hasFocus()
+    this.layoutRaf = 0
+    this.selection = null // {paneId, anchor:[c,r], focus:[c,r], kind}
+    this.selectionEpoch = 0
+    this.paletteEpoch = 0
+    this.lastClick = { time: 0, cell: null, count: 0 }
+    this.dividerDrag = null
+    this.lastRatioSent = null
+    this.hoverLink = null
+    this.spinTick = 0
+
+    new ResizeObserver(() => this.scheduleLayout()).observe(this.stage)
+    addEventListener('resize', () => this.scheduleLayout())
+    addEventListener('focus', () => { this.focused = true; this.scheduleLayout() })
+    addEventListener('blur', () => { this.focused = false; this.scheduleLayout() })
+    this.watchDpr()
+    document.fonts?.ready.then(() => { this.measureCells(); this.scheduleLayout() })
+    setInterval(() => {
+      this.blinkOn = !this.blinkOn
+      if (this.lastFrame) this.scheduleLayout()
+    }, BLINK_MS)
+  }
+
+  watchDpr() {
+    const mq = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    mq.addEventListener('change', () => {
+      this.measureCells()
+      this.scheduleLayout()
+      this.watchDpr()
+    }, { once: true })
+  }
+
+  measureCells() {
+    this.dpr = window.devicePixelRatio || 1
+    const m = measureCellMetrics(fontSizeCss, this.dpr)
+    this.cellW = m.cellW
+    this.cellH = m.cellH
+    this.fontPx = m.fontPx
+  }
+
+  activePaneId() {
+    const s = this.lastFrame && this.lastFrame.session
+    return s ? s.active_pane : null
+  }
+
+  activeKittyEvents() {
+    const p = this.activePaneFrame()
+    return !!(p && p.kitty_event_types)
+  }
+
+  activePaneFrame() {
+    const id = this.activePaneId()
+    if (id == null || !this.lastFrame) return null
+    return this.lastFrame.panes.find((f) => f.pane_id === id) || null
+  }
+
+  scheduleLayout() {
+    if (this.layoutRaf) return
+    this.layoutRaf = requestAnimationFrame(() => {
+      this.layoutRaf = 0
+      if (this.lastFrame) this.renderFrame(this.lastFrame)
+    })
+  }
+
+  tickSpinners(tick) {
+    this.spinTick = tick
+    for (const block of this.blocks.values()) {
+      if (block.meta.alive && block.meta.status?.state === 'Working') {
+        block.renderHeader(tick)
+      }
+    }
+  }
+
+  // Syncs BlockMeta set from one RenderFrame payload, then walks the split
+  // tree into pixel rects, paints dirty rows, syncs dividers, and reports
+  // SetPaneSizes when any pane's integer (cols, rows) changed.
+  renderFrame(f0) {
+    this.lastFrame = f0
+    const sess = f0.session
+    const active = sess.workspaces.find((w) => w.id === sess.active_ws) || null
+    const activeIds = new Set(active ? active.pane_ids : [])
+
+    // A workspace switch cancels any in-flight divider drag / selection.
+    if (this.dividerDrag && this.dividerDrag.wsId !== sess.active_ws) this.endDividerDrag()
+    if (this.selection && this.selection.wsId !== sess.active_ws) this.clearSelection()
+
+    for (const [id, block] of this.blocks) {
+      if (!activeIds.has(id)) {
+        block.dispose()
+        this.blocks.delete(id)
+        this.lastSizes.delete(id)
+      }
+    }
+    for (const p of sess.panes) {
+      if (!activeIds.has(p.id)) continue
+      let block = this.blocks.get(p.id)
+      if (!block) {
+        block = new TerminalBlock(
+          new BlockMeta({ id: p.id, workspaceId: p.workspace_id }),
+          (b) => {
+            this.wireCanvasMouse(b)
+            this.scheduleLayout()
+          },
+        )
+        this.blocks.set(p.id, block)
+        this.blocksEl.append(block.root)
+        this.wireBlockMouse(block)
+      }
+      const m = block.meta
+      m.title = paneDisplayName(p)
+      m.subtitle = p.status && p.status.app && p.status.app !== m.title ? p.status.app : ''
+      m.alive = p.alive
+      m.zoomed = active != null && active.zoomed_pane === p.id
+      m.active = sess.active_pane === p.id
+      m.status = p.status
+      m.exitCode = p.exit_code
+      m.scrollOffset = f0.panes.find((pf) => pf.pane_id === p.id)?.scroll_offset ?? 0
+    }
+
+    // Only panes in frame.panes are visible (the zoomed workspace streams the
+    // zoomed pane alone); hide stale roots so they cannot stack on top of it.
+    const visibleIds = new Set(f0.panes.map((p) => p.pane_id))
+    for (const [id, block] of this.blocks) {
+      block.root.style.display = visibleIds.has(id) ? '' : 'none'
+    }
+
+    this.layoutPanes(f0)
+    if (this.onFrameRendered) this.onFrameRendered(f0)
+  }
+
+  layoutPanes(f0) {
+    const { width, height } = this.stage.getBoundingClientRect()
+    const W = Math.floor(width)
+    const H = Math.floor(height)
+    if (W < 1 || H < 1) return
+    if (this.cellW === 0) this.measureCells()
+
+    const { panes: rects, dividers } = this.computeRects(f0, W, H)
+    this.syncDividers(dividers, f0.session.active_ws)
+    const pal = activePalette()
+
+    const sizes = []
+    for (const [paneId, rect] of rects) {
+      const block = this.blocks.get(paneId)
+      if (!block) continue
+      const content = {
+        x: rect.x, y: rect.y + HEADER_H,
+        width: rect.width, height: Math.max(1, rect.height - HEADER_H),
+      }
+      block.layout(rect, content, W, H)
+      // Inner padding lives between .block edges and the canvas (see PAD_X/
+      // PAD_Y and the .block canvas margins in app.css); cellFromEvent reads
+      // the canvas rect, so the padding stays exact with no extra math.
+      const canvasW = Math.max(1, content.width - 2 * PAD_X)
+      const canvasH = Math.max(1, content.height - 2 * PAD_Y)
+      const devW = Math.max(1, Math.round(canvasW * this.dpr))
+      const devH = Math.max(1, Math.round(canvasH * this.dpr))
+      if (block.canvas.width !== devW) block.canvas.width = devW
+      if (block.canvas.height !== devH) block.canvas.height = devH
+      block.canvas.style.width = `${canvasW}px`
+      block.canvas.style.height = `${canvasH}px`
+      block.cellDims = {
+        cols: Math.max(1, Math.floor(devW / this.cellW)),
+        rows: Math.max(1, Math.floor(devH / this.cellH)),
+      }
+      block.renderHeader(this.spinTick)
+    }
+    for (const p of f0.panes) {
+      const block = this.blocks.get(p.pane_id)
+      if (!block || !block.rect) continue
+      block.frame = p
+      const env = this.paintEnv(p.pane_id, block)
+      block.renderer.paint(p, env)
+      const prev = this.lastSizes.get(p.pane_id)
+      if (!prev || prev.cols !== block.cellDims.cols || prev.rows !== block.cellDims.rows) {
+        this.lastSizes.set(p.pane_id, { ...block.cellDims })
+        sizes.push({ pane_id: p.pane_id, cols: block.cellDims.cols, rows: block.cellDims.rows })
+      }
+    }
+    if (sizes.length && this.client && this.client.state === 'attached') {
+      this.client.send({ SetPaneSizes: { sizes } })
+    }
+
+    // Anchor the hidden IME textarea at the active pane's cursor cell so
+    // composition popups appear where the user is typing.
+    const activeId = this.activePaneId()
+    const block = activeId != null ? this.blocks.get(activeId) : null
+    const frame = activeId != null && this.lastFrame
+      ? this.lastFrame.panes.find((p) => p.pane_id === activeId)
+      : null
+    if (block && block.rect && frame) {
+      const crect = block.canvas.getBoundingClientRect()
+      const x = crect.left + (frame.cursor_col * this.cellW) / this.dpr
+      const y = crect.top + (frame.cursor_row * this.cellH) / this.dpr
+      const ime = $('ime')
+      ime.style.left = `${Math.round(x)}px`
+      ime.style.top = `${Math.round(y)}px`
+    }
+  }
+
+  paintEnv(paneId, block) {
+    let selection = null
+    if (this.selection && this.selection.paneId === paneId) {
+      const s = this.selection
+      const [ac, ar] = s.anchor
+      const [fc, fr] = s.focus
+      const r0 = Math.min(ar, fr)
+      const r1 = Math.max(ar, fr)
+      const c0 = ar <= fr ? (ar === fr ? Math.min(ac, fc) : ac) : fc
+      const c1 = ar <= fr ? (ar === fr ? Math.max(ac, fc) : fc) : ac
+      const maxRow = (block.frame ? block.frame.rows.length : block.cellDims.rows) - 1
+      selection = {
+        r0: Math.max(0, Math.min(r0, maxRow)),
+        r1: Math.max(0, Math.min(r1, maxRow)),
+        c0, c1,
+      }
+    }
+    const hover = this.hoverLink && this.hoverLink.paneId === paneId
+      ? { row: this.hoverLink.row, c0: this.hoverLink.c0, c1: this.hoverLink.c1 }
+      : null
+    return {
+      palette: activePalette(),
+      cellW: this.cellW,
+      cellH: this.cellH,
+      fontPx: this.fontPx,
+      blinkOn: this.blinkOn,
+      focused: this.focused && block.meta.active,
+      selectionEpoch: this.selectionEpoch,
+      paletteEpoch: this.paletteEpoch,
+      selection,
+      hoverLink: hover,
+      cols: block.cellDims.cols,
+    }
+  }
+
+  // Native layout: ignore WirePaneFrame.rect entirely (TUI fallback); derive
+  // every pane's pixel bounds from layout_tree, or give the zoomed pane the
+  // whole stage. Also collects the divider gaps with their split spans.
+  computeRects(f0, W, H) {
+    const out = new Map()
+    const dividers = []
+    const active = f0.session.workspaces.find((w) => w.id === f0.session.active_ws)
+    const zoomed = active ? active.zoomed_pane : null
+    if (zoomed != null) {
+      for (const p of f0.panes) out.set(p.pane_id, { x: 0, y: 0, width: W, height: H })
+      return { panes: out, dividers }
+    }
+    const walk = (node, rect) => {
+      if (node == null) return
+      if (node.Leaf) {
+        out.set(node.Leaf.pane_id, rect)
+        return
+      }
+      const s = node.Split
+      if (s.axis === 'Horizontal') {
+        const inner = Math.max(1, rect.width - DIVIDER_PX)
+        const firstW = Math.round(inner * s.ratio_permille / 1000)
+        walk(s.first, { x: rect.x, y: rect.y, width: firstW, height: rect.height })
+        dividers.push({
+          key: `${s.node_id}:h`, nodeId: s.node_id, axis: 'Horizontal', wsId: f0.session.active_ws,
+          x: rect.x + firstW, y: rect.y, w: DIVIDER_PX, h: rect.height, span: { ...rect },
+        })
+        walk(s.second, { x: rect.x + firstW + DIVIDER_PX, y: rect.y, width: Math.max(1, inner - firstW), height: rect.height })
+      } else {
+        const inner = Math.max(1, rect.height - DIVIDER_PX)
+        const firstH = Math.round(inner * s.ratio_permille / 1000)
+        walk(s.first, { x: rect.x, y: rect.y, width: rect.width, height: firstH })
+        dividers.push({
+          key: `${s.node_id}:v`, nodeId: s.node_id, axis: 'Vertical', wsId: f0.session.active_ws,
+          x: rect.x, y: rect.y + firstH, w: rect.width, h: DIVIDER_PX, span: { ...rect },
+        })
+        walk(s.second, { x: rect.x, y: rect.y + firstH + DIVIDER_PX, width: rect.width, height: Math.max(1, inner - firstH) })
+      }
+    }
+    walk(f0.layout_tree, { x: 0, y: 0, width: W, height: H })
+    // Fallback (layout_tree absent): equal slices so nothing is unpainted.
+    if (out.size === 0 && f0.panes.length > 0) {
+      const n = f0.panes.length
+      const slice = Math.floor(W / n)
+      f0.panes.forEach((p, i) => {
+        out.set(p.pane_id, { x: i * slice, y: 0, width: i === n - 1 ? W - i * slice : slice, height: H })
+      })
+    }
+    return { panes: out, dividers }
+  }
+
+  syncDividers(dividers, wsId) {
+    for (const [key, entry] of this.dividerEls) {
+      if (!dividers.find((d) => d.key === key)) {
+        entry.el.remove()
+        this.dividerEls.delete(key)
+      }
+    }
+    for (const d of dividers) {
+      let entry = this.dividerEls.get(d.key)
+      if (!entry) {
+        const el = document.createElement('div')
+        el.className = `divider ${d.axis === 'Horizontal' ? 'h' : 'v'}`
+        el.addEventListener('pointerdown', (e) => this.startDividerDrag(e, d))
+        this.blocksEl.append(el)
+        entry = { el }
+        this.dividerEls.set(d.key, entry)
+      }
+      const s = entry.el.style
+      s.left = `${d.x}px`
+      s.top = `${d.y}px`
+      s.width = `${d.w}px`
+      s.height = `${d.h}px`
+      entry.span = d.span
+      entry.nodeId = d.nodeId
+      entry.axis = d.axis
+      entry.wsId = d.wsId
+    }
+  }
+
+  startDividerDrag(e, d) {
+    if (this.dividerDrag) return
+    e.preventDefault()
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+    this.dividerDrag = { ...d, pointerId: e.pointerId }
+    this.lastRatioSent = null
+    this.dividerEls.get(d.key)?.el.classList.add('dragging')
+  }
+
+  // Called from window pointermove/up while a drag is active.
+  moveDividerDrag(e) {
+    const drag = this.dividerDrag
+    if (!drag || e.pointerId !== drag.pointerId) return
+    const horizontal = drag.axis === 'Horizontal'
+    const span = drag.span
+    const inner = (horizontal ? span.width : span.height) - DIVIDER_PX
+    const srect = this.stage.getBoundingClientRect()
+    const pos = horizontal ? e.clientX - srect.left - span.x : e.clientY - srect.top - span.y
+    const ratio = Math.max(100, Math.min(900, Math.round((pos * 1000) / Math.max(1, inner))))
+    if (ratio !== this.lastRatioSent) {
+      this.lastRatioSent = ratio
+      this.client.send({ SetSplitRatio: { node_id: drag.nodeId, ratio_permille: ratio } })
+    }
+  }
+
+  // `e` optional: a pointerup ends only its own drag; pointercancel/workspace
+  // switches call it without an event to cancel unconditionally.
+  endDividerDrag(e) {
+    const drag = this.dividerDrag
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return
+    this.dividerEls.get(drag.key)?.el.classList.remove('dragging')
+    this.dividerDrag = null
+    this.lastRatioSent = null
+  }
+
+  clearSelection() {
+    if (!this.selection) return
+    this.selection = null
+    this.selectionEpoch++
+    this.scheduleLayout()
+  }
+
+  // --- per-canvas mouse wiring (selection, child forwarding, links, wheel) ---
+
+  wireCanvasMouse(block) {
+    const canvas = block.canvas
+    canvas.addEventListener('pointerdown', (e) => this.onBlockPointerDown(e, block))
+    canvas.addEventListener('pointermove', (e) => this.onBlockPointerMove(e, block))
+    canvas.addEventListener('pointerup', (e) => this.onBlockPointerUp(e, block))
+    canvas.addEventListener('wheel', (e) => this.onBlockWheel(e, block), { passive: false })
+  }
+
+  wireBlockMouse(block) {
+    this.wireCanvasMouse(block)
+    block.header.addEventListener('pointerdown', () => this.focusIfInactive(block))
+  }
+
+  // Clicks on an unfocused pane canvas/header must also move daemon focus,
+  // not just start a local selection drag.
+  focusIfInactive(block) {
+    if (block.meta.id !== this.activePaneId()) {
+      this.client.send({ FocusPane: { pane_id: block.meta.id } })
+    }
+  }
+
+  // 0-based pane cell from a pointer event, clamped to the pane's grid.
+  cellFromEvent(e, block) {
+    const rect = block.canvas.getBoundingClientRect()
+    const col = Math.floor((e.clientX - rect.left) * this.dpr / this.cellW)
+    const row = Math.floor((e.clientY - rect.top) * this.dpr / this.cellH)
+    const rows = block.frame ? block.frame.rows.length : block.cellDims.rows
+    return {
+      col: Math.max(0, Math.min(block.cellDims.cols - 1, col)),
+      row: Math.max(0, Math.min(rows - 1, row)),
+    }
+  }
+
+  bypassMouse(e) {
+    return e.shiftKey || e.altKey
+  }
+
+  onBlockPointerDown(e, block) {
+    if (!block.frame) return
+    const cell = this.cellFromEvent(e, block)
+    const tracking = block.frame.mouse_tracking | 0
+    const altScreen = block.frame.alt_screen
+
+    // Ctrl+Click on an OSC 8 link opens it (http/https only).
+    if (e.ctrlKey && e.button === 0) {
+      const link = linkAt(block.frame.rows, cell.col, cell.row)
+      if (link && /^https?:/i.test(link.uri)) {
+        window.open(link.uri, '_blank', 'noopener,noreferrer')
+        e.preventDefault()
+        return
+      }
+    }
+
+    // Shift/Alt bypass (or untracked child): bmux-side selection drag.
+    if (e.button === 0 && (this.bypassMouse(e) || (tracking === 0 && !altScreen))) {
+      e.preventDefault()
+      canvasCapture(block, e)
+      this.focusIfInactive(block)
+      const now = Date.now()
+      const same = this.lastClick.cell && this.lastClick.cell.col === cell.col && this.lastClick.cell.row === cell.row
+      const count = same && now - this.lastClick.time < 400 ? this.lastClick.count + 1 : 1
+      this.lastClick = { time: now, cell, count }
+      if (count >= 2) {
+        const kind = count === 2 ? SEL_KIND.WORD : SEL_KIND.LINE
+        this.selection = { paneId: block.meta.id, wsId: this.lastFrame.session.active_ws, anchor: [cell.col, cell.row], focus: [cell.col, cell.row], kind }
+        this.selectionEpoch++
+        this.sendYankSelection()
+        this.scheduleLayout()
+      } else {
+        this.clearSelection()
+        this.selection = { paneId: block.meta.id, wsId: this.lastFrame.session.active_ws, anchor: [cell.col, cell.row], focus: [cell.col, cell.row], kind: SEL_KIND.CHAR }
+        this.selectionEpoch++
+        this.scheduleLayout()
+      }
+      this.dragSelecting = true
+      return
+    }
+
+    // Child-tracking apps: forward press with focus so the daemon focuses it.
+    if (tracking > 0 || altScreen) {
+      e.preventDefault()
+      canvasCapture(block, e)
+      this.childMouseDrag = tracking >= 3
+      this.sendMouse(block, MOUSE.PRESS, e, cell, true)
+    }
+  }
+
+  onBlockPointerMove(e, block) {
+    // Hover underline for OSC 8 links.
+    if (block.frame && e.buttons === 0) {
+      const cell = this.cellFromEvent(e, block)
+      const link = linkAt(block.frame.rows, cell.col, cell.row)
+      const next = link ? { paneId: block.meta.id, row: cell.row, c0: link.start_col, c1: link.end_col - 1, uri: link.uri } : null
+      const changed = (next && (!this.hoverLink || this.hoverLink.uri !== next.uri || this.hoverLink.row !== next.row)) || (!next && this.hoverLink)
+      if (changed) {
+        this.hoverLink = next
+        block.canvas.style.cursor = next ? 'pointer' : ''
+        this.scheduleLayout()
+      }
+    }
+    if (!block.frame) return
+    const tracking = block.frame.mouse_tracking | 0
+    if (this.dragSelecting && this.selection && this.selection.paneId === block.meta.id) {
+      const cell = this.cellFromEvent(e, block)
+      this.selection.focus = [cell.col, cell.row]
+      this.selectionEpoch++
+      this.scheduleLayout()
+      return
+    }
+    if (tracking > 0 && this.childMouseDrag) {
+      e.preventDefault()
+      this.sendMouse(block, MOUSE.DRAG, e, this.cellFromEvent(e, block), false)
+    }
+  }
+
+  onBlockPointerUp(e, block) {
+    if (!block.frame) return
+    const tracking = block.frame.mouse_tracking | 0
+    if (this.dragSelecting) {
+      this.dragSelecting = false
+      const sel = this.selection
+      if (sel && sel.kind === SEL_KIND.CHAR) {
+        if (sel.anchor[0] !== sel.focus[0] || sel.anchor[1] !== sel.focus[1]) this.sendYankSelection()
+        else this.clearSelection() // plain single click: drop the stray 1-cell highlight
+      }
+      return
+    }
+    this.childMouseDrag = false
+    if (tracking >= 2) {
+      e.preventDefault()
+      this.sendMouse(block, MOUSE.RELEASE, e, this.cellFromEvent(e, block), false)
+    }
+  }
+
+  onBlockWheel(e, block) {
+    if (!block.frame) return
+    e.preventDefault()
+    if (!e.deltaY || e.ctrlKey) return
+    const tracking = block.frame.mouse_tracking | 0
+    const altScreen = block.frame.alt_screen
+    const rows = block.frame.rows.length || block.cellDims.rows
+    const cellHCss = this.cellH / this.dpr
+
+    if (this.bypassMouse(e) || (tracking === 0 && !altScreen)) {
+      const { steps, acc } = accumulateWheel(block._wheelAcc, e.deltaY, e.deltaMode, cellHCss, rows, 1)
+      block._wheelAcc = acc
+      if (steps !== 0) {
+        this.client.send({ ScrollPane: { pane_id: block.meta.id, mode: 'delta', delta: steps } })
+      }
+      return
+    }
+    const { steps, acc } = accumulateWheel(block._childWheelAcc, e.deltaY, e.deltaMode, cellHCss, rows, 3)
+    block._childWheelAcc = acc
+    if (steps === 0) return
+    const cell = this.cellFromEvent(e, block)
+    const kind = steps > 0 ? MOUSE.SCROLL_UP : MOUSE.SCROLL_DOWN
+    for (let i = Math.min(5, Math.abs(steps)); i > 0; i--) {
+      this.sendMouse(block, kind, e, cell, false)
+    }
+  }
+
+  sendMouse(block, kind, e, cell, focus) {
+    this.client.send({
+      PaneInput: {
+        0: {
+          Mouse: {
+            pane_id: block.meta.id, focus, kind,
+            button: e.button === 0 ? 0 : e.button === 1 ? 1 : e.button === 2 ? 2 : 3,
+            col: cell.col, row: cell.row,
+            mods: modsOf(e),
+          },
+        },
+      },
+    })
+  }
+
+  sendYankSelection() {
+    const sel = this.selection
+    if (!sel || !this.client) return
+    this.client.send({
+      YankSelection: {
+        pane_id: sel.paneId,
+        anchor_col: sel.anchor[0], anchor_row: sel.anchor[1],
+        focus_col: sel.focus[0], focus_row: sel.focus[1],
+        kind: sel.kind, anchor_scroll_offset: null,
+      },
+    })
+  }
+}
+
+function canvasCapture(block, e) {
+  try { block.canvas.setPointerCapture(e.pointerId) } catch {}
+}
+
+function modsOf(e) {
+  let m = 0
+  if (e.shiftKey) m |= 1
+  if (e.altKey) m |= 2
+  if (e.ctrlKey) m |= 4
+  if (e.metaKey) m |= 32
+  return m
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket client — Connecting -> Attached -> Disconnected with backoff
+// reconnect. While attached, mutations stream without waiting for Ok; the
+// daemon pushes urgent Frames instead.
+// ---------------------------------------------------------------------------
+
+export class WebMuxClient {
+  constructor(host) {
+    this.host = host
+    this.state = 'disconnected'
+    this.ws = null
+    this.session = null // Pong payload {pid, session, version}
+    this.backoffIdx = 0
+    this.reconnectTimer = 0
+    this.pongTimer = 0
+    this.latestFrame = null
+    this.frameRaf = 0
+    this.detaching = false
+    this.statusTimer = 0
+    this.countdownTimer = 0
+    this.hasEverAttached = false
+    this.onFlash = null
+    this.onYanked = null
+  }
+
+  start() {
+    applyTheme(systemPrefersDark() ? 'dark' : 'light')
+    addEventListener('pagehide', () => this.detach())
+    this.connect()
+  }
+
+  connect() {
+    clearTimeout(this.reconnectTimer)
+    clearTimeout(this.countdownTimer)
+    this.setState('connecting')
+    const ws = new WebSocket(`ws://${location.host}/ws${this.sessionQuery()}`)
+    ws.binaryType = 'arraybuffer'
+    this.ws = ws
+    ws.onopen = () => {
+      this.sendRaw('"Ping"')
+      clearTimeout(this.pongTimer)
+      this.pongTimer = setTimeout(() => this.fail('handshake timeout'), PONG_TIMEOUT_MS)
+    }
+    ws.onmessage = (e) => this.onMessage(e)
+    ws.onclose = () => this.onClose()
+    ws.onerror = () => {}
+  }
+
+  sessionQuery() {
+    const src = new URLSearchParams(location.search)
+    const out = new URLSearchParams()
+    const sess = src.get('session')
+    if (sess) out.set('session', sess)
+    if (src.get('format') !== 'json') out.set('format', 'bin')
+    const q = out.toString()
+    return q ? `?${q}` : ''
+  }
+
+  sendRaw(text) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(text)
+  }
+
+  send(obj) {
+    this.sendRaw(JSON.stringify(obj))
+  }
+
+  onMessage(e) {
+    if (e.data instanceof ArrayBuffer) {
+      const fd = decodeBinaryFrameDelta(e.data)
+      if (fd) this.onFrameDelta(fd)
+      return
+    }
+    let msg
+    try {
+      msg = JSON.parse(e.data)
+    } catch {
+      return
+    }
+    if (msg === 'Ok') return // detached mutation ack; nothing to do while streaming
+    if (!msg || typeof msg !== 'object') return
+    if (msg.Pong) return this.onPong(msg.Pong)
+    if (msg.Frame) return this.onFrame(msg.Frame['0'])
+    if (msg.FrameDelta) return this.onFrameDelta(msg.FrameDelta['0'])
+    if (msg.Error) return this.flash(`daemon: ${msg.Error.message}`)
+    if (msg.Yanked) return this.onYanked && this.onYanked(msg.Yanked)
+    // Session / Event / PaneText / StatusList replies are unused until P3.
+  }
+
+  onPong(pong) {
+    clearTimeout(this.pongTimer)
+    if (!pong.version || compareVersions(pong.version, MIN_DAEMON_VERSION) < 0) {
+      this.fail(`bmux daemon ${pong.version || '(unknown)'} is too old — need >= ${MIN_DAEMON_VERSION}`)
+      return
+    }
+    this.session = pong
+    this.backoffIdx = 0
+    const chip = $('session-chip')
+    chip.textContent = pong.session
+    chip.hidden = false
+    // Enter streaming mode; mutations below intentionally do not await acks.
+    this.screenCache = new Map() // pane id -> WireRow[] (row-dirty mode)
+    this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true, row_diff: true } })
+    this.send({ SetColorScheme: { light: activePalette().isLight } })
+    this.setState('attached')
+  }
+
+  onFrame(f0) {
+    // Full frame: refresh the row-dirty cache, then coalesce bursts (keep only
+    // the latest frame per animation frame).
+    this.screenCache = new Map()
+    for (const p of f0.panes) this.screenCache.set(p.pane_id, p.rows)
+    this.queueFrame(f0)
+  }
+
+  // Row-dirty delta (P4.1): splice changed rows into the cached screen and
+  // merge cursor/scroll state into the last full frame's envelope. Structural
+  // changes always arrive as full frames, so the envelope is authoritative
+  // for session/layout; the delta only patches per-pane rows and cursor.
+  onFrameDelta(fd) {
+    const envelope = this.latestFrame || this.host.lastFrame
+    if (!envelope) return // no full frame yet: daemon sends one first
+    for (const pd of fd.panes) {
+      const cached = this.screenCache.get(pd.pane_id)
+      if (!cached) continue
+      for (let i = 0; i < pd.row_idx.length; i++) cached[pd.row_idx[i]] = pd.rows[i]
+      const pane = envelope.panes.find((p) => p.pane_id === pd.pane_id)
+      if (!pane) continue
+      pane.rows = cached
+      pane.cursor_visible = pd.cursor_visible
+      pane.cursor_row = pd.cursor_row
+      pane.cursor_col = pd.cursor_col
+      pane.cursor_shape = pd.cursor_shape
+      pane.scrollback_len = pd.scrollback_len
+      pane.scroll_offset = pd.scroll_offset
+      pane.mouse_tracking = pd.mouse_tracking
+      pane.alt_screen = pd.alt_screen
+      pane.kitty_event_types = pd.kitty_event_types
+    }
+    envelope.seq = fd.seq
+    this.queueFrame(envelope)
+  }
+
+  queueFrame(f0) {
+    // Coalesce bursts: keep only the latest frame per animation frame.
+    this.latestFrame = f0
+    if (this.frameRaf) return
+    this.frameRaf = requestAnimationFrame(() => {
+      this.frameRaf = 0
+      const frame = this.latestFrame
+      this.latestFrame = null
+      if (frame) this.host.renderFrame(frame)
+    })
+  }
+
+  onClose() {
+    clearTimeout(this.pongTimer)
+    this.ws = null
+    if (this.detaching) {
+      this.detaching = false
+      this.setState('disconnected', 'Detached')
+      return
+    }
+    const wasAttached = this.state === 'attached'
+    this.setState('disconnected', wasAttached ? 'Connection lost' : 'Could not reach bmux web')
+    this.scheduleReconnect()
+  }
+
+  fail(reason) {
+    // Fatal (no auto-reconnect): unsupported daemon, malformed handshake.
+    try { this.ws && this.ws.close() } catch {}
+    this.ws = null
+    this.setState('disconnected', reason)
+    show($('reconnect-btn'), true)
+    show($('conn-hint'), true)
+  }
+
+  scheduleReconnect() {
+    const delay = this.backoffIdx < RECONNECT_DELAYS_MS.length
+      ? RECONNECT_DELAYS_MS[this.backoffIdx]
+      : RECONNECT_MAX_MS
+    this.backoffIdx++
+    this.reconnectTimer = setTimeout(() => this.connect(), delay)
+    this.startCountdown(Math.round(delay / 1000))
+  }
+
+  startCountdown(secs) {
+    clearTimeout(this.countdownTimer)
+    let left = secs
+    const tick = () => {
+      this.flash(`reconnecting in ${left}s…`)
+      if (left > 0) {
+        left--
+        this.countdownTimer = setTimeout(tick, 1000)
+      }
+    }
+    tick()
+  }
+
+  detach() {
+    if (this.state === 'attached') {
+      this.detaching = true
+      this.sendRaw('"Detach"')
+    }
+  }
+
+  sendPaneKey(ev) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Key: { pane_id: null, ...ev } } } })
+    }
+  }
+
+  sendPaste(text) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Paste: { pane_id: null, text } } } })
+    }
+  }
+
+  sendPaneFocus(gained) {
+    if (this.state === 'attached') {
+      this.send({ PaneInput: { 0: { Focus: { pane_id: null, gained } } } })
+    }
+  }
+
+  sendRawInput(text) {
+    if (this.state === 'attached') {
+      this.send({ SendInput: { pane_id: null, data: text, enter: false } })
+    }
+  }
+
+  setState(state, reasonText) {
+    this.state = state
+    const pill = $('state-pill')
+    pill.className = `pill ${state}`
+    pill.textContent = state
+    const card = $('conn-card')
+    const blocks = $('blocks')
+    if (state === 'attached') {
+      this.hasEverAttached = true
+      show(card, false)
+      show(blocks, true)
+      this.flash('')
+      return
+    }
+    // A reconnect attempt keeps the disconnected card (with its reason) on
+    // screen — only the very first connect shows "Connecting…".
+    if (state === 'connecting' && this.hasEverAttached) return
+    show(card, true)
+    show(blocks, false)
+    // Drop stale live-state chrome: the session survives, but nothing on
+    // screen should pretend it is still streaming (the card says so).
+    sidebar.el.textContent = ''
+    sidebar.sig = ''
+    statusBar.counts.textContent = ''
+    statusBar.sessionChip.textContent = ''
+    statusBar.sig = ''
+    host.lastFrame = null
+    document.title = 'bmux'
+    try { navigator.clearAppBadge?.() } catch {}
+    setText('conn-title', state === 'connecting' ? 'Connecting…' : reasonText || 'Disconnected')
+    setText('conn-sub', state === 'connecting'
+      ? 'Reaching the bmux daemon over its Unix socket.'
+      : 'The session keeps running — panes and PTYs survive disconnects.')
+    const retryable = state === 'disconnected' && !reasonText?.includes('too old')
+    show($('conn-hint'), retryable)
+    show($('reconnect-btn'), retryable)
+  }
+
+  flash(text) {
+    if (this.onFlash) this.onFlash(text)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+const client = new WebMuxClient(null)
+const host = new BlockHost($('main'), $('blocks'), client)
+const sidebar = new Sidebar($('sidebar'), {
+  onWorkspace: (id) => client.send({ FocusWorkspace: { ws_id: id } }),
+  onPane: (id) => client.send({ FocusPane: { pane_id: id } }),
+})
+const statusBar = new StatusBar($('statusbar'))
+const triage = new TriageOverlay($('triage'), {
+  onFocus: (id) => client.send({ FocusPane: { pane_id: id } }),
+  onAck: (id) => client.send({ AckStatus: { pane_id: id } }),
+})
+const toast = new Toast($('toast'))
+
+let spinTick = 0
+setInterval(() => {
+  spinTick++
+  if (!host.lastFrame) return
+  if (sidebar.visible) sidebar.tickSpinner(spinTick)
+  statusBar.update(host.lastFrame.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
+  host.tickSpinners(spinTick)
+}, SIDEBAR_TICK_MS)
+
+host.onFrameRendered = (f0) => {
+  if (sidebar.visible) sidebar.render(f0.session, spinTick)
+  statusBar.update(f0.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
+  // Tab title + taskbar badge: surface attention when the window is hidden.
+  const c = attentionCounts(f0.session)
+  const n = c.blocked + c.error
+  const prefix = c.blocked ? `◆ ${c.blocked} ` : c.error ? `✕ ${c.error} ` : ''
+  document.title = `${prefix}bmux — ${f0.session.session_name || ''}`
+  try {
+    if (n > 0) navigator.setAppBadge?.(n)
+    else navigator.clearAppBadge?.()
+  } catch {}
+}
+
+client.onFlash = (text) => {
+  statusBar.flashEl.textContent = text
+  clearTimeout(client.statusTimer)
+  if (text) {
+    client.statusTimer = setTimeout(() => { statusBar.flashEl.textContent = '' }, 2500)
+  }
+}
+
+client.onYanked = async (yanked) => {
+  const ok = await toast.deliver(yanked.text)
+  if (ok) client.flash(`copied ${yanked.text.length} chars`)
+}
+
+// Live OS appearance sync (theme = "system" behavior; a pinned pref wins).
+const darkMq = matchMedia('(prefers-color-scheme: dark)')
+const themePinned = () => prefs.theme != null && prefs.theme !== 'system'
+darkMq.addEventListener('change', () => {
+  if (themePinned()) return
+  applyTheme(darkMq.matches ? 'dark' : 'light')
+  client.send({ SetColorScheme: { light: !darkMq.matches } })
+  host.paletteEpoch++
+  host.scheduleLayout()
+})
+
+async function toggleFullscreen() {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen()
+      // Keyboard Lock (Chromium, fullscreen only) passes Ctrl+W/N/T/Tab
+      // straight through to the terminal.
+      if (navigator.keyboard && navigator.keyboard.lock) {
+        await navigator.keyboard.lock(['KeyW', 'KeyN', 'KeyT', 'Tab'])
+      }
+    } else {
+      if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock()
+      await document.exitFullscreen()
+    }
+  } catch {
+    // Fullscreen may be denied (e.g. not user-triggered); ignore.
+  }
+}
+
+const actions = {
+  splitH: () => client.send({ SplitPane: { target_pane: null, axis: 'h', command: '', cwd: '', cols: 0, rows: 0 } }),
+  splitV: () => client.send({ SplitPane: { target_pane: null, axis: 'v', command: '', cwd: '', cols: 0, rows: 0 } }),
+  closePane: () => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ClosePane: { pane_id: id } })
+  },
+  toggleZoom: () => client.send({ ToggleZoomPane: { pane_id: null } }),
+  detach: () => client.detach(),
+  toggleSidebar: () => {
+    const visible = sidebar.toggle()
+    if (!visible) host.clearSelection()
+    savePrefs({ sidebarVisible: visible })
+    client.flash(visible ? 'sidebar shown' : 'sidebar hidden')
+  },
+  nextAttention: () => client.send('"FocusNextAttention"'),
+  triage: () => {
+    if (host.lastFrame?.session) triage.show(host.lastFrame.session, spinTick)
+  },
+  createWorkspace: () => client.send({ CreateWorkspace: { name: '', command: '', cwd: '', cols: 0, rows: 0 } }),
+  nextWorkspace: () => client.send({ CycleWorkspace: { delta: 1 } }),
+  prevWorkspace: () => client.send({ CycleWorkspace: { delta: -1 } }),
+  focusWsIndex: (i) => client.send({ FocusWorkspaceIndex: { index: i } }),
+  focusDir: (dir) => client.send({ FocusDirection: { dir } }),
+  resize: (arg) => {
+    const id = host.activePaneId()
+    if (id == null) return client.flash('no active pane')
+    client.send({ ResizePane: { pane_id: id, axis: arg[0], delta_permille: arg[1] } })
+  },
+  pasteFromClipboard: async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) client.sendPaste(text)
+    } catch {
+      client.flash('clipboard read denied — paste with Ctrl+V or the browser paste menu')
+    }
+  },
+  copySelection: () => {
+    if (host.selection) host.sendYankSelection()
+    else client.flash('no selection')
+  },
+  toggleFullscreen: () => toggleFullscreen(),
+  fontZoom: (delta) => {
+    fontSizeCss = delta === 0 ? 13 : Math.min(32, Math.max(6, fontSizeCss + delta))
+    host.measureCells()
+    host.scheduleLayout()
+    savePrefs({ fontSize: fontSizeCss })
+    client.flash(`font ${fontSizeCss}px`)
+  },
+  cycleTheme: () => {
+    const idx = THEME_NAMES.indexOf(currentTheme())
+    const next = THEME_NAMES[(idx + 1) % THEME_NAMES.length]
+    applyTheme(next)
+    savePrefs({ theme: next })
+    client.send({ SetColorScheme: { light: activePalette().isLight } })
+    host.paletteEpoch++
+    host.scheduleLayout()
+    client.flash(`theme: ${next}`)
+  },
+  resetTheme: () => {
+    savePrefs({ theme: 'system' })
+    applyTheme(darkMq.matches ? 'dark' : 'light')
+    client.send({ SetColorScheme: { light: !darkMq.matches } })
+    host.paletteEpoch++
+    host.scheduleLayout()
+    client.flash('theme: system default')
+  },
+  deferred: (name) => client.flash(`${name} — not wired yet`),
+}
+
+const router = new KeyRouter({
+  sendKey: (ev) => client.sendPaneKey(ev),
+  sendRaw: (text) => client.sendRawInput(text),
+  action: (name, arg) => {
+    const fn = actions[name]
+    if (fn) fn(arg)
+  },
+})
+
+// Global pointer handling for divider drags (pointer capture is on the
+// divider element; the move/up listeners here keep math in one place).
+addEventListener('pointermove', (e) => host.moveDividerDrag(e))
+addEventListener('pointerup', (e) => host.endDividerDrag(e))
+addEventListener('pointercancel', () => host.endDividerDrag())
+
+// IME: a hidden textarea anchored at the active cursor cell. While composing,
+// key events are suppressed; the committed string goes out as a single Key
+// press (one scalar) or a bracketed Paste (multi-char).
+const ime = $('ime')
+let composing = false
+ime.addEventListener('compositionstart', () => { composing = true })
+ime.addEventListener('compositionend', (e) => {
+  composing = false
+  const text = e.data || ''
+  if (!text) return
+  const chars = [...text]
+  if (chars.length === 1) {
+    const cp = chars[0].codePointAt(0)
+    client.sendPaneKey({ code: cp, mods: 0, kind: 1, key: cp, us_key: 0 })
+  } else {
+    client.sendPaste(text)
+  }
+})
+ime.addEventListener('paste', (e) => {
+  e.preventDefault()
+  const text = e.clipboardData.getData('text/plain')
+  if (text) client.sendPaste(text)
+})
+
+// The textarea must stay focused for IME + native paste; the stage steals
+// nothing (pointerdown preventDefault) and the router preventDefaults every
+// forwarded key so nothing is ever inserted into the textarea.
+$('stage').addEventListener('pointerdown', (e) => {
+  // Leave text selection / native controls alone inside the connection card
+  // and any interactive element.
+  if (e.target.closest('#conn-card, button, a, input, select, textarea')) return
+  e.preventDefault()
+  ime.focus()
+})
+addEventListener('keydown', (e) => {
+  if (composing) return
+  if (triage.handleKey(e)) {
+    e.preventDefault()
+    return
+  }
+  const routed = router.keydown(e)
+  if (routed === 'forwarded') host.clearSelection() // typing resumes: drop stale highlights
+  if (routed !== 'ignored') e.preventDefault()
+  if (client.state === 'attached') {
+    statusBar.update(host.lastFrame?.session, router.prefixActive ? '^B' : 'NORMAL', spinTick)
+  }
+})
+addEventListener('keyup', (e) => {
+  if (composing || !host.activeKittyEvents()) return
+  if (router.keyup(e) !== 'ignored') e.preventDefault()
+})
+addEventListener('focus', () => {
+  ime.focus()
+  client.sendPaneFocus(true)
+})
+addEventListener('blur', () => client.sendPaneFocus(false))
+$('sidebar-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  actions.toggleSidebar()
+})
+actAsButton($('status-counts'), () => actions.triage())
+$('conn-cmd').addEventListener('click', () => toast.deliver('bmux web'))
+$('fullscreen-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  toggleFullscreen()
+})
+$('reconnect-btn').addEventListener('click', (e) => {
+  e.currentTarget.blur()
+  client.connect()
+})
+
+// Sidebar width drag: same pointer-capture pattern as pane dividers.
+const sbResizer = $('sb-resizer')
+let sbDrag = null
+sbResizer.addEventListener('pointerdown', (e) => {
+  e.preventDefault()
+  try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+  sbDrag = { pointerId: e.pointerId, startX: e.clientX, startW: sidebar.el.offsetWidth }
+  sbResizer.classList.add('dragging')
+})
+addEventListener('pointermove', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  const w = Math.max(160, Math.min(480, sbDrag.startW + e.clientX - sbDrag.startX))
+  sidebar.el.style.width = `${w}px`
+})
+addEventListener('pointerup', (e) => {
+  if (!sbDrag || e.pointerId !== sbDrag.pointerId) return
+  sbResizer.classList.remove('dragging')
+  savePrefs({ sidebarWidth: sidebar.el.offsetWidth })
+  sbDrag = null
+})
+addEventListener('pointercancel', () => {
+  sbResizer.classList.remove('dragging')
+  sbDrag = null
+})
+
+// Test/automation handle.
+window.__bmux = {
+  client, host, router, sidebar, statusBar, triage, toast,
+  BlockHost, TerminalBlock, BlockMeta, BlockKind, KeyRouter, compareVersions,
+  rendererMode,
+  rendererBackend: () => host.blocks.values().next().value?.renderer?.backend ?? (rendererMode === '2d' ? '2d' : null),
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {})
+}
+
+// Restore persisted prefs before the first connect.
+if (Number.isFinite(prefs.fontSize) && prefs.fontSize >= 6 && prefs.fontSize <= 32) fontSizeCss = prefs.fontSize
+if (Number.isFinite(prefs.sidebarWidth)) {
+  sidebar.el.style.width = `${Math.max(160, Math.min(480, Math.round(prefs.sidebarWidth)))}px`
+}
+if (prefs.sidebarVisible === false) sidebar.el.hidden = true
+
+client.start()
+if (themePinned()) applyTheme(prefs.theme) // start() applies the system theme first
+ime.focus()
+"##
+
+pub const WEB_ICON_192_PNG_B64: str = r##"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"##
+
+pub const WEB_ICON_512_PNG_B64: str = r##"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"##

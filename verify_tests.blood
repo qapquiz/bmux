@@ -1,6 +1,7 @@
 /// Formal model-checking (`pkg/verify`) and shrinking property tests for `bmux`'s pure
 /// state machines: `SessionModel` + `LayoutTree` + zoom, `StatusTracker`, `KeyRouter`,
-/// `MouseRouter`, and streaming parsers (`take_line_frame`, `Osc52Scanner`).
+/// `MouseRouter`, streaming parsers (`take_line_frame`, `Osc52Scanner`), and `bmux web`
+/// (`WsDecoder`, `parse_http_request`, and localhost security boundaries).
 namespace bmux
 
 // ============================================================================
@@ -356,8 +357,8 @@ test "verify: SessionModel + LayoutTree + zoom exhaustive safety and conformance
     sp.conform(g, mut sut, verify.ConformOptions { name: "bmux.session.conform" })
 }
 
-test "verify: SessionModel randomized long split/resize/focus_dir/zoom/close preserves layout geometry" {
-    verify.property(verify.TrialOptions { seed: 7501u64, trials: 80u64, name: "bmux.layout.prop" }) { mut t =>
+test "verify: SessionModel randomized long split/resize/focus_dir/zoom/close preserves layout geometry" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 7501u64 + seed, trials: 80u64, name: "bmux.layout.prop" }) { mut t =>
         let m = SessionModel.new("prop")
         let _ = m.create_workspace("main", "sh", "/tmp")
         let stage = Rect.new(27u16, 0u16, 73u16, 23u16)
@@ -1214,8 +1215,8 @@ test "verify: MouseRouter drag/select exclusivity, zoom divider guard, and pane 
 // 5. Streaming Parser Chunk-Split Invariance (verify.property)
 // ============================================================================
 
-test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
-    verify.property(verify.TrialOptions { seed: 9001u64, trials: 120u64, name: "bmux.protocol.chunk" }) { mut t =>
+test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9001u64 + seed, trials: 120u64, name: "bmux.protocol.chunk" }) { mut t =>
         let n_lines = t.uint_span(1u64, 6u64)
         let expected: Vec<str> = []
         let wire = std.bytes.Bytes.new()
@@ -1232,18 +1233,21 @@ test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
             expected.push(move s)
         }
 
-        // Feed the exact same wire bytes in random small chunks (including 0-byte and 1-byte chunks).
+        // Feed the exact same wire bytes in random small chunks (1..5 bytes, plus optional 0-byte polls).
         let raw = wire.view_of()
         let buf = std.bytes.Bytes.new()
         let got: Vec<str> = []
         let pos: u64 = 0u64
         while pos < raw.len() {
-            let step = t.uint_span(0u64, 5u64)
-            let end = std.num.min(pos + step, raw.len())
-            if end > pos {
-                buf.push_bytes(raw[pos..end])
-                pos = end
+            if t.bool() {
+                while take_line_frame(mut buf) is .Some(frame) {
+                    got.push(std.text.from_utf8(frame) ?? "")
+                }
             }
+            let step = t.uint_span(1u64, 5u64)
+            let end = std.num.min(pos + step, raw.len())
+            buf.push_bytes(raw[pos..end])
+            pos = end
             while take_line_frame(mut buf) is .Some(frame) {
                 got.push(std.text.from_utf8(frame) ?? "")
             }
@@ -1252,8 +1256,8 @@ test "verify: take_line_frame is invariant to arbitrary byte chunk boundaries" {
     }
 }
 
-test "verify: Osc52Scanner is invariant to arbitrary byte chunk boundaries (BEL and ST)" {
-    verify.property(verify.TrialOptions { seed: 9002u64, trials: 120u64, name: "bmux.osc52.chunk" }) { mut t =>
+test "verify: Osc52Scanner is invariant to arbitrary byte chunk boundaries (BEL and ST)" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9002u64 + seed, trials: 120u64, name: "bmux.osc52.chunk" }) { mut t =>
         let n_items = t.uint_span(1u64, 4u64)
         let wire = std.bytes.Bytes.new()
         let samples: [str; 4] = ["hello", "bmux copy!", "line1\nline2", "café"]
@@ -1558,8 +1562,8 @@ priv fn make_copy_prop_frame(scroll_offset: u64, scrollback_len: u64, move rows:
     }
 }
 
-test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, and offscreen selection render" {
-    verify.property(verify.TrialOptions { seed: 7502u64, trials: 100u64, name: "bmux.copy_cursor.prop" }) { mut t =>
+test "verify: CopyCursor stays in-bounds across scrollback shifts, Vim motions, and offscreen selection render" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 7502u64 + seed, trials: 100u64, name: "bmux.copy_cursor.prop" }) { mut t =>
         let sb_len: u64 = 6u64
         let scroll_off: u64 = t.uint_span(0u64, sb_len)
         let lines: [str; 6] = [
@@ -2156,7 +2160,7 @@ test "verify: multi-pane wait evaluator (--any/--all/--after-seq/--exit) symmetr
 // 10. Antithesis-Style Simulation (verify.simulate_with + ReachTracker)
 // ============================================================================
 
-test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" {
+test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane auto-scroll (ReachTracker)" (seed: u64) {
     let rt = verify.ReachTracker.new()
     rt.expect(.Always, "rows_fit_height")
     rt.expect(.Always, "scroll_bounds_accurate")
@@ -2173,7 +2177,7 @@ test "verify: scrollable sidebar matches MouseRouter hit-testing and active-pane
 
     let proof = verify.simulate_with(
         "bmux.sidebar.sim",
-        verify.CampaignOptions { seed: 4201u64, trials: 160u64, max_steps: 1u64, name: "bmux.sidebar.sim" },
+        verify.CampaignOptions { seed: 4201u64 + seed, trials: 160u64, max_steps: 1u64, name: "bmux.sidebar.sim" },
         mut rt,
         { mut t: std.Tape, mut tr: verify.ReachTracker =>
             let n_ws = t.uint_span(1u64, 3u64)
@@ -2313,9 +2317,9 @@ priv struct KeyPairInput {
     pub alias: str,
 }
 
-test "verify: parse_key_spec canonical and alias forms match differentially (verify.compare) and never trap" {
+test "verify: parse_key_spec canonical and alias forms match differentially (verify.compare) and never trap" (seed: u64) {
     verify.compare<KeyPairInput, Option<vt.KeyEvent>>(
-        verify.TrialOptions { seed: 5101u64, trials: 160u64, name: "bmux.parse_key.compare" },
+        verify.TrialOptions { seed: 5101u64 + seed, trials: 160u64, name: "bmux.parse_key.compare" },
         { mut t: std.Tape =>
             let kind = t.pick(5u64)
             if kind == 0u64 {
@@ -2360,7 +2364,7 @@ test "verify: parse_key_spec canonical and alias forms match differentially (ver
     )
 
     // Fuzz: arbitrary ASCII/UTF-8 never traps in parse_key_spec or encode_pane_key.
-    verify.property(verify.TrialOptions { seed: 5102u64, trials: 160u64, name: "bmux.parse_key.fuzz" }) { mut t =>
+    verify.property(verify.TrialOptions { seed: 5102u64 + seed, trials: 160u64, name: "bmux.parse_key.fuzz" }) { mut t =>
         let raw = if t.bool() { t.ascii(16u64) } else { t.utf8(12u64) }
         if parse_key_spec(raw) is .Some(ev) {
             let term = vt.Terminal.new(80u64, 24u64)
@@ -2381,8 +2385,8 @@ priv fn collect_wire_split_ids(n: WireLayoutNode, mut out: Vec<(u64, u16)>) {
     }
 }
 
-test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped ratios and disjoint area coverage" {
-    verify.property(verify.TrialOptions { seed: 5301u64, trials: 120u64, name: "bmux.layout.ratio" }) { mut t =>
+test "verify: LayoutTree.to_wire node_ids and set_split_ratio preserve clamped ratios and disjoint area coverage" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 5301u64 + seed, trials: 120u64, name: "bmux.layout.ratio" }) { mut t =>
         let tree = LayoutTree.single(1u64)
         let n_splits = t.uint_span(1u64, 5u64)
         for pid in 2u64..=(n_splits + 1u64) {
@@ -2509,4 +2513,1433 @@ test "verify: fail-first mutation gates prove zoom, liveness, Kitty, paste, pace
         verify.breaks("pacer_sleeps_when_urgent_ready", c5, verify.BreakOptions { kind: .Some(.ConformRefused) }),
         verify.breaks("wait_all_ignores_closed_pane", c6, verify.BreakOptions { kind: .Some(.ConformDrift) }),
     ])
+}
+
+// ============================================================================
+// 13. WsDecoder RFC 6455 State Machine (explore + conform)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WsEvTag {
+    Init,
+    Text,
+    Ping,
+    Pong,
+    Close,
+    NeedMore,
+    ProtocolError,
+    TooLarge,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct WsDecoderAbs {
+    /// Open fragmented Text payload byte count (`0` = idle, `1` = `"a"`, `2` = `"ab"`).
+    pub frag_len: u8,
+    /// `true` once a fatal `ProtocolError`, `TooLarge`, or `Close` has terminated the stream.
+    pub closed: bool,
+    pub last_ev: WsEvTag,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WsDecoderAct {
+    TextSingle,
+    TextFragStart,
+    ContMore,
+    ContFinal,
+    Ping,
+    Pong,
+    Close,
+    UnmaskedText,
+    RsvSet,
+    FragControl,
+    ControlTooBig,
+    BinaryFrame,
+    UnknownDataOp,
+    UnknownCtrlOp,
+    CloseOneByte,
+    InvalidUtf8,
+    InvalidUtf8Cont,
+    TooLargeHeader,
+}
+
+priv fn verify_ws_frame(op: u8, fin: bool, rsv: u8, masked: bool, mask: [u8; 4], payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | (rsv & 0x70u8) | (op & 0x0Fu8)
+    out.push_byte(b0)
+    let mbit: u8 = if masked { 0x80u8 } else { 0u8 }
+    let n = payload.len()
+    if n <= 125u64 {
+        out.push_byte(mbit | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(mbit | 126u8)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(mbit | 127u8)
+        let shift: u64 = 56u64
+        while true {
+            out.push_byte((n >> shift).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+    }
+    if masked {
+        out.push_byte(mask[0u64])
+        out.push_byte(mask[1u64])
+        out.push_byte(mask[2u64])
+        out.push_byte(mask[3u64])
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(payload[i] ^ mask[i % 4u64])
+            i += 1u64
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+priv fn ws_ev_tag_of(ev: WsEvent) -> WsEvTag {
+    match ev {
+        .Text(_) => .Text
+        .Ping(_) => .Ping
+        .Pong(_) => .Pong
+        .Close { .. } => .Close
+        .NeedMore => .NeedMore
+        .ProtocolError(_) => .ProtocolError
+        .TooLarge => .TooLarge
+    }
+}
+
+@derive(Copy)
+priv struct WsDecoderSpec {}
+
+impl verify.Named<WsDecoderAct> for WsDecoderSpec {
+    fn action_name(_m: Self, a: WsDecoderAct) -> str {
+        match a {
+            .TextSingle => "text_single"
+            .TextFragStart => "text_frag_start"
+            .ContMore => "cont_more"
+            .ContFinal => "cont_final"
+            .Ping => "ping"
+            .Pong => "pong"
+            .Close => "close"
+            .UnmaskedText => "unmasked_text"
+            .RsvSet => "rsv_set"
+            .FragControl => "frag_control"
+            .ControlTooBig => "control_too_big"
+            .BinaryFrame => "binary_frame"
+            .UnknownDataOp => "unknown_data_op"
+            .UnknownCtrlOp => "unknown_ctrl_op"
+            .CloseOneByte => "close_one_byte"
+            .InvalidUtf8 => "invalid_utf8"
+            .InvalidUtf8Cont => "invalid_utf8_cont"
+            .TooLargeHeader => "too_large_header"
+        }
+    }
+}
+
+impl verify.Model<WsDecoderAbs, WsDecoderAct> for WsDecoderSpec {
+    fn init(_m: Self, mut out: Vec<WsDecoderAbs>) {
+        out.push(WsDecoderAbs { frag_len: 0u8, closed: false, last_ev: .Init })
+    }
+
+    fn actions(_m: Self, s: WsDecoderAbs, mut out: Vec<WsDecoderAct>) {
+        if s.closed { return }
+        out.push(.TextSingle)
+        out.push(.TextFragStart)
+        if s.frag_len < 2u8 {
+            out.push(.ContMore)
+        }
+        out.push(.ContFinal)
+        out.push(.Ping)
+        out.push(.Pong)
+        out.push(.Close)
+        out.push(.UnmaskedText)
+        out.push(.RsvSet)
+        out.push(.FragControl)
+        out.push(.ControlTooBig)
+        out.push(.BinaryFrame)
+        out.push(.UnknownDataOp)
+        out.push(.UnknownCtrlOp)
+        out.push(.CloseOneByte)
+        out.push(.InvalidUtf8)
+        out.push(.InvalidUtf8Cont)
+        out.push(.TooLargeHeader)
+    }
+
+    fn step(_m: Self, s: WsDecoderAbs, a: WsDecoderAct) -> Option<WsDecoderAbs> {
+        if s.closed { return .None }
+        let next = s
+        match a {
+            .TextSingle => {
+                if s.frag_len == 0u8 {
+                    next.last_ev = .Text
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .TextFragStart => {
+                if s.frag_len == 0u8 {
+                    next.frag_len = 1u8
+                    next.last_ev = .NeedMore
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .ContMore => {
+                if s.frag_len == 1u8 {
+                    next.frag_len = 2u8
+                    next.last_ev = .NeedMore
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .ContFinal => {
+                if s.frag_len > 0u8 {
+                    next.frag_len = 0u8
+                    next.last_ev = .Text
+                } else {
+                    next.closed = true
+                    next.last_ev = .ProtocolError
+                }
+            }
+            .Ping => {
+                // Control frames interleave mid-fragment without disturbing fragment assembly.
+                next.last_ev = .Ping
+            }
+            .Pong => {
+                next.last_ev = .Pong
+            }
+            .Close => {
+                next.closed = true
+                next.last_ev = .Close
+            }
+            .TooLargeHeader => {
+                next.closed = true
+                next.last_ev = .TooLarge
+            }
+            _ => {
+                next.closed = true
+                next.last_ev = .ProtocolError
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WsDecoderAbs, mut broken: Vec<verify.FailureId>) {
+        if s.frag_len > 2u8 {
+            broken.push(verify.FailureId.invariant("ws", .Custom("frag_len_oob")))
+        }
+        if s.last_ev == .Text && (s.frag_len != 0u8 || s.closed) {
+            broken.push(verify.FailureId.invariant("ws", .Custom("text_with_open_frag")))
+        }
+        if s.last_ev == .NeedMore && (s.frag_len == 0u8 || s.closed) {
+            broken.push(verify.FailureId.invariant("ws", .Custom("need_more_without_frag")))
+        }
+        let is_term = s.last_ev == .Close || s.last_ev == .ProtocolError || s.last_ev == .TooLarge
+        if s.closed != is_term {
+            broken.push(verify.FailureId.invariant("ws", .Custom("closed_tag_mismatch")))
+        }
+    }
+}
+
+priv struct WsDecoderSut {
+    pub decoder: WsDecoder,
+    pub frag_len: u8 = 0u8,
+    pub closed: bool = false,
+    pub last_ev: WsEvTag = .Init,
+    pub buggy_skip_mask: bool = false,
+    pub buggy_clear_frag_on_ping: bool = false,
+    pub buggy_unknown_ctrl_as_close: bool = false,
+}
+
+priv fn ws_action_wire(a: WsDecoderAct, mask_unmasked: bool) -> std.bytes.Bytes {
+    let m: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    match a {
+        .TextSingle => verify_ws_frame(0x01u8, true, 0u8, true, m, b"x")
+        .TextFragStart => verify_ws_frame(0x01u8, false, 0u8, true, m, b"a")
+        .ContMore => verify_ws_frame(0x00u8, false, 0u8, true, m, b"b")
+        .ContFinal => verify_ws_frame(0x00u8, true, 0u8, true, m, b"c")
+        .Ping => verify_ws_frame(0x09u8, true, 0u8, true, m, b"p")
+        .Pong => verify_ws_frame(0x0Au8, true, 0u8, true, m, b"q")
+        .Close => verify_ws_frame(0x08u8, true, 0u8, true, m, [0x03u8, 0xE8u8])
+        .UnmaskedText => verify_ws_frame(0x01u8, true, 0u8, mask_unmasked, m, b"x")
+        .RsvSet => verify_ws_frame(0x01u8, true, 0x40u8, true, m, [])
+        .FragControl => verify_ws_frame(0x09u8, false, 0u8, true, m, [])
+        .ControlTooBig => {
+            let big: [u8; 126] = [0x41u8; 126]
+            verify_ws_frame(0x09u8, true, 0u8, true, m, big)
+        }
+        .BinaryFrame => verify_ws_frame(0x02u8, true, 0u8, true, m, b"b")
+        .UnknownDataOp => verify_ws_frame(0x03u8, true, 0u8, true, m, [])
+        .UnknownCtrlOp => verify_ws_frame(0x0Bu8, true, 0u8, true, m, [])
+        .CloseOneByte => verify_ws_frame(0x08u8, true, 0u8, true, m, [0x03u8])
+        .InvalidUtf8 => verify_ws_frame(0x01u8, true, 0u8, true, m, [0xFFu8, 0xFEu8])
+        .InvalidUtf8Cont => verify_ws_frame(0x00u8, true, 0u8, true, m, [0xFFu8, 0xFEu8])
+        .TooLargeHeader => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(0x81u8)
+            out.push_byte(0x80u8 | 127u8)
+            let too_big = MAX_IPC_FRAME_BYTES + 1u64
+            let shift: u64 = 56u64
+            while true {
+                out.push_byte((too_big >> shift).to_u8())
+                if shift == 0u64 { break }
+                shift -= 8u64
+            }
+            out.push_bytes(m)
+            out
+        }
+    }
+}
+
+impl verify.Sut<WsDecoderAbs, WsDecoderAct> for WsDecoderSut {
+    fn reset(mut sut: Self) {
+        sut.decoder = WsDecoder.new()
+        sut.frag_len = 0u8
+        sut.closed = false
+        sut.last_ev = .Init
+    }
+
+    fn apply(mut sut: Self, a: WsDecoderAct) fails { verify.Refused } {
+        if sut.closed { fail verify.Refused {} }
+        let buf = ws_action_wire(a, sut.buggy_skip_mask)
+        let ev = if sut.buggy_unknown_ctrl_as_close && a == .UnknownCtrlOp {
+            // Planted bug mimicking unvalidated reserved control opcodes falling through to Close.
+            WsEvent.Close { code: 1005u16, reason: "" }
+        } else {
+            sut.decoder.decode(mut buf)
+        }
+        if sut.buggy_clear_frag_on_ping && a == .Ping {
+            // Planted bug: interleaved Ping wipes open fragment state.
+            sut.decoder = WsDecoder.new()
+        }
+        let tag = ws_ev_tag_of(ev)
+        sut.last_ev = tag
+        match ev {
+            .Text(txt) => {
+                if buf.len() != 0u64 { fail verify.Refused {} }
+                let want = if a == .TextSingle || a == .UnmaskedText {
+                    "x"
+                } else if sut.frag_len == 1u8 {
+                    "ac"
+                } else {
+                    "abc"
+                }
+                if txt != want { fail verify.Refused {} }
+                sut.frag_len = 0u8
+            }
+            .NeedMore => {
+                if buf.len() != 0u64 { fail verify.Refused {} }
+                if a == .TextFragStart {
+                    sut.frag_len = 1u8
+                } else if a == .ContMore {
+                    sut.frag_len = 2u8
+                } else {
+                    fail verify.Refused {}
+                }
+            }
+            .Ping(p) => {
+                if buf.len() != 0u64 || p.view_of() != b"p" { fail verify.Refused {} }
+            }
+            .Pong(p) => {
+                if buf.len() != 0u64 || p.view_of() != b"q" { fail verify.Refused {} }
+            }
+            .Close { code, reason } => {
+                if a == .Close && (buf.len() != 0u64 || code != 1000u16 || !reason.is_empty()) {
+                    fail verify.Refused {}
+                }
+                sut.closed = true
+            }
+            .ProtocolError(_) | .TooLarge => {
+                sut.closed = true
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> WsDecoderAbs {
+        WsDecoderAbs { frag_len: sut.frag_len, closed: sut.closed, last_ev: sut.last_ev }
+    }
+}
+
+test "verify: WsDecoder RFC 6455 fragmentation, control interleaving, and protocol-error conformance" {
+    let sp = verify.spec<WsDecoderSpec, WsDecoderAbs, WsDecoderAct>(WsDecoderSpec {})
+    let g = sp.explore(verify.ExploreOptions { name: "bmux.web.ws_decoder" })
+    let sut = WsDecoderSut { decoder: WsDecoder.new() }
+    sp.conform(g, mut sut, verify.ConformOptions { name: "bmux.web.ws_decoder.conform" })
+}
+
+// ============================================================================
+// 14. WsDecoder Chunk-Boundary Invariance, Fuzz Robustness & Encoder Checks
+// ============================================================================
+
+priv fn ws_random_mask(mut t: std.Tape) -> [u8; 4] {
+    [
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+        t.uint_span(0u64, 255u64).to_u8(),
+    ]
+}
+
+priv fn ws_drain_events(mut dec: WsDecoder, mut buf: std.bytes.Bytes, mut out: Vec<WsEvent>) -> bool {
+    let limit = buf.len() + 8u64
+    for _ in 0u64..limit {
+        let ev = dec.decode(mut buf)
+        match ev {
+            .NeedMore => return true
+            .ProtocolError(_) | .TooLarge => {
+                out.push(ev)
+                return false
+            }
+            _ => out.push(ev)
+        }
+    }
+    false
+}
+
+test "verify: WsDecoder is invariant to arbitrary byte chunk boundaries (text, fragments, pings, 16-bit lengths)" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9101u64 + seed, trials: 120u64, name: "bmux.web.ws_chunk" }) { mut t =>
+        let wire = std.bytes.Bytes.new()
+        let n_msgs = t.uint_span(1u64, 5u64)
+        let expected_events: u64 = 0u64
+
+        for _ in 0u64..n_msgs {
+            let kind = t.pick(5u64)
+            if kind == 0u64 {
+                // Single small text frame.
+                let txt = t.ascii(16u64)
+                let frame = verify_ws_frame(0x01u8, true, 0u8, true, ws_random_mask(mut t), std.bytes.of_str(txt).view_of())
+                wire.push_bytes(frame.view_of())
+                expected_events += 1u64
+            } else if kind == 1u64 {
+                // 16-bit extended length text frame (126..=260 bytes).
+                let len = t.uint_span(126u64, 260u64)
+                let ch = t.uint_span(65u64, 90u64).to_u8()
+                let payload = Vec.filled(len, ch)
+                let frame = verify_ws_frame(0x01u8, true, 0u8, true, ws_random_mask(mut t), payload.view_of())
+                wire.push_bytes(frame.view_of())
+                expected_events += 1u64
+            } else if kind == 2u64 {
+                // Fragmented text message with interleaved Ping/Pong and UTF-8 split across fragments!
+                // `"café"` = [0x63, 0x61, 0x66, 0xC3, 0xA9]; splitting between 0xC3 and 0xA9 tests reassembly.
+                let f1 = verify_ws_frame(0x01u8, false, 0u8, true, ws_random_mask(mut t), [0x63u8, 0x61u8, 0x66u8, 0xC3u8])
+                wire.push_bytes(f1.view_of())
+                if t.bool() {
+                    let ping = verify_ws_frame(0x09u8, true, 0u8, true, ws_random_mask(mut t), b"hb")
+                    wire.push_bytes(ping.view_of())
+                    expected_events += 1u64
+                }
+                if t.bool() {
+                    let f2 = verify_ws_frame(0x00u8, false, 0u8, true, ws_random_mask(mut t), [0xA9u8, 0x21u8])
+                    wire.push_bytes(f2.view_of())
+                    let pong = verify_ws_frame(0x0Au8, true, 0u8, true, ws_random_mask(mut t), b"ok")
+                    wire.push_bytes(pong.view_of())
+                    expected_events += 1u64
+                    let f3 = verify_ws_frame(0x00u8, true, 0u8, true, ws_random_mask(mut t), b"end")
+                    wire.push_bytes(f3.view_of())
+                } else {
+                    let f2 = verify_ws_frame(0x00u8, true, 0u8, true, ws_random_mask(mut t), [0xA9u8])
+                    wire.push_bytes(f2.view_of())
+                }
+                expected_events += 1u64
+            } else if kind == 3u64 {
+                // Standalone Ping or Pong.
+                let op: u8 = if t.bool() { 0x09u8 } else { 0x0Au8 }
+                let plen = t.uint_span(0u64, 12u64)
+                let p = Vec.filled(plen, 0x70u8)
+                let frame = verify_ws_frame(op, true, 0u8, true, ws_random_mask(mut t), p.view_of())
+                wire.push_bytes(frame.view_of())
+                expected_events += 1u64
+            } else {
+                // Close frame with valid code and UTF-8 reason.
+                let payload = std.bytes.Bytes.new()
+                payload.push_byte(0x03u8)
+                payload.push_byte(0xE8u8)
+                payload.push_str(t.ascii(8u64))
+                let frame = verify_ws_frame(0x08u8, true, 0u8, true, ws_random_mask(mut t), payload.view_of())
+                wire.push_bytes(frame.view_of())
+                expected_events += 1u64
+            }
+        }
+
+        let raw = wire.view_of()
+        let whole_dec = WsDecoder.new()
+        let whole_buf = std.bytes.Bytes.new()
+        whole_buf.push_bytes(raw)
+        let whole_evs: Vec<WsEvent> = []
+        if !ws_drain_events(mut whole_dec, mut whole_buf, mut whole_evs) { return false }
+        if whole_buf.len() != 0u64 || whole_evs.len() != expected_events { return false }
+
+        // Feed the exact same wire bytes in arbitrary chunks (1..7 bytes, plus optional 0-byte polls).
+        let chunk_dec = WsDecoder.new()
+        let chunk_buf = std.bytes.Bytes.new()
+        let chunk_evs: Vec<WsEvent> = []
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            if t.bool() {
+                if !ws_drain_events(mut chunk_dec, mut chunk_buf, mut chunk_evs) { return false }
+            }
+            let step = t.uint_span(1u64, 7u64)
+            let end = std.num.min(pos + step, raw.len())
+            chunk_buf.push_bytes(raw[pos..end])
+            pos = end
+            if !ws_drain_events(mut chunk_dec, mut chunk_buf, mut chunk_evs) { return false }
+        }
+        chunk_evs == whole_evs && chunk_buf.len() == 0u64
+    }
+}
+
+test "verify: WsDecoder arbitrary/corrupted byte streams never trap and terminate cleanly" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9102u64 + seed, trials: 160u64, name: "bmux.web.ws_fuzz" }) { mut t =>
+        let len = t.uint_span(0u64, 48u64)
+        let raw_buf = std.bytes.Bytes.new()
+        for _ in 0u64..len {
+            raw_buf.push_byte(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let raw = raw_buf.view_of()
+
+        // Whole-buffer decode must terminate with strict progress on non-terminal events.
+        let dec = WsDecoder.new()
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(raw)
+        let steps: u64 = 0u64
+        let max_steps = raw.len() + 4u64
+        while steps < max_steps {
+            let before = buf.len()
+            let ev = dec.decode(mut buf)
+            steps += 1u64
+            match ev {
+                .NeedMore | .ProtocolError(_) | .TooLarge => break
+                _ => {
+                    // Valid decoded frame MUST strictly consume bytes from buf.
+                    if buf.len() >= before { return false }
+                }
+            }
+        }
+        if steps >= max_steps { return false }
+
+        // Chunked decode of the same corrupted stream also never traps and terminates.
+        let cdec = WsDecoder.new()
+        let cbuf = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let step = t.uint_span(1u64, 5u64)
+            let end = std.num.min(pos + step, raw.len())
+            cbuf.push_bytes(raw[pos..end])
+            pos = end
+            let terminated = false
+            for _ in 0u64..(cbuf.len() + 4u64) {
+                let before = cbuf.len()
+                let ev = cdec.decode(mut cbuf)
+                match ev {
+                    .NeedMore => break
+                    .ProtocolError(_) | .TooLarge => {
+                        terminated = true
+                        break
+                    }
+                    _ => if cbuf.len() >= before { return false }
+                }
+            }
+            if terminated { break }
+        }
+
+        // Server frame encoders obey RFC 6455 control length caps and UTF-8 close reasons.
+        let reason = t.utf8(160u64)
+        let close_out = std.bytes.Bytes.new()
+        ws_push_close(mut close_out, 1000u16, reason)
+        let cv = close_out.view_of()
+        if cv.len() < 4u64 || cv[0u64] != 0x88u8 { return false }
+        let clen = cv[1u64].to_u64()
+        if clen < 2u64 || clen > 125u64 || cv.len() != 2u64 + clen { return false }
+        // Close reason bytes (after 2-byte status code) must remain valid UTF-8 even after truncation.
+        let _ = std.text.from_utf8_slice(cv[4u64..cv.len()]) catch {
+            std.Malformed { .. } => return false
+        }
+
+        let pong_len = t.uint_span(0u64, 150u64)
+        let pong_out = std.bytes.Bytes.new()
+        ws_push_pong(mut pong_out, Vec.filled(pong_len, 0x5Au8))
+        let pv = pong_out.view_of()
+        let want_plen = std.num.min(pong_len, 125u64)
+        pv.len() == 2u64 + want_plen && pv[0u64] == 0x8Au8 && pv[1u64].to_u64() == want_plen
+    }
+}
+
+// ============================================================================
+// 15. parse_http_request Streaming HTTP/1.1 Parser (verify.property)
+// ============================================================================
+
+test "verify: parse_http_request is invariant to arbitrary byte chunk boundaries and preserves trailing bytes" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9201u64 + seed, trials: 120u64, name: "bmux.web.http_chunk" }) { mut t =>
+        let methods: [str; 3] = ["GET", "HEAD", "POST"]
+        let method = methods[t.pick(3u64)]
+        let paths: [str; 4] = ["/", "/ws", "/api/sessions", "/app.js"]
+        let target = paths[t.pick(4u64)].clone()
+        if t.bool() {
+            let q_alpha = "abcXYZ019_-."
+            let slen = t.uint_span(1u64, 8u64)
+            target.push("?session=")
+            for _ in 0u64..slen {
+                let idx = t.pick(q_alpha.len())
+                target.push(q_alpha[idx..idx + 1u64])
+            }
+            target.push("&v=1")
+        }
+
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(method)
+        wire.push_str(" ")
+        wire.push_str(target)
+        wire.push_str(" HTTP/1.1\r\n")
+
+        let hdr_names: [str; 5] = ["Host", "Origin", "Upgrade", "Connection", "X-Custom"]
+        let hdr_vals: [str; 5] = [
+            "localhost:7680",
+            "http://localhost:7680",
+            "websocket",
+            "keep-alive, Upgrade",
+            "alpha:beta",
+        ]
+        let n_hdrs = t.uint_span(1u64, 5u64)
+        for hi in 0u64..n_hdrs {
+            wire.push_str(hdr_names[hi])
+            wire.push_str(": ")
+            if t.bool() { wire.push_str("  ") }
+            wire.push_str(hdr_vals[hi])
+            if t.bool() { wire.push_str(" ") }
+            wire.push_str("\r\n")
+        }
+        wire.push_str("\r\n")
+        let head_end = wire.len()
+
+        // Optional trailing pipelined HTTP or WebSocket bytes must remain untouched in `buf`.
+        let tail_len = t.uint_span(0u64, 18u64)
+        let expected_tail = std.bytes.Bytes.new()
+        for _ in 0u64..tail_len {
+            let b = t.uint_span(0u64, 255u64).to_u8()
+            wire.push_byte(b)
+            expected_tail.push_byte(b)
+        }
+
+        let raw = wire.view_of()
+        let whole_buf = std.bytes.Bytes.new()
+        whole_buf.push_bytes(raw)
+        let .Parsed(whole_req) = parse_http_request(mut whole_buf) else { return false }
+        if whole_req.method != method || whole_req.target != target || whole_req.version != "HTTP/1.1" {
+            return false
+        }
+        if whole_req.headers.len() != n_hdrs { return false }
+        if whole_buf.view_of() != expected_tail.view_of() { return false }
+
+        // Case-insensitive header lookup matches every generated header.
+        for hi in 0u64..n_hdrs {
+            let got = whole_req.header(std.text.ascii_lower_str(hdr_names[hi])) ?? ""
+            if got != hdr_vals[hi] { return false }
+        }
+
+        // Feed the exact same bytes in arbitrary small chunks (1..6 bytes, plus optional 0-byte polls).
+        let chunk_buf = std.bytes.Bytes.new()
+        let parsed: Option<HttpRequest> = .None
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            if parsed is .None && t.bool() {
+                if !(parse_http_request(mut chunk_buf) is .Incomplete) || chunk_buf.len() != pos {
+                    return false
+                }
+            }
+            let step = t.uint_span(1u64, 6u64)
+            let end = std.num.min(pos + step, raw.len())
+            chunk_buf.push_bytes(raw[pos..end])
+            pos = end
+            if parsed is .None {
+                let res = parse_http_request(mut chunk_buf)
+                if pos < head_end {
+                    // Must stay `.Incomplete` without consuming bytes before `\r\n\r\n` arrives.
+                    if !(res is .Incomplete) || chunk_buf.len() != pos { return false }
+                } else {
+                    let .Parsed(req) = res else { return false }
+                    parsed = .Some(req)
+                }
+            }
+        }
+        let .Some(chunk_req) = parsed else { return false }
+        chunk_req == whole_req && chunk_buf.view_of() == expected_tail.view_of()
+    }
+}
+
+test "verify: parse_http_request never traps on arbitrary inputs and enforces header size bounds" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9202u64 + seed, trials: 140u64, name: "bmux.web.http_fuzz" }) { mut t =>
+        let mode = t.pick(5u64)
+        if mode == 0u64 {
+            // Pure random binary bytes.
+            let len = t.uint_span(0u64, 64u64)
+            let buf = std.bytes.Bytes.new()
+            for _ in 0u64..len { buf.push_byte(t.uint_span(0u64, 255u64).to_u8()) }
+            let _ = parse_http_request(mut buf)
+            return true
+        }
+        if mode == 1u64 {
+            // Random ASCII/UTF-8 terminated with `\r\n\r\n`.
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(if t.bool() { t.ascii(48u64) } else { t.utf8(32u64) })
+            buf.push_str("\r\n\r\n")
+            let _ = parse_http_request(mut buf)
+            return true
+        }
+        if mode == 2u64 {
+            // RFC 9112 smuggling check: whitespace before header colon must be `.Malformed`.
+            let pad = if t.bool() { " " } else { "\t" }
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("GET / HTTP/1.1\r\nHost")
+            buf.push_str(pad)
+            buf.push_str(": localhost\r\n\r\n")
+            return parse_http_request(mut buf) is .Malformed
+        }
+        if mode == 3u64 {
+            // Empty method or empty target must be `.Malformed`.
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(if t.bool() { " / HTTP/1.1\r\nHost: x\r\n\r\n" } else { "GET  HTTP/1.1\r\nHost: x\r\n\r\n" })
+            return parse_http_request(mut buf) is .Malformed
+        }
+        // Oversized header buffers (> WEB_MAX_HEADER_BYTES = 32_768) must return `.TooLarge`.
+        let over = t.uint_span(1u64, 64u64)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("GET / HTTP/1.1\r\nX-Pad: ")
+        let fill_len = 32_768u64 + over
+        let fill = Vec.filled(fill_len, 0x61u8)
+        buf.push_bytes(fill.view_of())
+        if t.bool() { buf.push_str("\r\n\r\n") }
+        parse_http_request(mut buf) is .TooLarge
+    }
+}
+
+// ============================================================================
+// 16. Web Security Boundary Invariants (Origin, Host, Path/Query, Tokens)
+// ============================================================================
+
+priv fn web_origin_policy_holds(mut t: std.Tape, allow_fn: |str, u16| -> bool) -> bool {
+    let port = t.uint_span(1u64, 65_535u64).to_u16()
+    let p_str = ""
+    std.text.push_u64(mut p_str, port.to_u64())
+    let ok_local = "http://localhost:$p_str"
+    let ok_ip = "http://127.0.0.1:$p_str"
+
+    // Exact allowlist entries MUST be accepted.
+    if !allow_fn(ok_local, port) || !allow_fn(ok_ip, port) { return false }
+
+    // Adversarial variants MUST all be rejected.
+    let other_port: u16 = if port == 65_535u16 { 1u16 } else { port + 1u16 }
+    let op_str = ""
+    std.text.push_u64(mut op_str, other_port.to_u64())
+    let bads: [str; 18] = [
+        "",
+        "null",
+        "https://localhost:$p_str",
+        "https://127.0.0.1:$p_str",
+        "ws://localhost:$p_str",
+        "HTTP://localhost:$p_str",
+        "http://LOCALHOST:$p_str",
+        "http://localhost.evil:$p_str",
+        "http://localhost:$p_str.evil",
+        "http://localhost:${p_str}0",
+        "http://127.0.0.1:${p_str}9",
+        "http://evil.localhost:$p_str",
+        "http://localhost:$p_str@evil.com",
+        "http://user@localhost:$p_str",
+        "http://localhost:$p_str/",
+        "http://127.0.0.1:$p_str/ws",
+        "http://localhost:$op_str",
+        " http://localhost:$p_str",
+    ]
+    for b in bads {
+        if allow_fn(b, port) { return false }
+    }
+    if allow_fn("http://localhost:$p_str ", port) { return false }
+    if allow_fn("http://localhost:$p_str\r\n", port) { return false }
+
+    // Arbitrary fuzzed string may be accepted ONLY if it equals one of the two exact strings.
+    let fuzz = if t.bool() { t.ascii(32u64) } else { t.utf8(24u64) }
+    allow_fn(fuzz, port) == (fuzz == ok_local || fuzz == ok_ip)
+}
+
+test "verify: web_origin_allowed is strictly fail-closed on exact localhost/127.0.0.1 origin" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9301u64 + seed, trials: 160u64, name: "bmux.web.origin" }) { mut t =>
+        web_origin_policy_holds(mut t, { o, p => web_origin_allowed(o, p) })
+    }
+}
+
+test "verify: web_host_addr enforces strict IPv4 loopback-only bind policy" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9302u64 + seed, trials: 160u64, name: "bmux.web.host" }) { mut t =>
+        // Empty and "localhost" always map to 127.0.0.1.
+        if web_host_addr("") != .Ok(std.sys.Ipv4Addr.LOCALHOST) { return false }
+        if web_host_addr("localhost") != .Ok(std.sys.Ipv4Addr.LOCALHOST) { return false }
+
+        // Any valid 127.b.c.d is accepted with exact octets.
+        let b = t.uint_span(0u64, 255u64).to_u8()
+        let c = t.uint_span(0u64, 255u64).to_u8()
+        let d = t.uint_span(0u64, 255u64).to_u8()
+        let lo_str = "127.$b.$c.$d"
+        let .Ok(lo_ip) = web_host_addr(lo_str) else { return false }
+        let o = lo_ip.octets()
+        if o[0u64] != 127u8 || o[1u64] != b || o[2u64] != c || o[3u64] != d { return false }
+
+        // Any non-127 IPv4 address MUST be refused.
+        let a = t.uint_span(0u64, 255u64).to_u8()
+        let non_lo_a: u8 = if a == 127u8 { 128u8 } else { a }
+        if !(web_host_addr("$non_lo_a.$b.$c.$d") is .Err) { return false }
+
+        // IPv6, hostnames, port-suffixed, and whitespace-padded strings MUST be refused.
+        let bads: [str; 8] = [
+            "0.0.0.0",
+            "::1",
+            "[::1]",
+            "localhost.localdomain",
+            "127.0.0.1:7680",
+            " 127.0.0.1",
+            "localhost ",
+            "LOCALHOST",
+        ]
+        for bad in bads {
+            if !(web_host_addr(bad) is .Err) { return false }
+        }
+
+        // Arbitrary strings never trap and only return `.Ok` with first octet 127.
+        let fuzz = if t.bool() { t.ascii(24u64) } else { t.utf8(16u64) }
+        match web_host_addr(fuzz) {
+            .Ok(ip) => ip.octets()[0u64] == 127u8
+            .Err(_) => true
+        }
+    }
+}
+
+test "verify: http_path, web_query_param, and http_has_token preserve invariants and never trap" (seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9303u64 + seed, trials: 160u64, name: "bmux.web.http_helpers" }) { mut t =>
+        // 1. http_path invariants on arbitrary strings.
+        let raw_target = if t.bool() { t.ascii(32u64) } else { t.utf8(24u64) }
+        let p = http_path(raw_target)
+        if p.contains("?") || !raw_target.starts_with(p) { return false }
+        if !raw_target.contains("?") && p != raw_target { return false }
+
+        // 2. web_query_param round-trip & malformed-percent safety.
+        let raw_key = t.ascii(10u64)
+        let _ = web_query_param(raw_target, raw_key)
+        let vals: [str; 5] = ["dev", "a+b", "my%20sess", "x%2Fy", ""]
+        let wants: [str; 5] = ["dev", "a+b", "my sess", "x/y", ""]
+        let vi = t.pick(5u64)
+        let q_target = "/ws?other=1&session=${vals[vi]}&tail=z"
+        if http_path(q_target) != "/ws" { return false }
+        if web_query_param(q_target, "session") != .Some(wants[vi].clone()) { return false }
+        if !(web_query_param(q_target, "missing") is .None) { return false }
+        // Malformed percent escapes must decode lossily without trapping.
+        let _ = web_query_param("/ws?session=%ZZ%2%", "session")
+
+        // 3. http_has_token invariants: case-insensitive in both args, exact comma-token match.
+        if http_has_token(raw_target, "") { return false }
+        let toks: [str; 4] = ["upgrade", "websocket", "keep-alive", "close"]
+        let tok_upper: [str; 4] = ["UPGRADE", "WebSocket", "Keep-Alive", "CLOSE"]
+        let ti = t.pick(4u64)
+        let hdr = "foo,  ${tok_upper[ti]} , bar"
+        if !http_has_token(hdr, toks[ti]) { return false }
+        if !http_has_token(hdr, tok_upper[ti]) { return false }
+        if http_has_token("foo, ${toks[ti]}x, bar", toks[ti]) { return false }
+        let _ = http_has_token(raw_target, raw_key)
+        true
+    }
+}
+
+// ============================================================================
+// 17. Fail-First Mutation Gates for bmux web (verify.breaks + assert_all_break)
+// ============================================================================
+
+test "verify: fail-first mutation gates prove web.blood WS, fragmentation, and Origin specs catch planted bugs" {
+    let ws_sp = verify.spec<WsDecoderSpec, WsDecoderAbs, WsDecoderAct>(WsDecoderSpec {})
+    let ws_g = ws_sp.explore(verify.ExploreOptions { name: "mutant.web.ws" })
+
+    let bad_mask = WsDecoderSut { decoder: WsDecoder.new(), buggy_skip_mask: true }
+    let c_mask = ws_sp.try_conform(ws_g, mut bad_mask, verify.ConformOptions { name: "mutant.web.ws_mask" })
+
+    let bad_ping = WsDecoderSut { decoder: WsDecoder.new(), buggy_clear_frag_on_ping: true }
+    let c_ping = ws_sp.try_conform(ws_g, mut bad_ping, verify.ConformOptions { name: "mutant.web.ws_ping_frag" })
+
+    let bad_ctrl = WsDecoderSut { decoder: WsDecoder.new(), buggy_unknown_ctrl_as_close: true }
+    let c_ctrl = ws_sp.try_conform(ws_g, mut bad_ctrl, verify.ConformOptions { name: "mutant.web.ws_ctrl_op" })
+
+    // Planted bug: lax prefix-based Origin check accepts `http://localhost:<port>.evil` and trailing paths.
+    let p_origin = verify.check(verify.TrialOptions { seed: 9401u64, trials: 40u64, name: "mutant.web.origin" }) { mut t =>
+        web_origin_policy_holds(mut t, { origin, port =>
+            let ps = ""
+            std.text.push_u64(mut ps, port.to_u64())
+            origin.starts_with("http://localhost:$ps") || origin.starts_with("http://127.0.0.1:$ps")
+        })
+    }
+
+    verify.assert_all_break([
+        verify.breaks("ws_missing_mask_check", c_mask, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("ws_ping_corrupts_fragment", c_ping, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("ws_unknown_ctrl_as_close", c_ctrl, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("lax_origin_prefix", p_origin, verify.BreakOptions {}),
+    ])
+}
+
+// ============================================================================
+// 18. FrameDelta Diff / Apply Round-Trip Property (P4.1)
+// ============================================================================
+
+priv fn apply_frame_response(
+    move current: Option<RenderFrame>,
+    move resp_opt: Option<IpcResponse>,
+) -> Option<RenderFrame> {
+    let .Some(resp) = resp_opt else { return move current }
+    match move resp {
+        .Frame(full) => .Some(move full)
+        .FrameDelta(delta) => {
+            let .Some(base) = current else { return .None }
+            base.seq = delta.seq
+            for pd in delta.panes {
+                if pd.row_idx.len() != pd.rows.len() { return .None }
+                let pi: u64 = 0u64
+                while pi < base.panes.len() && base.panes[pi].pane_id != pd.pane_id {
+                    pi += 1u64
+                }
+                if pi == base.panes.len() { return .None }
+                base.panes[pi].cursor_visible = pd.cursor_visible
+                base.panes[pi].cursor_row = pd.cursor_row
+                base.panes[pi].cursor_col = pd.cursor_col
+                base.panes[pi].cursor_shape = pd.cursor_shape
+                base.panes[pi].scrollback_len = pd.scrollback_len
+                base.panes[pi].scroll_offset = pd.scroll_offset
+                base.panes[pi].mouse_tracking = pd.mouse_tracking
+                base.panes[pi].alt_screen = pd.alt_screen
+                base.panes[pi].kitty_event_types = pd.kitty_event_types
+                for j in 0u64..pd.row_idx.len() {
+                    let ri = pd.row_idx[j]
+                    if ri >= base.panes[pi].rows.len() { return .None }
+                    base.panes[pi].rows[ri] = pd.rows[j].clone()
+                }
+            }
+            .Some(move base)
+        }
+        _ => .None
+    }
+}
+
+priv fn make_prop_row(seed_val: u64, with_link: bool) -> WireRow {
+    let colors: [WireColor; 3] = [
+        .Default,
+        .Indexed((seed_val % 16u64).to_u8()),
+        .Rgb { r: (seed_val * 37u64 % 256u64).to_u8(), g: (seed_val * 73u64 % 256u64).to_u8(), b: 190u8 },
+    ]
+    let ci = seed_val % 3u64
+    WireRow {
+        bg_spans: if seed_val % 2u64 == 0u64 { [WireBgSpan { start_col: 0u64, end_col: 6u64, color: colors[ci] }] } else { [] },
+        runs: [WireRun {
+            start_col: 0u64,
+            text: "line-${seed_val}",
+            fg: colors[(ci + 1u64) % 3u64],
+            bg: colors[ci],
+            attrs: (seed_val % 8u64).to_u16(),
+        }],
+        links: if with_link { [WireLinkSpan { start_col: 0u64, end_col: 5u64, uri: "https://example.com/${seed_val}" }] } else { [] },
+    }
+}
+
+priv fn make_prop_pane(pid: u64, rect: Rect, n_rows: u64, base_val: u64) -> WirePaneFrame {
+    let rows: Vec<WireRow> = []
+    for r in 0u64..n_rows {
+        rows.push(make_prop_row(base_val + r, (base_val + r) % 3u64 == 0u64))
+    }
+    WirePaneFrame {
+        pane_id: pid,
+        rect,
+        cursor_visible: true,
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        cursor_shape: 2u8,
+        scrollback_len: 10u64,
+        scroll_offset: 0u64,
+        mouse_tracking: 0u8,
+        alt_screen: false,
+        kitty_event_types: false,
+        rows: move rows,
+    }
+}
+
+priv fn make_prop_pane_view(pid: u64, rows: u64, cols: u64, state_idx: u64) -> PaneView {
+    let states: [AgentState; 4] = [.Idle, .Working, .Blocked, .Done]
+    let sum = StatusTracker.new().summarize_pane(pid)
+    sum.state = states[state_idx % 4u64]
+    PaneView {
+        id: pid,
+        workspace_id: 1u64,
+        title: "pane-${pid}",
+        cwd: "/tmp",
+        command: "sh",
+        alive: true,
+        exit_code: .None,
+        rows,
+        cols,
+        status: sum,
+        created_at_ms: 100u64,
+        last_output_ms: 100u64,
+        idle_ms: 0u64,
+        status_age_ms: 0u64,
+    }
+}
+
+test "verify: FrameDelta diff/apply round-trip reconstructs every RenderFrame field"(seed: u64) {
+    verify.property(verify.TrialOptions { seed: 9501u64 + seed, trials: 80u64, name: "bmux.protocol.frame_delta_roundtrip" }) { mut t =>
+        let expected = RenderFrame {
+            seq: 1u64,
+            cols: 80u16,
+            rows: 24u16,
+            sidebar_visible: false,
+            sidebar_width: 0u16,
+            session: SessionSnapshot {
+                session_name: "prop",
+                pid: 42u32,
+                active_ws: .Some(1u64),
+                active_pane: .Some(1u64),
+                attention_pane: .None,
+                outer_osc7501: "",
+                workspaces: [WorkspaceView {
+                    id: 1u64,
+                    name: "main",
+                    active_pane: .Some(1u64),
+                    zoomed_pane: .None,
+                    pane_ids: [1u64],
+                }],
+                panes: [make_prop_pane_view(1u64, 24u64, 80u64, 0u64)],
+            },
+            layout_tree: .Some(.Leaf { pane_id: 1u64 }),
+            dividers: [],
+            panes: [make_prop_pane(1u64, Rect.new(0u16, 0u16, 80u16, 24u16), 4u64, 1u64)],
+        }
+
+        let prev_cache: Option<RenderFrame> = .None
+        let client_frame: Option<RenderFrame> = .None
+        let last_emitted_seq: u64 = 0u64
+        let steps = t.uint_span(4u64, 10u64)
+
+        for step in 0u64..steps {
+            expected.seq = step + 1u64
+
+            // Volatile wall-clock timers mutate on every step and must not force full frames.
+            for pi in 0u64..expected.session.panes.len() {
+                expected.session.panes[pi].last_output_ms = t.uint_span(0u64, 50_000u64)
+                expected.session.panes[pi].idle_ms = t.uint_span(0u64, 50_000u64)
+                expected.session.panes[pi].status_age_ms = t.uint_span(0u64, 50_000u64)
+            }
+
+            if step > 0u64 {
+                let kind = t.uint_span(0u64, 9u64)
+                if kind <= 1u64 {
+                    // No semantic/content change -> diff_render_frame must skip (.None).
+                } else if kind <= 4u64 {
+                    // Mutate 1..all rows across panes.
+                    let pi = t.pick(expected.panes.len())
+                    let n_rows = expected.panes[pi].rows.len()
+                    if n_rows > 0u64 {
+                        let edits = t.uint_span(1u64, n_rows)
+                        for _ in 0u64..edits {
+                            let ri = t.pick(n_rows)
+                            expected.panes[pi].rows[ri] = make_prop_row(t.uint_span(1u64, 500u64), t.bool())
+                        }
+                    }
+                } else if kind <= 6u64 {
+                    // Mutate pane metadata (cursor, scroll, mouse, alt_screen, kitty_event_types) only.
+                    let pi = t.pick(expected.panes.len())
+                    let field_k = t.uint_span(0u64, 7u64)
+                    if field_k == 0u64 {
+                        expected.panes[pi].cursor_visible = !expected.panes[pi].cursor_visible
+                    } else if field_k == 1u64 {
+                        expected.panes[pi].cursor_row = t.uint_span(0u64, 5u64)
+                        expected.panes[pi].cursor_col = t.uint_span(0u64, 40u64)
+                    } else if field_k == 2u64 {
+                        expected.panes[pi].cursor_shape = t.uint_span(0u64, 6u64).to_u8()
+                    } else if field_k == 3u64 {
+                        expected.panes[pi].scrollback_len = t.uint_span(0u64, 500u64)
+                    } else if field_k == 4u64 {
+                        expected.panes[pi].scroll_offset = t.uint_span(0u64, 100u64)
+                    } else if field_k == 5u64 {
+                        expected.panes[pi].mouse_tracking = t.uint_span(0u64, 4u64).to_u8()
+                    } else if field_k == 6u64 {
+                        expected.panes[pi].alt_screen = !expected.panes[pi].alt_screen
+                    } else {
+                        expected.panes[pi].kitty_event_types = !expected.panes[pi].kitty_event_types
+                    }
+                } else {
+                    // Structural change: dimensions, session semantic fields, layout_tree, pane set/order, rect, or row count.
+                    let struct_k = t.uint_span(0u64, 5u64)
+                    if struct_k == 0u64 {
+                        expected.cols = if expected.cols == 80u16 { 100u16 } else { 80u16 }
+                        expected.rows = if expected.rows == 24u16 { 30u16 } else { 24u16 }
+                        expected.sidebar_visible = !expected.sidebar_visible
+                        expected.sidebar_width = if expected.sidebar_visible { 26u16 } else { 0u16 }
+                    } else if struct_k == 1u64 {
+                        let st = t.uint_span(0u64, 3u64)
+                        let pv = make_prop_pane_view(1u64, 24u64, 80u64, st)
+                        pv.title = if t.bool() { "pane-a" } else { "pane-b" }
+                        expected.session.panes[0u64] = pv
+                    } else if struct_k == 2u64 {
+                        // Toggle between 1-pane and 2-pane layout (with dividers + layout_tree).
+                        if expected.panes.len() == 1u64 {
+                            expected.panes[0u64].rect = Rect.new(0u16, 0u16, 40u16, 24u16)
+                            expected.panes.push(make_prop_pane(2u64, Rect.new(41u16, 0u16, 39u16, 24u16), 4u64, 50u64))
+                            expected.session.workspaces[0u64].pane_ids = [1u64, 2u64]
+                            expected.session.panes.push(make_prop_pane_view(2u64, 24u64, 39u64, 1u64))
+                            expected.layout_tree = .Some(.Split {
+                                node_id: 0u64,
+                                axis: .Horizontal,
+                                ratio_permille: 500u16,
+                                first: .Leaf { pane_id: 1u64 },
+                                second: .Leaf { pane_id: 2u64 },
+                            })
+                            expected.dividers = [Divider { axis: .Horizontal, x: 40u16, y: 0u16, len: 24u16 }]
+                        } else {
+                            expected.panes = [make_prop_pane(1u64, Rect.new(0u16, 0u16, 80u16, 24u16), 4u64, 1u64)]
+                            expected.session.workspaces[0u64].pane_ids = [1u64]
+                            expected.session.active_pane = .Some(1u64)
+                            expected.session.panes = [make_prop_pane_view(1u64, 24u64, 80u64, 0u64)]
+                            expected.layout_tree = .Some(.Leaf { pane_id: 1u64 })
+                            expected.dividers = []
+                        }
+                    } else if struct_k == 3u64 && expected.panes.len() == 2u64 {
+                        // Swap pane order and active_pane.
+                        let p0 = expected.panes[0u64].clone()
+                        expected.panes[0u64] = expected.panes[1u64].clone()
+                        expected.panes[1u64] = move p0
+                        expected.session.active_pane = .Some(expected.panes[0u64].pane_id)
+                    } else if struct_k == 4u64 {
+                        let pi = t.pick(expected.panes.len())
+                        expected.panes[pi].rect.w = if expected.panes[pi].rect.w == 40u16 { 42u16 } else { 40u16 }
+                    } else {
+                        let pi = t.pick(expected.panes.len())
+                        let new_len = t.uint_span(2u64, 6u64)
+                        let new_rows: Vec<WireRow> = []
+                        for r in 0u64..new_len {
+                            new_rows.push(make_prop_row(t.uint_span(1u64, 500u64) + r, t.bool()))
+                        }
+                        expected.panes[pi].rows = move new_rows
+                    }
+                }
+            }
+
+            let (resp_opt, next_cache) = diff_render_frame(
+                std.mem.take(mut prev_cache),
+                expected.clone(),
+            )
+            prev_cache = .Some(move next_cache)
+            if resp_opt is .Some(_) { last_emitted_seq = expected.seq }
+
+            client_frame = apply_frame_response(move client_frame, move resp_opt)
+            let .Some(actual) = client_frame else { return false }
+
+            let want = expected.clone()
+            want.seq = last_emitted_seq
+            want.session = normalize_session_identity(want.session)
+            let got = actual.clone()
+            got.session = normalize_session_identity(got.session)
+            if got != want { return false }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 19. Binary FrameDelta v1 Reference Decoder & Codec Property (P4.2)
+// ============================================================================
+
+priv fn bin_read_u8(data: [u8], mut pos: u64) -> Result<u8, str> {
+    if pos >= data.len() { return .Err("unexpected EOF") }
+    let b = data[pos]
+    pos += 1u64
+    .Ok(b)
+}
+
+priv fn bin_read_uvar(data: [u8], mut pos: u64) -> Result<u64, str> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u64 = 0u64
+    while count < 10u64 {
+        if pos >= data.len() { return .Err("truncated uvar") }
+        let b = data[pos]
+        pos += 1u64
+        let low = (b & 0x7Fu8).to_u64()
+        if count == 9u64 && low > 1u64 {
+            return .Err("uvar overflow (>64 bits)")
+        }
+        val |= low << shift
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(val)
+        }
+        shift += 7u64
+        count += 1u64
+    }
+    .Err("uvar overflow (>10 bytes)")
+}
+
+priv fn bin_read_color(data: [u8], mut pos: u64) -> Result<WireColor, str> {
+    let tag = bin_read_u8(data, mut pos)?
+    match tag {
+        0x00u8 => .Ok(.Default)
+        0x01u8 => {
+            let idx = bin_read_u8(data, mut pos)?
+            .Ok(.Indexed(idx))
+        }
+        0x02u8 => {
+            let r = bin_read_u8(data, mut pos)?
+            let g = bin_read_u8(data, mut pos)?
+            let b = bin_read_u8(data, mut pos)?
+            .Ok(.Rgb { r, g, b })
+        }
+        _ => .Err("invalid WireColor tag")
+    }
+}
+
+priv fn bin_read_utf8(data: [u8], mut pos: u64) -> Result<str, str> {
+    let len = bin_read_uvar(data, mut pos)?
+    if len > data.len() - pos { return .Err("truncated string") }
+    let s = std.text.from_utf8_slice(data[pos..pos + len]) catch {
+        std.Malformed { .. } => return .Err("invalid utf-8")
+    }
+    pos += len
+    .Ok(s)
+}
+
+/// Reference Blood decoder for `BMUX Binary FrameDelta v1` (test-only; never exported).
+priv fn decode_frame_delta_bin(data: [u8]) -> Result<FrameDelta, str> {
+    let pos: u64 = 0u64
+    let magic = bin_read_u8(data, mut pos)?
+    if magic != 0x42u8 { return .Err("bad magic") }
+    let version = bin_read_u8(data, mut pos)?
+    if version != 0x01u8 { return .Err("unsupported version") }
+    let seq = bin_read_uvar(data, mut pos)?
+    let pane_count = bin_read_uvar(data, mut pos)?
+
+    let panes: Vec<WirePaneDelta> = []
+    for _ in 0u64..pane_count {
+        let pane_id = bin_read_uvar(data, mut pos)?
+        let flags = bin_read_u8(data, mut pos)?
+        if (flags & 0xF8u8) != 0u8 { return .Err("non-zero reserved pane flags") }
+        let cursor_shape = bin_read_u8(data, mut pos)?
+        let mouse_tracking = bin_read_u8(data, mut pos)?
+        let cursor_row = bin_read_uvar(data, mut pos)?
+        let cursor_col = bin_read_uvar(data, mut pos)?
+        let scrollback_len = bin_read_uvar(data, mut pos)?
+        let scroll_offset = bin_read_uvar(data, mut pos)?
+        let row_count = bin_read_uvar(data, mut pos)?
+
+        let row_idx: Vec<u64> = []
+        let rows: Vec<WireRow> = []
+        for _ in 0u64..row_count {
+            let idx = bin_read_uvar(data, mut pos)?
+            let rflags = bin_read_u8(data, mut pos)?
+            if (rflags & 0xF8u8) != 0u8 { return .Err("non-zero reserved row flags") }
+
+            let bg_spans: Vec<WireBgSpan> = []
+            if (rflags & 0x01u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let end_col = bin_read_uvar(data, mut pos)?
+                    let color = bin_read_color(data, mut pos)?
+                    bg_spans.push(WireBgSpan { start_col, end_col, color })
+                }
+            }
+
+            let runs: Vec<WireRun> = []
+            if (rflags & 0x02u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let attrs_u64 = bin_read_uvar(data, mut pos)?
+                    if attrs_u64 > 65_535u64 { return .Err("attrs overflow (>65535)") }
+                    let fg = bin_read_color(data, mut pos)?
+                    let bg = bin_read_color(data, mut pos)?
+                    let text = bin_read_utf8(data, mut pos)?
+                    runs.push(WireRun { start_col, text, fg, bg, attrs: attrs_u64.to_u16() })
+                }
+            }
+
+            let links: Vec<WireLinkSpan> = []
+            if (rflags & 0x04u8) != 0u8 {
+                let n = bin_read_uvar(data, mut pos)?
+                for _ in 0u64..n {
+                    let start_col = bin_read_uvar(data, mut pos)?
+                    let end_col = bin_read_uvar(data, mut pos)?
+                    let uri = bin_read_utf8(data, mut pos)?
+                    links.push(WireLinkSpan { start_col, end_col, uri })
+                }
+            }
+
+            row_idx.push(idx)
+            rows.push(WireRow { bg_spans: move bg_spans, runs: move runs, links: move links })
+        }
+
+        panes.push(WirePaneDelta {
+            pane_id,
+            cursor_visible: (flags & 0x01u8) != 0u8,
+            cursor_row,
+            cursor_col,
+            cursor_shape,
+            scrollback_len,
+            scroll_offset,
+            mouse_tracking,
+            alt_screen: (flags & 0x02u8) != 0u8,
+            kitty_event_types: (flags & 0x04u8) != 0u8,
+            row_idx: move row_idx,
+            rows: move rows,
+        })
+    }
+
+    if pos != data.len() { return .Err("trailing bytes") }
+    .Ok(FrameDelta { seq, panes: move panes })
+}
+
+priv fn gen_wire_color(mut t: std.Tape) -> WireColor {
+    let kind = t.pick(3u64)
+    if kind == 0u64 { return .Default }
+    if kind == 1u64 { return .Indexed(t.uint_span(0u64, 255u64).to_u8()) }
+    .Rgb {
+        r: t.uint_span(0u64, 255u64).to_u8(),
+        g: t.uint_span(0u64, 255u64).to_u8(),
+        b: t.uint_span(0u64, 255u64).to_u8(),
+    }
+}
+
+priv fn gen_uvar_u64(mut t: std.Tape) -> u64 {
+    let tier = t.pick(4u64)
+    if tier == 0u64 { return t.uint_span(0u64, 127u64) }
+    if tier == 1u64 { return t.uint_span(128u64, 65_535u64) }
+    if tier == 2u64 { return 5_000_000_000u64 + t.uint_span(0u64, 1_000_000u64) }
+    std.u64.MAX - t.uint_span(0u64, 1000u64)
+}
+
+test "verify: binary FrameDelta codec round-trips arbitrary deltas and rejects corruption"(seed: u64) {
+    // Reject reserved pane flags (bit 3 = 0x08) and invalid WireColor tag (0x03).
+    let bad_flags = std.bytes.Bytes.new()
+    bad_flags.push_bytes([0x42u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x08u8])
+    bad_flags.push_bytes([0u8; 7])
+    assert decode_frame_delta_bin(bad_flags.view_of()) is .Err
+
+    let bad_color = std.bytes.Bytes.new()
+    bad_color.push_bytes([0x42u8, 0x01u8, 0x01u8, 0x01u8])
+    bad_color.push_bytes([0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])
+    bad_color.push_bytes([0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x03u8])
+    assert decode_frame_delta_bin(bad_color.view_of()) is .Err
+
+    verify.property(verify.TrialOptions { seed: 9601u64 + seed, trials: 120u64, name: "bmux.protocol.bin_frame_delta" }) { mut t =>
+        let n_panes = t.uint_span(0u64, 3u64)
+        let panes: Vec<WirePaneDelta> = []
+        let has_non_empty_row = false
+
+        for _ in 0u64..n_panes {
+            let n_rows = if t.bool() { 0u64 } else { t.uint_span(0u64, 4u64) }
+            let row_idx: Vec<u64> = []
+            let rows: Vec<WireRow> = []
+            for ri in 0u64..n_rows {
+                row_idx.push(ri * t.uint_span(1u64, 4u64))
+                let is_empty = t.bool()
+                if is_empty {
+                    rows.push(WireRow { bg_spans: [], runs: [], links: [] })
+                } else {
+                    has_non_empty_row = true
+                    let bg_spans: Vec<WireBgSpan> = []
+                    let n_bg = t.uint_span(0u64, 2u64)
+                    for _ in 0u64..n_bg {
+                        let s = t.uint_span(0u64, 80u64)
+                        bg_spans.push(WireBgSpan {
+                            start_col: s,
+                            end_col: s + t.uint_span(1u64, 40u64),
+                            color: gen_wire_color(mut t),
+                        })
+                    }
+                    let runs: Vec<WireRun> = []
+                    let n_runs = t.uint_span(0u64, 2u64)
+                    for _ in 0u64..n_runs {
+                        let text = if t.bool() { t.utf8(18u64) } else { t.ascii(16u64) }
+                        runs.push(WireRun {
+                            start_col: t.uint_span(0u64, 120u64),
+                            text,
+                            fg: gen_wire_color(mut t),
+                            bg: gen_wire_color(mut t),
+                            attrs: t.uint_span(0u64, 1023u64).to_u16(),
+                        })
+                    }
+                    let links: Vec<WireLinkSpan> = []
+                    if t.bool() {
+                        let s = t.uint_span(0u64, 40u64)
+                        links.push(WireLinkSpan {
+                            start_col: s,
+                            end_col: s + t.uint_span(1u64, 20u64),
+                            uri: "https://example.com/${t.ascii(8u64)}",
+                        })
+                    }
+                    rows.push(WireRow { bg_spans: move bg_spans, runs: move runs, links: move links })
+                }
+            }
+            panes.push(WirePaneDelta {
+                pane_id: gen_uvar_u64(mut t),
+                cursor_visible: t.bool(),
+                cursor_row: t.uint_span(0u64, 200u64),
+                cursor_col: t.uint_span(0u64, 300u64),
+                cursor_shape: t.uint_span(0u64, 6u64).to_u8(),
+                scrollback_len: gen_uvar_u64(mut t),
+                scroll_offset: t.uint_span(0u64, 10_000u64),
+                mouse_tracking: t.uint_span(0u64, 4u64).to_u8(),
+                alt_screen: t.bool(),
+                kitty_event_types: t.bool(),
+                row_idx: move row_idx,
+                rows: move rows,
+            })
+        }
+
+        let delta = FrameDelta { seq: gen_uvar_u64(mut t), panes: move panes }
+        let bin = std.bytes.Bytes.new()
+        encode_frame_delta_bin(delta, mut bin)
+        let bv = bin.view_of()
+
+        // Lossless round-trip.
+        let .Ok(decoded) = decode_frame_delta_bin(bv) else { return false }
+        if decoded != delta { return false }
+
+        // Binary encoding must be strictly smaller than JSON on non-empty row deltas.
+        if has_non_empty_row {
+            let json_bytes = std.json.encode(IpcResponse.FrameDelta(delta))
+            if bv.len() >= json_bytes.len() { return false }
+        }
+
+        // Truncated prefixes must fail cleanly without trapping.
+        if bv.len() > 0u64 {
+            let cut = t.uint_span(0u64, bv.len() - 1u64)
+            if !(decode_frame_delta_bin(bv[0u64..cut]) is .Err) { return false }
+        }
+
+        // Flipped magic / version and trailing byte must fail (reusing one scratch buffer).
+        let scratch = std.bytes.Bytes.with_capacity(bv.len() + 1u64)
+        scratch.push_bytes(bv)
+        let s0 = scratch.slice_mut(0u64, 1u64)
+        s0[0u64] = 0x43u8
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+        let s1 = scratch.slice_mut(0u64, 2u64)
+        s1[0u64] = 0x42u8
+        s1[1u64] = 0x02u8
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+        let s2 = scratch.slice_mut(1u64, 2u64)
+        s2[0u64] = 0x01u8
+        scratch.push_byte(0x00u8)
+        if !(decode_frame_delta_bin(scratch.view_of()) is .Err) { return false }
+
+        // Random garbage bytes must return .Err (or succeed only if accidentally valid) without trapping.
+        let rlen = t.uint_span(0u64, 32u64)
+        let garbage = std.bytes.Bytes.new()
+        for _ in 0u64..rlen { garbage.push_byte(t.uint_span(0u64, 255u64).to_u8()) }
+        let _ = decode_frame_delta_bin(garbage.view_of())
+        true
+    }
 }

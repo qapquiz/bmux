@@ -1,18 +1,19 @@
-# `bmux-gui` — Native GPU Desktop Client Plan & Wire Protocol Spec
+# `bmux web` — Localhost PWA Desktop Client Plan & Wire Protocol Spec
 
-> **Self-contained handoff spec.** Everything needed to build `bmux-gui` on Windows (or Linux) from scratch against an existing `bmux` (`v0.1.15+`) daemon without inspecting the `bmux` source tree. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.30`) and live `./bmux bridge` captures.
+> **Self-contained handoff spec.** Everything needed to build `bmux web` (an embedded localhost HTTP/WebSocket bridge in `bmux` plus an installable desktop PWA frontend for Windows, macOS, and Linux) against the `bmux` (`v0.1.23+`) daemon. Every JSON shape, constant, bitmask, layout equation, and palette hex value below is verified directly against `bmux` (`Blood v0.0.30`) and live `./bmux bridge` captures.
 
 ---
 
 ## 1. Architecture & Transport
 
-### Client–Server Split (Herdr / Rex Model)
+### Client–Server Split (Zero-ConPTY Localhost PWA Model)
 - **`bmux` daemon (headless core on Linux / WSL2):** Owns all PTYs (`PosixPty`), terminal emulators (`pkg/vt`), binary split-tree layouts (`LayoutTree`), workspaces, pane zoom, OSC 7501 agent status/attention queue, scrollback/search/selection, and the CLI control plane.
 - **`bmux attach` (TUI client):** Terminal-in-terminal frontend over the daemon Unix domain socket.
-- **`bmux-gui` (native GPU desktop frontend):** Native D3D12 + DirectWrite Win32 application (with optional Linux backend) that attaches to the **exact same live daemon** over `bmux bridge`, sharing sessions seamlessly with TUI and SSH clients while **completely bypassing ConPTY**.
+- **`bmux bridge` (raw stdio relay):** Headless stdio ↔ Unix socket bridge kept for external native/scripted clients.
+- **`bmux web` (embedded localhost HTTP + WebSocket server + installable PWA):** Runs directly inside the Linux/WSL2 `bmux` binary (zero Windows compiler/MSVC toolchain needed!), serves a zero-npm installable desktop PWA (`manifest.webmanifest` + `window-controls-overlay` + service worker), and bridges WebSocket text frames 1:1 to the daemon Unix socket. On Windows + WSL2, WSL2 automatically forwards `http://localhost:<port>` to Windows Edge/Chrome — sharing live sessions seamlessly with TUI and SSH clients while **completely bypassing ConPTY**.
 
 ### Block-Based Workspace Architecture (`Terminal` as First `BlockKind`)
-`bmux-gui` treats every tile/pane inside a workspace as a **`Block`**, rather than hardcoding the workspace stage to terminal grids. **Only `TerminalBlock` is implemented for now**, but establishing this seam from Phase 1 allows future **dynamic UI blocks** (e.g., agent-driven live UI trees, diff/markdown/artifact viewers, approval cards, structured forms/inspectors) to plug directly into the same workspace splits, headers, sidebar, zoom, focus, and theme system without rewriting the shell:
+The PWA frontend treats every tile/pane inside a workspace as a **`Block`**, rather than hardcoding the workspace stage to terminal grids. **Only `TerminalBlock` is implemented for now**, but establishing this seam from Phase 1 allows future **dynamic UI blocks** (e.g., agent-driven live UI trees, diff/markdown/artifact viewers, approval cards, structured forms/inspectors) to plug directly into the same workspace splits, headers, sidebar, zoom, focus, and theme system without rewriting the shell:
 
 ```text
 BlockId = u64
@@ -25,7 +26,7 @@ enum BlockKind {
 struct BlockMeta {
     id: BlockId,
     workspace_id: u64,
-    title: str,                // Display name (e.g. app / OSC title / dynamic block title)
+    title: str,                // Display name (e.g. pane name / app / OSC title / dynamic block title)
     subtitle: str,             // Optional secondary text (e.g. OSC 7501 msg)
     alive: bool,
     zoomed: bool,
@@ -34,47 +35,67 @@ struct BlockMeta {
 ```
 
 **Clean Host ↔ Block Seam (Keep Minimal — No Speculative Dynamic UI Yet):**
-1. **Block Host / Shell owns workspace chrome & pixel layout:** Sidebar, status bar, walking `RenderFrame.layout_tree` (or full stage when `zoomed_pane` is set) into exact pixel rects + `1–2 px` draggable split dividers, block headers (any pixel height or `0 px` headerless; active dot, title, `ZOOM +N`, status/progress badge), focus & zoom state, global keybindings (`Ctrl+b` prefix, direct `Alt` chords), clipboard, notifications, and `ThemePalette`. The shell operates strictly in **pixels/DIPs** and `BlockMeta` — never assuming every block is a monospace cell grid.
+1. **Block Host / Shell owns workspace chrome & pixel layout:** Window Controls Overlay titlebar, sidebar, status bar, walking `RenderFrame.layout_tree` (or full stage when `zoomed_pane` is set) into exact CSS/physical pixel rects + `1–2 px` draggable split dividers, block headers (any pixel height or `0 px` headerless; active dot, title, `ZOOM +N`, status/progress badge), focus & zoom state, global keybindings (`Ctrl+b` prefix, direct `Alt` chords), clipboard, notifications, and `ThemePalette`. The shell operates strictly in **pixels** and `BlockMeta` — never assuming every block is a monospace cell grid.
 2. **Each `Block` owns its content rect:** Given a pixel `content_rect` (below the block header) and `ThemePalette`, the block handles:
-   - **Render:** Emit D3D12 quads + DirectWrite text clipped to `content_rect` (`TerminalBlock` renders `WireBgSpan` + `WireRun` + DECSCUSR cursor + selection/copy cursor).
-   - **Resize / Metrics:** `TerminalBlock` computes `cols = max(1, floor(content_w / cell_w))`, `rows = max(1, floor(content_h / cell_h))` and reports exact per-pane sizes to the daemon via `SetPaneSizes` whenever any pane's cell dimensions change; future dynamic UI blocks lay out directly in pixels/DIPs with zero terminal-cell coupling.
+   - **Render:** Paint inside `content_rect` (`TerminalBlock` renders `WireBgSpan` + `WireRun` + DECSCUSR cursor + selection/copy cursor on a DPR-snapped `<canvas>`).
+   - **Resize / Metrics:** `TerminalBlock` computes `cols = max(1, floor(content_w / cell_w))`, `rows = max(1, floor(content_h / cell_h))` and reports exact per-pane sizes to the daemon via `SetPaneSizes` whenever any pane's cell dimensions change; future dynamic UI blocks lay out directly in CSS/DOM or canvas pixels with zero terminal-cell coupling.
    - **Input:** Receives block-local key/IME/paste/focus/pointer/wheel events (with pixel coords relative to `content_rect`) whenever global shell shortcuts do not consume them. `TerminalBlock` translates block-local pixels → 0-based terminal `(col, row)` for selection and `PaneInputEvent.{Key, Paste, Focus, Mouse}`.
 3. **Current scope rule:** Implement **only `BlockKind.Terminal(TerminalBlock)`** in Phases 1–2; do not build speculative dynamic-UI schemas or widgets yet — just keep the `Block` / `BlockMeta` / `content_rect` boundary clean so adding a new `BlockKind` later is purely additive.
 
-### Transport Commands (Plain Hidden `stdin`/`stdout` Pipes)
-Launch `bmux bridge` with plain anonymous pipes for `stdin`, `stdout`, and `stderr` — **do not allocate a ConPTY / PTY**.
+### `bmux web` CLI & Transport Architecture
 
-> **CRITICAL WSL2 / SSH `PATH` trap:** `wsl.exe -- bmux bridge` runs a **non-login** process, so `~/.bashrc` / `~/.profile` do NOT execute and `~/.local/bin` (where `install.sh` installs `bmux`) is often missing from `PATH`. Conversely, a login shell (`bash -lc`) can corrupt JSON framing if `.profile`/`.bashrc` prints MOTD text to `stdout`. Always spawn via a **non-login `sh -c`** wrapper that prepends `~/.local/bin` and `exec`s `bmux`:
+```sh
+bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]
+```
 
-| Target | Recommended Spawn Command | Notes |
+| Environment | How to Run & Connect | Notes |
 |---|---|---|
-| **Local WSL2 (default distro)** | `wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` | `CreateProcessW` with `CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`. |
-| **Local WSL2 (named distro)** | `wsl.exe -d <distro> -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` | Discover distros via `wsl.exe -l -q` (UTF-16LE output; strip NULs/CRs). |
-| **Remote Linux over SSH** | `ssh -T <host> 'PATH="$HOME/.local/bin:$PATH" exec bmux bridge -s <session>'` | `-T` disables remote PTY allocation so `stdout` stays framing-clean. |
-| **Local Linux (dev / native)** | `bmux bridge -s <session> [--socket <path>]` | Auto-starts daemon if not running. |
+| **Windows + WSL2 (primary)** | Run `bmux web` inside WSL2; open `http://localhost:7680` in Edge or Chrome on Windows and click **Install app**. | WSL2 forwards `localhost:7680` automatically; Edge/Chrome treats `http://localhost:<port>` as a secure context (no TLS certs needed). |
+| **Local Linux / macOS** | Run `bmux web`; open `http://localhost:7680` in Chromium/Chrome/Edge and install as PWA. | Zero ConPTY, zero X11/Wayland native build setup. |
+| **Remote Linux over SSH** | `ssh -L 7680:127.0.0.1:7680 <host> 'PATH="$HOME/.local/bin:$PATH" exec bmux web -s <session>'` | Traffic stays encrypted inside SSH; browser still sees `http://localhost:7680` as a secure PWA origin. |
 
-### Connection Lifecycle & Version Handshake
-- **State machine:** `Connecting` → `Attached` → `Disconnected { reason, stderr_tail }` (with an explicit Reconnect action on `wsl --shutdown`, SSH drop, or non-zero child exit — never leave a frozen blank window).
-- **Version check:** Send `"Ping"` immediately before `Attach`. Verify `Pong.version` is present and `>= 0.1.15` (required for `Pong.version`, `native_layout`, `layout_tree` with `node_id`, `SetPaneSizes`, `SetSplitRatio`, `cursor_shape`, and `WireRow.links`). If `version` is empty or `< 0.1.15`, surface an actionable banner ("Upgrade `bmux` in WSL2/remote host via `install.sh` and restart `bmux kill-server`").
-- **Multi-session discovery (Phase 3):** `bmux ls` inspects a single session. To list all live sessions on a host, scan `*.sock` under `$XDG_RUNTIME_DIR/bmux/` (fallback `/tmp/bmux-$(id -u)/`).
+#### HTTP & WebSocket Endpoints Served by `bmux web`
+All PWA assets are embedded directly into the `bmux` binary (zero external runtime or npm build needed; `--dev-dir DIR` optionally serves assets live from disk while developing):
 
-### Bridge & Framing Rules
-1. **Auto-start:** `bmux bridge` automatically calls `ensure_daemon_running` (spawning detached `bmux __daemon`) if the target session daemon is not yet running.
-2. **Line framing:** Newline-delimited UTF-8 JSON (`\n` / `0x0A` terminator). One `IpcRequest` per line on `stdin`; one `IpcResponse` per line on `stdout`.
-3. **Max frame size:** `MAX_IPC_FRAME_BYTES = 4_194_304` (4 MiB). Discard/reconnect if an inbound line exceeds this limit.
-4. **Protocol-clean `stdout`:** `bmux bridge` never prints banners, logs, or errors to `stdout`. All diagnostics go strictly to `stderr`.
-5. **Backpressure & `FrameCoalescer`:**
-   - `bmux bridge` uses non-blocking `epoll` with `256 KiB` (`262_144` bytes) high-water marks in both directions.
+| Route | Content-Type | Purpose |
+|---|---|---|
+| `GET /` | `text/html; charset=utf-8` | App shell with `manifest.webmanifest`, `theme-color`, and ES module entry. |
+| `GET /app.js`, `/renderer.js`, `/keymap.js`, `/theme.js`, `/chrome.js`, `/wire.js`, `/app.css` | `text/javascript` / `text/css` | Zero-npm frontend modules (`Block` host, `TerminalBlock`, `KeyRouter`, themes, binary `FrameDelta` decoder). |
+| `GET /manifest.webmanifest` | `application/manifest+json` | PWA manifest (`display: "standalone"`, `display_override: ["window-controls-overlay"]`, icons). |
+| `GET /sw.js` | `text/javascript` | Service worker precaching shell assets for offline launch & clean "Reconnect / Start `bmux web`" state. |
+| `GET /icon-192.png`, `/icon-512.png`, `/icon.svg` | `image/png` / `image/svg+xml` | Crisp app icons for Windows taskbar, Start Menu, and desktop shortcuts. |
+| `GET /api/sessions` | `application/json` | Lists live sessions by scanning `*.sock` under `$XDG_RUNTIME_DIR/bmux/` (fallback `/tmp/bmux-<uid>/`). |
+| `GET /ws` (optional `?session=<name>&format=bin`) | RFC 6455 WebSocket Upgrade | Bidirectional IPC bridge to the target session's daemon Unix socket (`?format=bin` emits binary `opcode = 0x2` `FrameDelta` frames; default JSON text). |
+
+#### Security & Origin Hardening (Mandatory for Localhost WebSockets)
+Because a browser page on an unrelated website could attempt to open `ws://localhost:7680/ws` (Cross-Site WebSocket Hijacking), `bmux web` must enforce fail-closed loopback security:
+1. **Loopback bind by default:** Bind strictly to `127.0.0.1` (refuse non-loopback `--host` unless an explicit `--allow-remote` + bearer token mode is added later).
+2. **Strict `Origin` check on `/ws` (and `/api/*`):** Reject any WebSocket upgrade whose `Origin` header does not exactly match `http://localhost:<port>` or `http://127.0.0.1:<port>` (`403 Forbidden`). Never send `Access-Control-Allow-Origin: *`.
+3. **Fixed default port (`7680`):** Because browser PWA identity, IndexedDB/`localStorage`, and service worker scope are bound to `http://localhost:<port>`, keep a stable default port (`--port 7680`, configurable via `BMUX_WEB_PORT` or `config.toml`).
+4. **No secrets in URLs** unless explicitly opted into remote token auth.
+
+### Connection Lifecycle, Framing & Backpressure Rules
+1. **Auto-start:** Upgrading `/ws?session=<name>` automatically calls `ensure_daemon_running` (spawning detached `bmux __daemon`) if the target session daemon is not yet running.
+2. **1:1 WebSocket ↔ IPC framing:**
+   - **Browser → `bmux web`:** Each WebSocket `TEXT` frame contains one UTF-8 JSON `IpcRequest` (no trailing `\n` required); `bmux web` validates size (`<= MAX_IPC_FRAME_BYTES`) and writes `<payload>\n` to the paired daemon Unix socket.
+   - **`bmux web` → Browser:** Each newline-delimited JSON `IpcResponse` read from the daemon Unix socket is framed as one unmasked RFC 6455 `TEXT` frame (`fin = true`, `opcode = 0x1`) to the browser.
+   - **Control frames:** `bmux web` handles RFC 6455 `PING` (`0x9` → `PONG` `0xA`), `CLOSE` (`0x8`), and rejects masked-absent client frames per RFC 6455 §5.1.
+3. **Max frame size:** `MAX_IPC_FRAME_BYTES = 4_194_304` (4 MiB). Close with `1009` (Message Too Big) if exceeded.
+4. **Backpressure & `FrameCoalescer`:**
+   - `bmux web` uses a single non-blocking `epoll` loop multiplexing the TCP listener, active HTTP/WebSocket client FDs, and their paired daemon Unix socket FDs with `256 KiB` (`262_144` bytes) per-direction write buffers (matching `run_bridge`).
    - `daemon.blood` runs a per-client `FrameCoalescer`:
-     - Enforces **at most 1 in-flight `RenderFrame`** (`out_buf.len() == 0` required before emitting the next frame), so slow pipes never accumulate stale frame backlogs.
+     - Enforces **at most 1 in-flight `RenderFrame`** (`out_buf.len() == 0` required before emitting the next frame), so slow clients never accumulate stale frame backlogs.
      - Interactive / structural changes (`Attach`, `ResizeClient`, `SetPaneSizes`, `SetSplitRatio`, focus, split, close, zoom, scroll, status updates) are marked **urgent** and emitted with **0 ms delay**.
      - Continuous PTY bursts (`seq 1 50000`, build logs) are coalesced to **~60 Hz** (`FRAME_COALESCE_NS = 16_000_000` ns).
-6. **Clean shutdown:** Send `"Detach"\n` (waits for `"Ok"\n`), then close the child `stdin` pipe. Closing `stdin` directly also triggers a clean write-side half-close (`shutdown_write`) in `bmux bridge`, allowing pending responses to flush before exit. Sessions and PTYs survive client detach.
+5. **Client connection state machine & version handshake:**
+   - `Connecting` → `Attached` → `Disconnected { reason }` with exponential-backoff reconnect (`250ms` → `500ms` → `1s` → `2s`, capped at `5s`) plus an explicit **Reconnect** button and offline banner if `bmux web` is stopped (never a blank white screen).
+   - Send `"Ping"` immediately on WebSocket `open` before `Attach`. Verify `Pong.version` is present and `>= 0.1.15` (required for `Pong.version`, `native_layout`, `layout_tree` with `node_id`, `SetPaneSizes`, `SetSplitRatio`, `cursor_shape`, and `WireRow.links`).
+6. **Clean shutdown:** On `beforeunload` or explicit detach (`Ctrl+b d`), send `"Detach"` over WebSocket (daemon replies `"Ok"` and closes cleanly). Dropping the WebSocket FD also triggers clean daemon disconnect and multi-client size re-negotiation; sessions and PTYs always survive client detach.
 
 ### Critical Streaming Semantics (Attached vs. Detached)
 Once a client sends `Attach`, the daemon switches that connection into **streaming attached mode**:
 - **Do NOT wait for `"Ok"` after sending mutations while attached.**
-  - `Attach`, `ResizeClient`, `SetPaneSizes`, `CreateWorkspace`, `RenameWorkspace`, `FocusWorkspace`, `FocusWorkspaceIndex`, `CycleWorkspace`, `CloseWorkspace`, `SplitPane`, `FocusPane`, `FocusDirection`, `FocusNextAttention`, `ResizePane`, `SetSplitRatio`, `ToggleZoomPane`, `ClosePane`, `ScrollPane`, `SearchPane`, and `SetStatus` do **not** emit `"Ok"` / `Focused` / `Zoomed` / `PaneCreated` / `WorkspaceCreated` when attached — instead they push an urgent `{"Frame":{"0":{...}}}` (or `{"Error":{"message":"..."}}` on failure).
+  - `Attach`, `ResizeClient`, `SetPaneSizes`, `CreateWorkspace`, `RenameWorkspace`, `FocusWorkspace`, `FocusWorkspaceIndex`, `CycleWorkspace`, `CloseWorkspace`, `SplitPane`, `FocusPane`, `FocusDirection`, `FocusNextAttention`, `ResizePane`, `SetSplitRatio`, `ToggleZoomPane`, `ClosePane`, `ScrollPane`, `SearchPane`, `UpdatePaneMeta`, `RespawnPane`, `AckStatus`, and `SetStatus` do **not** emit `"Ok"` / `Focused` / `Zoomed` / `PaneCreated` / `WorkspaceCreated` when attached — instead they push an urgent `{"Frame":{"0":{...}}}` (or `{"Error":{"message":"..."}}` on failure).
   - `PaneInput`, `SendInput`, and `SetColorScheme` emit **no direct ack** on success when attached; PTY output/echo naturally produces subsequent `Frame` pushes.
   - `YankPane`, `YankSelection`, and **asynchronous child OSC 52 / Kitty OSC 5522 clipboard writes** emit `{"Yanked":{"pane_id":N,"text":"..."}}` directly on the attached stream.
   - `Detach` emits `"Ok"` and closes the daemon side after flushing.
@@ -90,34 +111,37 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 | Blood Type Kind | JSON Encoding | Example |
 |---|---|---|
 | **Unit enum variant** | Bare string `"Variant"` | `"Ping"`, `"Detach"`, `"Ok"`, `"Default"`, `"Blocked"`, `"Horizontal"` |
-| **Struct enum variant** | `{"Variant":{"field":...}}` | `{"Attach":{"cols":80,"rows":24,"sidebar_visible":true,"sidebar_width":26}}` |
+| **Struct enum variant** | `{"Variant":{"field":...}}` | `{"Attach":{"cols":80,"rows":24,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}` |
 | **1-tuple enum variant** | **`{"Variant":{"0":payload}}`** | **`{"PaneInput":{"0":{"Key":{...}}}}`**, **`{"Frame":{"0":{...}}}`**, **`{"Session":{"0":{...}}}`**, **`{"Indexed":{"0":6}}`** |
 | **`Option<T>`** | `null` (`.None`) or bare `T` (`.Some`) | `"pane_id":null` or `"pane_id":1`, `"progress":68` |
 
-> **Watch out for `"0"`:** The 4 tuple variants in the protocol are `IpcRequest.PaneInput(PaneInputEvent)`, `IpcResponse.Frame(RenderFrame)`, `IpcResponse.Session(SessionSnapshot)`, and `WireColor.Indexed(u8)`. Always wrap/unwrap them through `{"0": ...}`.
+> **Watch out for `"0"`:** The tuple variants in the protocol are `IpcRequest.PaneInput(PaneInputEvent)`, `IpcResponse.Frame(RenderFrame)`, `IpcResponse.Session(SessionSnapshot)`, `IpcResponse.Event(DaemonEvent)`, and `WireColor.Indexed(u8)`. Always wrap/unwrap them through `{"0": ...}`.
 
 ### `IpcRequest` Variants (Client → Daemon)
 
 | Variant | Exact JSON Wire Shape | Attached Reply | Notes |
 |---|---|---|---|
-| `Ping` | `"Ping"` | `Pong` | Health / liveness check. |
-| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. Set **`native_layout: true`** for `bmux-gui` (default `false` for TUI). When `native_layout: true`, initial auto-created pane uses exact `(cols, rows)` without TUI sidebar/header subtraction. |
-| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool}}` | `Frame` | Updates client viewport (TUI sizing, or optional fallback stage dims for `FocusDirection` on native clients). `native_layout` defaults to `false` (sticky once `true`). |
-| `SetPaneSizes` | `{"SetPaneSizes":{"sizes":[{"pane_id":u64,"cols":u16,"rows":u16},...]}}` | `Frame` | **Native GUI primary resize API.** Sets exact 1:1 `(cols, rows)` (clamped `>= 1`, unknown `pane_id`s ignored) per pane for this client, triggers per-pane multi-client negotiation + PTY/VT resize, and pushes an urgent `Frame`. |
+| `Ping` | `"Ping"` | `Pong` | Health / liveness check & version handshake. |
+| `Attach` | `{"Attach":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool,"row_diff":bool}}` | `Frame` (or `Error`) | Enters streaming mode; auto-creates workspace `"main"` + default shell if empty. Set **`native_layout: true`** for `bmux web` (default `false` for TUI) and **`row_diff: true`** to opt into `FrameDelta` pushes (both default `false`). When `native_layout: true`, initial auto-created pane uses exact `(cols, rows)` without TUI sidebar/header subtraction. |
+| `ResizeClient` | `{"ResizeClient":{"cols":u16,"rows":u16,"sidebar_visible":bool,"sidebar_width":u16,"native_layout":bool,"row_diff":bool}}` | `Frame` | Updates client viewport (TUI sizing, or optional fallback stage dims for `FocusDirection` on native clients). `native_layout` and `row_diff` default to `false` (each is sticky once `true`). |
+| `SetPaneSizes` | `{"SetPaneSizes":{"sizes":[{"pane_id":u64,"cols":u16,"rows":u16},...]}}` | `Frame` | **PWA primary resize API.** Sets exact 1:1 `(cols, rows)` (clamped `>= 1`, unknown `pane_id`s ignored) per pane for this client, triggers per-pane multi-client negotiation + PTY/VT resize, and pushes an urgent `Frame`. |
 | `Detach` | `"Detach"` | `"Ok"` | Leaves streaming mode, re-negotiates remaining clients, closes connection after flush. |
 | `SetColorScheme` | `{"SetColorScheme":{"light":bool}}` | *(none)* | Updates `vt.Terminal.set_color_scheme` and emits DEC 2031 (`CSI ? 997 ; 1/2 n`) to subscribed child panes. |
 | `PaneInput` (`Key`) | `{"PaneInput":{"0":{"Key":{"pane_id":u64\|null,"code":u32,"mods":u8,"kind":u8,"key":u32,"us_key":u32}}}}` | *(none; PTY echo triggers `Frame`)* | `pane_id: null` targets active pane. `us_key: 0` means `.None`. Auto-scrolls pane to bottom on press/repeat if scrolled back. |
 | `PaneInput` (`Paste`) | `{"PaneInput":{"0":{"Paste":{"pane_id":u64\|null,"text":str}}}}` | *(none)* | Encoded via `vt.Terminal.encode_paste` (handles `?2004h` bracketed paste). |
 | `PaneInput` (`Focus`) | `{"PaneInput":{"0":{"Focus":{"pane_id":u64\|null,"gained":bool}}}}` | *(none)* | Encoded via `vt.Terminal.encode_focus` (handles `?1004h` focus reporting). |
 | `PaneInput` (`Mouse`) | `{"PaneInput":{"0":{"Mouse":{"pane_id":u64,"focus":bool,"kind":u8,"button":u8,"col":u32,"row":u32,"mods":u8}}}}` | *(none, or `Frame` if focus/scroll changed)* | `col`/`row` are **0-based pane-inner-local** cell coords. If `focus: true`, focuses `pane_id` first. Falls back to primary scrollback (`±3` rows) on wheel if child doesn't consume it. |
-| `SendInput` | `{"SendInput":{"pane_id":u64\|null,"data":str,"enter":bool}}` | *(none)* | Raw UTF-8 bytes + optional `\r` directly to PTY (e.g. double-prefix literal `0x02`). |
+| `SendInput` | `{"SendInput":{"pane_id":u64\|null,"data":str,"enter":bool}}` | *(none)* | Raw UTF-8 bytes + optional `\r` directly to PTY (e.g. double-prefix literal `0x02`, or `0x17` escape hatch for `Ctrl+W`). |
 | `SplitPane` | `{"SplitPane":{"target_pane":u64\|null,"axis":"h"\|"v","command":str,"cwd":str,"cols":u16,"rows":u16}}` | `Frame` (or `Error`) | `"h"`/`"horizontal"`/`"right"` = side-by-side; `"v"`/`"vertical"`/`"down"` = stacked. Empty `command` uses default shell; empty `cwd` inherits target pane's tracked OSC 7 CWD. `cols`/`rows` `0` auto-sized. Auto-unzooms workspace. |
 | `ClosePane` | `{"ClosePane":{"pane_id":u64}}` | `Frame` (or `Error`) | Kills pane PTY, promotes sibling in layout tree, auto-unzooms if needed. |
+| `RespawnPane` | `{"RespawnPane":{"pane_id":u64\|null,"command":str,"cwd":str}}` | `Frame` (or `Error`) | Restarts an exited pane in-place (optional new `command`/`cwd`). |
+| `UpdatePaneMeta` | `{"UpdatePaneMeta":{"pane_id":u64\|null,"name":str\|null,"set_tags":[],"remove_tags":[]}}` | `Frame` (or `Error`) | Renames a pane or updates its key-value tags. |
+| `AckStatus` | `{"AckStatus":{"pane_id":u64\|null}}` | `Frame` (or `Error`) | Acknowledges `Done`/`Error` attention on a pane. |
 | `FocusPane` | `{"FocusPane":{"pane_id":u64}}` | `Frame` (or `Error`) | Focuses pane (switches workspace if needed), acknowledges `Done`/`Error`, auto-unzooms if switching to a different pane in a zoomed workspace. |
 | `FocusDirection` | `{"FocusDirection":{"dir":"left"\|"right"\|"up"\|"down"}}` | `Frame` | Geometric focus navigation (`"h"`/`"j"`/`"k"`/`"l"` aliases accepted). Auto-unzooms. |
 | `FocusNextAttention` | `"FocusNextAttention"` | `Frame` | Jumps to highest-priority attention pane (`Blocked` > unacked `Error` > unacked `Done`), rotating across ties. |
-| `ResizePane` | `{"ResizePane":{"pane_id":u64,"axis":"h"\|"v","delta_permille":i32}}` | `Frame` (or `Error`) | Adjusts nearest enclosing split ratio along `axis` (clamped `100..=900` permille; positive grows `pane_id`). Auto-unzooms. Use for keyboard/CLI steps (`Ctrl+b H/J/K/L`). |
-| `SetSplitRatio` | `{"SetSplitRatio":{"node_id":u64,"ratio_permille":u16}}` | `Frame` (or `Error`) | **Native GUI divider drag API.** Sets an absolute ratio (clamped `100..=900` permille) directly on split `node_id` from `RenderFrame.layout_tree` in the active workspace (reaches outer splits in nested same-axis layouts like `[1 \| 3] \|\| [2 \| 4]` with zero rounding drift). Auto-unzooms if zoomed; returns `Error` on leaf/invalid `node_id`. |
+| `ResizePane` | `{"ResizePane":{"pane_id":u64,"axis":"h"\|"v","delta_permille":i32}}` | `Frame` (or `Error`) | Adjusts nearest enclosing split ratio along `axis` (clamped `100..=900` permille; positive grows `pane_id`). Auto-unzooms. Use for keyboard steps (`Ctrl+b H/J/K/L`). |
+| `SetSplitRatio` | `{"SetSplitRatio":{"node_id":u64,"ratio_permille":u16}}` | `Frame` (or `Error`) | **PWA divider drag API.** Sets an absolute ratio (clamped `100..=900` permille) directly on split `node_id` from `RenderFrame.layout_tree` in the active workspace (reaches outer splits in nested same-axis layouts like `[1 \| 3] \|\| [2 \| 4]` with zero rounding drift). Auto-unzooms if zoomed; returns `Error` on leaf/invalid `node_id`. |
 | `ToggleZoomPane` | `{"ToggleZoomPane":{"pane_id":u64\|null}}` | `Frame` (or `Error`) | Toggles per-workspace zoom on `pane_id` (or active pane). No-op if workspace has only 1 pane. |
 | `CreateWorkspace` | `{"CreateWorkspace":{"name":str,"command":str,"cwd":str,"cols":u16,"rows":u16}}` | `Frame` (or `Error`) | Empty `name` auto-names `"ws-<id>"`; empty `cwd` inherits active pane CWD. |
 | `RenameWorkspace` | `{"RenameWorkspace":{"ws_id":u64,"name":str}}` | `Frame` (or `Error`) | Non-empty `name` required. |
@@ -142,10 +166,12 @@ Blood's derived JSON codec uses **four exact patterns** — getting tuple varian
 |---|---|---|
 | `Ok` | `"Ok"` | `Detach`, `KillServer`, and detached mutation acks. |
 | `Error` | `{"Error":{"message":str}}` | Malformed JSON or failed request. |
-| `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`bmux-gui` requires `version >= 0.1.15`; empty on `< 0.1.13` daemons). |
+| `Pong` | `{"Pong":{"pid":u32,"session":str,"version":str}}` | Reply to `"Ping"` (`bmux web` requires `version >= 0.1.15`; empty on `< 0.1.13` daemons). |
 | `Frame` | `{"Frame":{"0":RenderFrame}}` | Streaming frame push to attached clients. |
+| `FrameDelta` | `{"FrameDelta":{"0":FrameDelta}}` | Row-dirty delta push when `row_diff: true` and no structural field changed. |
 | `Yanked` | `{"Yanked":{"pane_id":u64,"text":str}}` | Reply to `YankPane`/`YankSelection`, **or unsolicited broadcast** when any child pane writes to clipboard via OSC 52 or Kitty OSC 5522! |
 | `Session` | `{"Session":{"0":SessionSnapshot}}` | Reply to `"ListSession"`. |
+| `Event` | `{"Event":{"0":DaemonEvent}}` | Streaming event push for `SubscribeEvents`. |
 | `WorkspaceCreated` | `{"WorkspaceCreated":{"ws_id":u64,"pane_id":u64}}` | Detached `CreateWorkspace`. |
 | `PaneCreated` | `{"PaneCreated":{"pane_id":u64,"ws_id":u64}}` | Detached `SplitPane`. |
 | `Focused` | `{"Focused":{"ws_id":u64\|null,"pane_id":u64\|null}}` | Detached focus requests. |
@@ -209,6 +235,13 @@ PaneView {
     rows: u64,                    // Live vt.Terminal rows
     cols: u64,                    // Live vt.Terminal cols
     status: PaneStatusSummary,
+    name: str,                    // Explicit pane name (--pane-name / rename; "" if unset)
+    parent_pane_id: Option<u64>,  // Lineage parent pane ID (for child indentation in sidebar)
+    tags?: Vec<KeyValue>,         // Optional pane tags (omitted when empty)
+    created_at_ms: u64,
+    last_output_ms: u64,
+    idle_ms: u64,
+    status_age_ms: u64,
 }
 
 PaneStatusSummary {
@@ -221,6 +254,7 @@ PaneStatusSummary {
     msg: str,                     // Already base64-decoded UTF-8
     needs_attention: bool,        // true for Blocked, unacked Error, unacked Done
     record_count: u64,            // Number of hierarchical OSC 7501 records on this pane
+    seq: u64,                     // Monotonic status sequence number
 }
 
 StatusRecord {                    // Returned in GetStatus -> StatusList
@@ -238,8 +272,6 @@ StatusRecord {                    // Returned in GetStatus -> StatusList
 Rect        { x: u16, y: u16, w: u16, h: u16 }   // Whole-cell coords
 SplitAxis   = "Horizontal" | "Vertical"          // Horizontal = left|right (vertical line!); Vertical = top/bottom (horizontal line!)
 Divider     { axis: SplitAxis, x: u16, y: u16, len: u16 }
-            // Horizontal split -> vertical divider at column x, rows y..y+len
-            // Vertical split   -> horizontal divider at row y, cols x..x+len
 
 WirePaneFrame {
     pane_id: u64,
@@ -253,7 +285,27 @@ WirePaneFrame {
     mouse_tracking: u8,           // 0=None, 1=X10, 2=Normal, 3=Button, 4=Any
     alt_screen: bool,             // true when child is on DECSET 1049/47 alternate screen
     kitty_event_types: bool,      // true when child requested Kitty release/repeat events
-    rows: Vec<WireRow>,           // Length == inner terminal height (rect.h - 1 when rect.h >= 3)
+    rows: Vec<WireRow>,           // Length == inner terminal height
+}
+
+FrameDelta {
+    seq: u64,
+    panes: Vec<WirePaneDelta>,    // Only panes with changed rows or changed cursor/scroll/mode metadata
+}
+
+WirePaneDelta {
+    pane_id: u64,
+    cursor_visible: bool,
+    cursor_row: u64,
+    cursor_col: u64,
+    cursor_shape: u8,
+    scrollback_len: u64,
+    scroll_offset: u64,
+    mouse_tracking: u8,
+    alt_screen: bool,
+    kitty_event_types: bool,
+    row_idx: Vec<u64>,            // Ascending indices into cached `WirePaneFrame.rows`
+    rows: Vec<WireRow>,           // Replacement rows aligned 1:1 with `row_idx`
 }
 
 WireRow      { bg_spans: Vec<WireBgSpan>, runs: Vec<WireRun>, links?: Vec<WireLinkSpan> }
@@ -265,7 +317,7 @@ WireColor    = "Default" | {"Indexed":{"0":u8}} | {"Rgb":{"r":u8,"g":u8,"b":u8}}
 ```
 
 > **Rendering order per `WireRow`:**
-> 1. Clear the row to the pane default background.
+> 1. Clear the row to the pane default background (`term_bg`).
 > 2. Draw every `WireBgSpan` quad across columns `[start_col, end_col)` with `color` (note: this includes styled blank cells!).
 > 3. Draw every `WireRun` starting at `start_col`: if `run.bg != Default`, fill its cell span background, then draw shaped `run.text` in `run.fg` with `run.attrs` (swapping `fg`/`bg` when `ATTR_REVERSE` is set, dimming alpha when `ATTR_DIM`, skipping glyph draw when `ATTR_HIDDEN`, drawing underline/undercurl/strikethrough/overline decorations as flagged).
 > 4. Wide/CJK glyphs advance 2 cell columns; clip all drawing strictly to the pane's inner viewport rect.
@@ -297,8 +349,8 @@ WireColor    = "Default" | {"Indexed":{"0":u8}} | {"Rgb":{"r":u8,"g":u8,"b":u8}}
 #### Key Event Action (`PaneInputEvent.Key.kind: u8`)
 | Constant | Value | Notes |
 |---|---|---|
-| `KEY_PRESS` | `1` | Initial key down (default if `0` is sent, but always send `1`). |
-| `KEY_REPEAT` | `2` | Auto-repeat while held. |
+| `KEY_PRESS` | `1` | Initial key down (`!e.repeat`). |
+| `KEY_REPEAT` | `2` | Auto-repeat while held (`e.repeat`). |
 | `KEY_RELEASE` | `3` | Only send to daemon when active pane's `kitty_event_types == true`. |
 
 #### Functional Key Codes (`PaneInputEvent.Key.code: u32`)
@@ -316,92 +368,97 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 | `KEY_RIGHT` | `57351` | `KEY_KP_BEGIN` | `57427` |
 | `KEY_UP` | `57352` | *(ignore standalone mod/lock)* | `57441..=57454`, `57358..=57360` |
 
-> **Key field semantics (`code`, `key`, `us_key`):**
-> - `code`: produced scalar (e.g. shifted `'T'` = `84` or `'%'` = `37`) or functional `KEY_*`.
-> - `key`: unshifted physical key scalar in the current keyboard layout (e.g. `'t'` = `116`, `'5'` = `53`, or `0` for functional keys). When `MOD_SHIFT` is set and `code != key`, the daemon sets `shifted_key = Some(code)` for Kitty protocol encoding.
-> - `us_key`: unshifted US-QWERTY base-layout scalar for non-Latin layouts, or `0` when unused.
-> - **Standalone modifier keys** (`Shift`, `Ctrl`, `Alt`, `Super`, `CapsLock`, `NumLock`, `ScrollLock`): filter out before `KeyRouter` (never let them cancel `Ctrl+b` prefix mode).
-> - **IME composition:** While Windows IME is composing (`WM_IME_STARTCOMPOSITION`..`WM_IME_ENDCOMPOSITION`), render preedit text locally; on `WM_IME_COMPOSITION` (`GCS_RESULTSTR`), forward the committed UTF-8 string via `PaneInputEvent.Paste` (or per-scalar `Key` presses if single char without bracketed paste).
+> **Browser `KeyboardEvent` → `PaneInputEvent.Key` Mapping:**
+> - `code`: Unicode code point of `e.key` for printable single-scalar keys (e.g. `'T'` = `84`, `'%'` = `37`), or mapped functional `KEY_*` (`Enter` → `13`, `Backspace` → `127`, `ArrowLeft` → `57350`, etc.).
+> - `key`: unshifted physical key scalar in the current layout (or `us_key` fallback when unavailable; `0` for functional keys). When `MOD_SHIFT` is set and `code != key`, the daemon sets `shifted_key = Some(code)` for Kitty protocol encoding.
+> - `us_key`: unshifted US-QWERTY base-layout scalar derived from `e.code` (`KeyA`..`KeyZ` → `97..122`, `Digit0`..`Digit9` → `48..57`, `Minus` → `45`, `Equal` → `61`, `BracketLeft` → `91`, etc., or `0` when unused).
+> - **Standalone modifier keys** (`Shift`, `Control`, `Alt`, `Meta`, `CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`): ignore before `KeyRouter` so they never cancel `Ctrl+b` prefix mode.
+> - **AltGr on international keyboards:** When `e.getModifierState('AltGraph')` is true and `e.key` is a single printable character (e.g. `@`, `{`, `}`, `|`, `\`), strip `MOD_CTRL | MOD_ALT` so it reaches the shell as a normal printable `Key`.
+> - **IME composition:** Mount a hidden `<textarea>` positioned at the active pane's cursor coordinates. While `e.isComposing` (between `compositionstart` and `compositionend`), suppress `keydown` forwarding and render preedit text locally; on `compositionend`, forward the committed UTF-8 string via `PaneInputEvent.Paste` (or per-scalar `Key` presses for single characters when bracketed paste is unnecessary).
 
-#### KeyRouter Shortcut Reference & Windows Input Rules
+#### KeyRouter Shortcut Reference & Browser/PWA Input Rules
 
-`bmux-gui` runs `KeyRouter` locally (default prefix `Ctrl+b`, configurable `Ctrl+<a..z>`) before forwarding unconsumed keys via `PaneInputEvent.Key`:
+The PWA runs `KeyRouter` locally (default prefix `Ctrl+b`, configurable `Ctrl+<a..z>`) before forwarding unconsumed keys via `PaneInputEvent.Key`:
 
 | Mode | Shortcut | Action / IPC Request |
 |---|---|---|
-| **Windows GUI** | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy active selection (`YankSelection`) / Paste from Win32 clipboard (`PaneInputEvent.Paste`) — leaves `Ctrl+C` free for terminal `SIGINT`. |
-| **Windows GUI** | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size zoom in / out / reset (recompute `cell_w, cell_h` → `SetPaneSizes`). |
+| **PWA / Browser** | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy active selection (`YankSelection`) / Paste from clipboard (`PaneInputEvent.Paste`) — leaves `Ctrl+C` free for terminal `SIGINT`. |
+| **PWA / Browser** | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size zoom in / out / reset (recompute `cell_w, cell_h` → `SetPaneSizes`; prevent browser page zoom). |
+| **PWA / Browser** | `F11` / `Ctrl+Shift+F` | Toggle fullscreen + Chromium **Keyboard Lock** (`navigator.keyboard.lock(['KeyW','KeyN','KeyT','Tab'])`) so `Ctrl+W`/`Ctrl+N`/`Ctrl+T`/`Ctrl+Tab` pass straight into Vim/bash. |
 | **Direct `Alt`** | `Alt+1..9` | `FocusWorkspaceIndex { index: 0..8 }` |
 | **Direct `Alt`** | `Alt+h` / `j` / `k` / `l` | `FocusDirection { dir: "left" \| "down" \| "up" \| "right" }` |
 | **Direct `Alt`** | `Alt+n` / `Alt+b` | `FocusNextAttention` / Toggle sidebar visibility |
 | **Prefix (`Ctrl+b`)** | `Ctrl+b` (double) | `SendInput { data: "\x02", enter: false }` (literal prefix byte) |
 | **Prefix (`Ctrl+b`)** | `%` or `\|` / `"` or `-` | `SplitPane { axis: "h" }` / `SplitPane { axis: "v" }` |
-| **Prefix (`Ctrl+b`)** | `x` / `z` / `d` / `b` / `a` | `ClosePane` / `ToggleZoomPane` / `Detach` / Toggle sidebar / `FocusNextAttention` |
+| **Prefix (`Ctrl+b`)** | `x` / `z` / `d` / `b` / `a` / `A` | `ClosePane` / `ToggleZoomPane` / `Detach` / Toggle sidebar / `FocusNextAttention` / Attention Triage Overlay |
 | **Prefix (`Ctrl+b`)** | `c` / `n` / `p` / `1..9` / `,` | `CreateWorkspace` / `CycleWorkspace(+1)` / `CycleWorkspace(-1)` / `FocusWorkspaceIndex` / Inline rename (`RenameWorkspace`) |
 | **Prefix (`Ctrl+b`)** | Arrows / `H` `J` `K` `L` | `FocusDirection` / `ResizePane { delta_permille: ±50 }` |
 | **Prefix (`Ctrl+b`)** | `[` / `T` / `r` | Enter copy mode / Cycle theme preset / Reload config & theme |
 | **Copy Mode** | `h`/`j`/`k`/`l`, Arrows, `w`/`e`/`b`/`W`/`E`/`B`, `0`/`^`/`$`, `H`/`M`/`L` | Move local `CopyCursor` (auto-scroll on top/bottom edge via `ScrollPane`). *(MVP can defer copy-mode Vim motions to Phase 2 and keep mouse selection + wheel scroll in Phase 1.)* |
 | **Copy Mode** | `v`/`Space`, `V`, `y`/`Enter`, `/`, `PgUp`/`PgDn`/`g`/`G`, `q`/`Esc` | Char/line visual select, `YankSelection`/`YankPane`, `SearchPane`, `ScrollPane`, exit copy mode. |
 
-> **Critical Windows Keyboard Traps:**
-> - **Suppress Windows Alt-menu beeps:** Handle `WM_SYSKEYDOWN`, `WM_SYSKEYUP`, and `WM_SYSCHAR` (return `0` instead of forwarding to `DefWindowProcW`) for all `Alt+<key>` bindings; only pass `Alt+F4` (and `Alt+Space` if desired) to `DefWindowProcW`.
-> - **`AltGr` on non-US keyboards:** Windows synthesizes `VK_LCONTROL` + `VK_RMENU` (`MOD_CTRL | MOD_ALT`) for `AltGr`. When `ToUnicodeEx` / `WM_CHAR` produces a printable character while `AltGr` is held (e.g. `@`, `{`, `}`, `|`, `\`), strip `MOD_CTRL | MOD_ALT` so it reaches the shell as a normal printable `Key` instead of triggering `Ctrl+Alt` shortcuts.
+> **Browser-Reserved Shortcut Reality (Important in Windowed PWA Mode):**
+> - Call `e.preventDefault()` on terminal keys (`Tab`, `Backspace`, `Space`, `F1..F12`, `Alt+*`, `Ctrl+b/r/s/f/p/l/a/e/k/u/d/c/z/...`) so browser chrome never steals them.
+> - **Windowed PWA limitation:** In Edge and Chrome, **`Ctrl+W`** (close window), **`Ctrl+N`**, **`Ctrl+T`**, and **`Ctrl+Tab`** are intercepted by the browser in normal windowed mode before JS sees them.
+> - **Built-in mitigations:**
+>   1. **Fullscreen + Keyboard Lock (`F11` / `Ctrl+Shift+F`):** In fullscreen mode, Chromium/Edge allows `navigator.keyboard.lock(['KeyW', 'KeyN', 'KeyT', 'Tab'])`, passing all four straight to the terminal.
+>   2. **Windowed escape hatch:** Support optional `Ctrl+Shift+W` (or `Ctrl+b w`) → `SendInput { data: "\x17", enter: false }` so Vim window commands and bash backward-kill-word stay reachable even outside fullscreen.
 
 #### Mouse Constants (`PaneInputEvent.Mouse` & `WirePaneFrame.mouse_tracking`)
 - **`kind: u8`:** `0` = `MOUSE_PRESS`, `1` = `MOUSE_RELEASE`, `2` = `MOUSE_DRAG`, `3` = `MOUSE_MOVE`, `4` = `MOUSE_SCROLL_UP`, `5` = `MOUSE_SCROLL_DOWN`, `6` = `MOUSE_SCROLL_LEFT`, `7` = `MOUSE_SCROLL_RIGHT`.
 - **`button: u8`:** `0` = Left, `1` = Middle, `2` = Right, `3` = None (motion without button), `4+` = Extra buttons (`button - 4`).
 - **`mouse_tracking: u8`:** `0` = Off, `1` = X10 (press only), `2` = Normal (press + release), `3` = Button (press + release + drag), `4` = Any (all motion).
 - **Precedence rule (matches `mouse.blood`):**
-  1. Sidebar clicks, divider drags, and pane header clicks are always handled by `bmux-gui`.
+  1. Titlebar, sidebar clicks, divider drags, and pane header clicks are always handled by the PWA shell.
   2. Holding `Shift` or `Alt` (or being in copy mode) bypasses child mouse tracking so wheel scrolls `bmux` scrollback and left-drag selects text even inside Claude Code / `vim` / `htop`.
   3. Otherwise, if `pane.mouse_tracking > 0` (or `pane.alt_screen` for wheel), forward `PaneInputEvent.Mouse` with **0-based pane-inner-local** `(col, row)`.
 
-### Layout & Coordinate Rules (Split-Tree Ownership in Daemon, Pixel Layout in `bmux-gui`)
+### Layout & Coordinate Rules (Split-Tree Ownership in Daemon, Pixel Layout in PWA)
 
-`bmux` cleanly separates **topology ownership** (daemon) from **pixel geometry ownership** (`bmux-gui`):
+`bmux` cleanly separates **topology ownership** (daemon) from **pixel geometry ownership** (PWA):
 
 1. **Daemon owns the split tree (`layout_tree`):**
    - Every `RenderFrame` carries `layout_tree: Option<WireLayoutNode>` with the active workspace's real binary split tree (`Leaf { pane_id }` and `Split { node_id, axis, ratio_permille, first, second }`, where `node_id` is the split's stable `LayoutTree` node index and `ratio_permille` is clamped `100..=900`).
-   - When the active workspace has `zoomed_pane != null`, `layout_tree` **still carries the full underlying split tree** (so the GUI never loses topology), while `zoomed_pane` tells the GUI to render only that pane across the full stage rect (and `RenderFrame.panes` contains only the zoomed pane).
-2. **`bmux-gui` owns pixel layout (`native_layout: true` + `SetPaneSizes` + `SetSplitRatio`):**
+   - When the active workspace has `zoomed_pane != null`, `layout_tree` **still carries the full underlying split tree** (so the PWA never loses topology), while `zoomed_pane` tells the PWA to render only that pane across the full stage rect (and `RenderFrame.panes` contains only the zoomed pane).
+2. **PWA owns pixel layout (`native_layout: true` + `SetPaneSizes` + `SetSplitRatio`):**
    - Connect with `{"Attach":{"cols":stage_cols,"rows":stage_rows,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}`.
-   - **Ignore `pane.rect` in native mode:** When `native_layout: true`, `WirePaneFrame.rect` is strictly a TUI cell-space fallback and must be ignored by the GUI. Derive every pane's pixel bounds from `RenderFrame.layout_tree` (or the full pixel stage rect when `zoomed_pane != null`), and read live terminal cell dimensions from `pane.rows.len()` and `PaneView.{cols, rows}`.
-   - Compute the pixel stage rect (`window_px` minus native pixel sidebar & status bar).
+   - **Ignore `pane.rect` in native mode:** When `native_layout: true`, `WirePaneFrame.rect` is strictly a TUI cell-space fallback and must be ignored by the PWA. Derive every pane's pixel bounds from `RenderFrame.layout_tree` (or the full pixel stage rect when `zoomed_pane != null`), and read live terminal cell dimensions from `pane.rows.len()` and `PaneView.{cols, rows}`.
+   - Compute the pixel stage rect (`viewport` minus titlebar overlay, sidebar, and status bar).
    - Walk `layout_tree` recursively in pixels (or assign the full pixel stage rect to `zoomed_pane`):
      - For `Split { node_id, axis: "Horizontal", ratio_permille, first, second }`: divide available width minus a crisp `1–2 px` vertical divider gap using `ratio_permille / 1000.0` (zero wasted cell columns!), associating that divider handle with `node_id`.
      - For `Split { node_id, axis: "Vertical", ratio_permille, first, second }`: divide available height minus a crisp `1–2 px` horizontal divider gap using `ratio_permille / 1000.0` (zero wasted cell rows!), associating that divider handle with `node_id`.
-   - Inside each pane's pixel box, reserve **any desired pixel header height** (e.g., `24–28 px` DIPs, or **`0 px` for headerless panes**) — the remaining `content_rect` is the terminal viewport.
-   - For each visible `TerminalBlock`, compute exact cell dims from DirectWrite monospace metrics:
+   - Inside each pane's pixel box, reserve **any desired pixel header height** (e.g., `24–28 px`, or **`0 px` for headerless panes**) — the remaining `content_rect` is the terminal viewport.
+   - For each visible `TerminalBlock`, compute exact cell dims from DPR-snapped monospace metrics:
      ```text
      cols = max(1, floor(content_rect.w / cell_w))
      rows = max(1, floor(content_rect.h / cell_h))
      ```
-   - Send `SetPaneSizes` **only when any visible pane's `(cols, rows)` changed** (window resize, DPI/font change, sidebar toggle, split/close/zoom, or divider drag crossing a cell boundary).
-   - **Smooth pixel divider dragging (`SetSplitRatio`):** Record the dragged divider's `node_id` and its enclosing split span in pixels. On pointer move, compute the **absolute** ratio `ratio_permille = clamp(round(pointer_offset_px * 1000 / split_span_px), 100, 900)` and send `SetSplitRatio { node_id, ratio_permille }` (eliminating rounding drift and reaching outer dividers in nested same-axis splits like `[1 | 3] || [2 | 4]`). Cancel any active drag if `active_ws` or pane membership changes so a stale `node_id` is never reused. Only emit `SetPaneSizes` when a pane's integer `(cols, rows)` actually changes. Keep `ResizePane` for keyboard shortcuts (`Ctrl+b H/J/K/L`).
+   - Send `SetPaneSizes` **only when any visible pane's `(cols, rows)` changed** (`ResizeObserver`, `devicePixelRatio` change, font zoom, sidebar toggle, split/close/zoom, or divider drag crossing a cell boundary).
+   - **Smooth pixel divider dragging (`SetSplitRatio`):** Record the dragged divider's `node_id` and its enclosing split span in pixels. On `pointermove` (using `setPointerCapture`), compute the **absolute** ratio `ratio_permille = clamp(round(pointer_offset_px * 1000 / split_span_px), 100, 900)` and send `SetSplitRatio { node_id, ratio_permille }` (eliminating rounding drift and reaching outer dividers in nested same-axis splits like `[1 | 3] || [2 | 4]`). Cancel any active drag if `active_ws` or pane membership changes so a stale `node_id` is never reused. Only emit `SetPaneSizes` when a pane's integer `(cols, rows)` actually changes. Keep `ResizePane` for keyboard shortcuts (`Ctrl+b H/J/K/L`).
 3. **Multi-Client Per-Pane Negotiation (Verified in `layout.blood` & `daemon.blood`):**
-   - **GUI-only (`native_layout: true`):** Every pane's PTY and `vt.Terminal` are resized to the **exact 1:1 `(cols, rows)`** sent in `SetPaneSizes` — zero daemon-subtracted header rows, zero 1-cell divider gaps. Newly spawned panes (before the GUI's first `SetPaneSizes`) keep their initial spawned size and are never shrunk to `0`.
-   - **TUI + GUI simultaneously:** For each pane, the daemon computes `min(tui_inner, gui_pane_size)` per dimension (`negotiate_pane_dims`) so neither client clips. Detaching or disconnecting either client immediately restores the other client's exact dimensions. Always render using `pane.rows.len()` and `PaneView.{cols, rows}` from each incoming `RenderFrame`.
+   - **PWA-only (`native_layout: true`):** Every pane's PTY and `vt.Terminal` are resized to the **exact 1:1 `(cols, rows)`** sent in `SetPaneSizes` — zero daemon-subtracted header rows, zero 1-cell divider gaps. Newly spawned panes (before the PWA's first `SetPaneSizes`) keep their initial spawned size and are never shrunk to `0`.
+   - **TUI + PWA simultaneously:** For each pane, the daemon computes `min(tui_inner, gui_pane_size)` per dimension (`negotiate_pane_dims`) so neither client clips. Detaching or disconnecting either client immediately restores the other client's exact dimensions. Always render using `pane.rows.len()` and `PaneView.{cols, rows}` from each incoming `RenderFrame`.
    - **TUI-only (`native_layout: false`):** 100% unchanged legacy whole-cell layout (`compute_workspace_area_with` + `pane_inner_rect`).
 
 ### Real Captured Wire Examples (Live `./bmux bridge` Output)
 
 #### 1. Handshake (`Ping` → `Pong`)
 ```json
-// Client -> bmux bridge
+// Client -> bmux web (/ws)
 "Ping"
-// bmux bridge -> Client
-{"Pong":{"pid":195775,"session":"split-test","version":"0.1.15"}}
+// bmux web (/ws) -> Client
+{"Pong":{"pid":195775,"session":"split-test","version":"0.1.23"}}
 ```
 
-#### 2. Native GUI Attach (`native_layout: true`) & Exact `SetPaneSizes`
+#### 2. Native Attach (`native_layout: true`) & Exact `SetPaneSizes`
 ```json
-// Client -> bmux bridge (initial exact 80x29 pane, zero lost header row)
+// Client -> bmux web (/ws) (initial exact 80x29 pane, zero lost header row)
 {"Attach":{"cols":80,"rows":29,"sidebar_visible":false,"sidebar_width":0,"native_layout":true}}
 
-// bmux bridge -> Client (RenderFrame includes layout_tree; rows array has exact 29 rows)
+// bmux web (/ws) -> Client (RenderFrame includes layout_tree; rows array has exact 29 rows)
 {"Frame":{"0":{"seq":1,"cols":80,"rows":29,"sidebar_visible":false,"sidebar_width":0,"session":{"session_name":"gui","pid":82301,"active_ws":1,"active_pane":1,"attention_pane":null,"outer_osc7501":"\u001b]7501;state=clear\u001b\\","workspaces":[{"id":1,"name":"main","active_pane":1,"zoomed_pane":null,"pane_ids":[1]}],"panes":[{"id":1,"workspace_id":1,"title":"","cwd":"","command":"","alive":true,"exit_code":null,"rows":29,"cols":80,"status":{"pane_id":1,"state":"Idle","kind":"","progress":null,"app":"","title":"","msg":"","needs_attention":false,"record_count":0}}]},"layout_tree":{"Leaf":{"pane_id":1}},"dividers":[],"panes":[{"pane_id":1,"rect":{"x":0,"y":0,"w":80,"h":28},"cursor_visible":true,"cursor_row":0,"cursor_col":0,"cursor_shape":2,"scrollback_len":0,"scroll_offset":0,"mouse_tracking":0,"alt_screen":false,"kitty_event_types":false,"rows":[{"bg_spans":[],"runs":[]}]}]}}}
 
-// Client -> bmux bridge (exact per-pane resize after pixel layout)
+// Client -> bmux web (/ws) (exact per-pane resize after pixel layout)
 {"SetPaneSizes":{"sizes":[{"pane_id":1,"cols":92,"rows":31}]}}
 ```
 
@@ -510,7 +567,7 @@ Printable keys use their Unicode scalar value (`0x20..=0x10FFFF`, excluding `0xE
 | `rename_badge_bg` / `flash_fg` | `#f0a830` / `#56c288` | `#b86f00` / `#1f8750` | `#a34a28` / `#63c991` |
 
 ### Terminal Default & ANSI-16 / xterm-256 Palette (For `TerminalBlock`)
-Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `bmux-gui` renders `"Default"` and `{"Indexed":{"0":0..255}}` directly:
+Unlike `bmux attach` (which inherits terminal colors from an outer emulator), the PWA renders `"Default"` and `{"Indexed":{"0":0..255}}` directly:
 
 | Terminal Token | `dark` (default) | `light` | `crimson` (`#C7313A`) |
 |---|---|---|---|
@@ -532,42 +589,42 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 
 ### OS Light/Dark Sync (`SetColorScheme` + DEC 2031)
 - Send `{"SetColorScheme":{"light":palette.is_light}}` immediately after `Attach` and whenever the active theme switches light ↔ dark.
-- On Windows, listen for `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`) and query `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` (`0` = dark, `1` = light). When `theme == "auto"`, swap the palette, call `DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ...)`, and send `SetColorScheme`.
+- Listen for `window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', ...)`. When `theme == "auto"`, swap the CSS custom properties + canvas palette, update `<meta name="theme-color">` so the PWA titlebar matches immediately, and send `SetColorScheme`.
 - The daemon stores `color_scheme`, updates every live `vt.Terminal.set_color_scheme`, and pushes DEC 2031 (`\x1b[?997;1n` dark / `\x1b[?997;2n` light) to every child pane that enabled `?2031h` (`color_scheme_reports`).
 
 ---
 
-## 4. Windows Blood GPU Stack & Build Notes
+## 4. `bmux web` Server & Native-Feel PWA Stack
 
-### Blood `v0.0.30` Windows Prerequisites
-- **OS:** Windows 10/11 x86-64-v3.
-- **Toolchain:** Clang 16+ (`clang` / `lld-link`), MSVC C++ Build Tools (Desktop development with C++), and Windows 10/11 SDK (`d3d12.lib`, `dxgi.lib`, `dwrite.lib`, `user32.lib`, `gdi32.lib`, `dwmapi.lib`, `imm32.lib`, `ole32.lib`, `shell32.lib`).
-- **Blood install:** Download the latest `v0.0.30+` Windows ZIP from `anomalyco/blood` releases (or run `install.ps1`), verify `blood --version` reports `0.0.30+`.
+### Server-Side Architecture in Blood (`web.blood` + `cli.blood`)
+`bmux web` lives directly inside the existing Linux/WSL2 `bmux` binary (`Blood v0.0.30+`) — zero Windows build toolchain, zero external runtime:
 
-### Reusing Blood `pkg/ui` / `switchblade` `libs/ui/win`
-`bmux-gui` can build directly on the existing Blood native GPU UI stack (`pkg/ui` / `switchblade` `libs/ui/win`):
-
-| Component | Role in `bmux-gui` |
+| Component | Role in `bmux web` |
 |---|---|
-| `d3d12_win.c` + `shaders_dxil.inc` | D3D12 swapchain, instanced solid/rounded quads (`WireBgSpan`, chrome panels, dividers, progress bars, cursor), glyph atlas upload, vsync / waitable swapchain pacing. |
-| `text_win.c` + `dwrite_c.h` | DirectWrite monospace font loading, exact DPI-aware cell metrics (`cell_w`, `cell_h`, baseline), Cleartype/grayscale glyph rasterization, fallback for box-drawing / Powerline / Nerd Font / emoji glyphs. |
-| `shell_win.c` | Win32 window creation, Per-Monitor V2 HiDPI (`WM_DPICHANGED`), dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), mouse/wheel/focus/resize/clipboard, `WM_SETTINGCHANGE`. |
-| `ui_ime.h` | Win32 IMM32 IME composition (`WM_IME_STARTCOMPOSITION`, candidate window positioning at active pane cursor, `GCS_RESULTSTR` commit). |
-| `libs/gui2/linux` *(optional)* | Linux desktop backend if cross-platform local dev on Linux is desired alongside Windows. |
+| `web.blood` + `web_tests.blood` | Non-blocking `epoll` HTTP/1.1 + RFC 6455 WebSocket server (`127.0.0.1:<port>`), strict `Origin` validation, `/api/sessions` socket scanner, static asset responder (embedded bytes + optional `--dev-dir`), and per-client WS ↔ daemon Unix socket relay with `256 KiB` write buffers and `PING`/`PONG`/`CLOSE` handling. |
+| `web_assets/` (embedded into `web_assets.blood`) | Self-contained, zero-npm PWA files (`index.html`, `manifest.webmanifest`, `sw.js`, `app.css`, `app.js`, `renderer.js`, `keymap.js`, `theme.js`, icons). |
+| `cli.blood` | Adds `bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]`. |
+| RFC 6455 WebSocket framing | Either `pkg/http` WebSocket helpers (`http.websocket_accept_key`, `http.ws_encode_frame_into`, `http.ws_decode_frame`) or a tiny pure-Blood RFC 6455 module using `std.crypto.sha1` + `std.enc.base64_encode_into`. |
 
-### Desktop Rendering & Input Details (Windows Quality Bar)
-- **Fractional DPI scaling (`125%`, `150%`, `175%`):** Snap monospace `(cell_w, cell_h)` to **integer physical pixels** (`ceil`) before laying out `WireBgSpan` quads and glyph origins so there are zero subpixel seams between cells or blurry text baselines.
-- **Box-drawing, block elements & braille (`─│┌┐└┘█▀▄⠋⠙`):** Either render Unicode Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), and Braille (`U+2800..U+28FF`) with crisp pixel-aligned D3D12 quads, or configure a reliable fallback font chain (`Cascadia Mono`, `JetBrainsMono Nerd Font`, `Consolas`, `Segoe UI Symbol`, `Segoe UI Emoji`).
-- **Cursor blink & unfocused appearance:** Odd DECSCUSR `cursor_shape` values (`1` = `BlockBlink`, `3` = `UnderlineBlink`, `5` = `BarBlink`) blink on a ~530 ms Win32 timer (reset to visible solid on every keystroke, paused when unfocused). When the window is unfocused, draw a 1 px hollow outline block cursor instead of a solid filled block.
-- **Precision touchpad / smooth wheel scrolling:** Accumulate fractional `WM_MOUSEWHEEL` deltas (`< WHEEL_DELTA = 120`) in a per-axis remainder variable and emit one scroll step per `±120` units so trackpad scrolling is smooth and never drops small gestures.
+### Native-Feel Desktop PWA Shell (Windows Edge / Chrome)
+- **Window Controls Overlay (minimal chrome, no browser toolbar):**
+  - `manifest.webmanifest` sets `"display": "standalone"`, `"display_override": ["window-controls-overlay"]`, and matching `"background_color"` / `"theme_color"` (`#0d121b` default dark) so there is zero white flash on startup.
+  - A thin custom top titlebar uses `-webkit-app-region: drag` / `app-region: drag` sized to `env(titlebar-area-x/y/width/height)` (with `app-region: no-drag` on interactive controls) so the app looks and drags like a native desktop window (VS Code / Discord style).
+- **App-like CSS defaults:** `overscroll-behavior: none`, `user-select: none` on shell chrome, suppressed default browser right-click menu on terminal panes (or custom copy/paste/split menu).
+- **Offline service worker (`sw.js`):** Precaches the PWA shell assets with a network-first-or-stale-while-revalidate strategy so clicking the installed Windows Start Menu / taskbar icon always opens cleanly — even if `bmux web` hasn't been started yet — showing a sleek **Disconnected** card with the one-line `bmux web` command and automatic reconnect polling.
+- **No TLS friction on Windows + WSL2:** Edge and Chrome treat `http://localhost:<port>` and `http://127.0.0.1:<port>` as secure contexts, enabling PWA install, Service Workers, Web Notifications, App Badging, Clipboard API, and Keyboard Lock with zero self-signed certificates.
+
+### Browser Rendering & Input Quality Bar
+- **Fractional DPI scaling (`125%`, `150%`, `175%` on Windows):** Measure monospace font metrics via `CanvasRenderingContext2D.measureText('M')`, snap `(cell_w, cell_h)` to **integer physical pixels** (`Math.ceil(cssPx * dpr)`), and size each pane `<canvas>` backing store to exact integer device pixels (`Math.round(rect.w * dpr)`) so there are zero subpixel seams between cells or blurry text baselines.
+- **Dirty-row Canvas 2D rendering (Phase 1) → optional WebGL2/WebGPU glyph atlas (Phase 4):**
+  - Hash or compare each `WireRow` against the last painted row per pane and repaint only changed rows (`requestAnimationFrame` coalesced, keeping only the latest `RenderFrame` if multiple arrived before the next vsync).
+  - Draw Unicode Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), and Braille (`U+2800..U+28FF`) with crisp pixel-aligned geometry so TUI borders and spinners stay sharp at every zoom level.
+  - Default monospace font stack: `'Cascadia Mono', 'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace` (configurable via settings).
+- **Cursor blink & unfocused appearance:** Odd DECSCUSR `cursor_shape` values (`1` = `BlockBlink`, `3` = `UnderlineBlink`, `5` = `BarBlink`) blink on a ~530 ms timer (reset to visible solid on every keystroke, paused when unfocused). When `document.hasFocus()` is false, draw a 1 px hollow outline block cursor instead of a solid filled block.
+- **Precision touchpad / smooth wheel scrolling:** Normalize `WheelEvent.deltaMode` (`PIXEL`, `LINE`, `PAGE`), accumulate fractional deltas per pane in a remainder variable, and emit one scroll step per threshold so trackpad scrolling is smooth and never drops small gestures.
 - **Resize-race clipping:** Between sending `SetPaneSizes` and receiving the resized `RenderFrame`, incoming frames may briefly carry the old `(cols, rows)`; always clip rendering to `min(pane.rows.len(), content_rows)` without crashing or stretching.
-- **OSC 8 clickable hyperlinks:** When `WireRow.links` is present (and optional regex URL fallback), underline hovered links while `Ctrl` is held and open `link.uri` via `ShellExecuteW` on `Ctrl+Click` (validating `http://` / `https://` / `file://` schemes).
-
-### Win32 Hidden-Pipe Transport Architecture
-1. Create two anonymous pipe pairs (`CreatePipe` with `bInheritHandle = TRUE` on child ends, `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` on parent ends) for child `stdin` and `stdout` (plus optional `stderr` pipe for diagnostics/toast on startup failure).
-2. Spawn the PATH-safe non-login bridge command (`wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s <session>'` or `ssh -T <host> 'PATH="$HOME/.local/bin:$PATH" exec bmux bridge -s <session>'`) via `CreateProcessW` with `dwCreationFlags = CREATE_NO_WINDOW` and `STARTF_USESTDHANDLES`.
-3. Run a small dedicated **bridge reader thread** reading `stdout` into a line ring/queue and waking the Win32 UI thread (`PostMessageW(hwnd, WM_APP_BRIDGE_MSG, 0, 0)`) whenever one or more complete JSON lines arrive.
-4. Write outbound JSON request lines from the UI thread (or a non-blocking writer queue) to the `stdin` pipe; drain the inbound queue on `WM_APP_BRIDGE_MSG`, keeping only the **latest** `RenderFrame` if multiple arrived during one vsync interval (while still processing every `Yanked` / `Error` / `Pong` message).
+- **OSC 8 clickable hyperlinks:** When `WireRow.links` is present (and optional regex URL fallback), underline hovered links while `Ctrl` is held and open `link.uri` via `window.open(uri, '_blank', 'noopener,noreferrer')` on `Ctrl+Click` after validating `http:` / `https:` schemes only.
+- **Clipboard & OSC 52:** Write incoming `IpcResponse.Yanked` to `navigator.clipboard.writeText(text)` with a brief status-bar flash (and a one-click "Copy" toast fallback if an unfocused browser tab denies async clipboard write). Paste via `Ctrl+Shift+V`, middle-click, or browser `paste` event → `PaneInputEvent.Paste`.
 
 ---
 
@@ -576,53 +633,100 @@ Unlike `bmux attach` (which inherits terminal colors from an outer emulator), `b
 ### Phase 0 — Bridge, Streaming Backpressure & Native-Layout Protocol `[DONE]`
 - [x] `bmux bridge [-s|--session NAME] [--socket PATH]` non-blocking `epoll` stdio ↔ Unix socket relay with auto-daemon startup, `256 KiB` high-water backpressure, half-close on `stdin` EOF, and strictly protocol-clean `stdout`.
 - [x] `FrameCoalescer` in `daemon.blood` (1-in-flight backpressure, 0 ms urgent pushes, ~60 Hz PTY burst coalescing).
-- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>` with split `node_id`, `IpcRequest.SetPaneSizes`, `IpcRequest.SetSplitRatio`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach), DECSCUSR `cursor_shape` forwarding, `Pong.version` handshake (`v0.1.15+`), and zero-overhead OSC 8 `WireRow.links`.
-- [x] Unit tests (`63/63`) + headless raw-pipe E2E verified.
+- [x] Native-layout protocol (`Attach { native_layout: true }`, `RenderFrame.layout_tree: Option<WireLayoutNode>` with split `node_id`, `SetPaneSizes`, `SetSplitRatio`, and per-pane `negotiate_pane_dims` supporting 1:1 GUI sizing + simultaneous TUI/GUI co-attach), DECSCUSR `cursor_shape` forwarding, `Pong.version` handshake (`v0.1.15+`), and zero-overhead OSC 8 `WireRow.links`.
+- [x] Unit tests (`83/83` as of `v0.1.23`) + headless raw-pipe E2E verified.
 
-### Phase 1 — Minimal GPU Attach Window (MVP, `TerminalBlock` Only) `[NEXT]`
-- [ ] **P1.1 Project scaffold, `Block` seam & Win32 pipe bridge:** Set up `bmux-gui` Blood package referencing `pkg/ui` / `libs/ui/win` + `ui.tokens`; define the minimal `Block` / `BlockKind.Terminal(TerminalBlock)` / `BlockMeta` host seam; implement Win32 hidden-pipe `BridgeProcess` (`CreateProcessW` + `CREATE_NO_WINDOW` + reader thread + `WM_APP_BRIDGE_MSG` wakeup) and JSON frame codec matching the `{"0":...}` tuple rules above.
-- [ ] **P1.2 Pixel layout walker, monospace metrics & `SetPaneSizes`:** Measure DirectWrite monospace cell dimensions `(cell_w, cell_h)` at window DPI, send initial `Ping` + `Attach { native_layout: true, ... }` + `SetColorScheme`, walk `RenderFrame.layout_tree` (or `zoomed_pane`) into pixel rects, and send `SetPaneSizes` whenever any visible block's `floor(content_w / cell_w)` or `floor(content_h / cell_h)` changes (`WM_SIZE`, `WM_DPICHANGED`, split/close/zoom).
-- [ ] **P1.3 `TerminalBlock` cell renderer:** Render `RenderFrame.panes` inside each block's pixel `content_rect` via D3D12 quads (`WireBgSpan` + run backgrounds + DECSCUSR block/underline/bar cursor from `cursor_shape`) and DirectWrite shaped `WireRun` text with full SGR `attrs` (`Bold`, `Dim`, `Italic`, `Underline`, `Reverse`, `Hidden`, `Strike`, `Undercurl`, `Overline`) and ANSI-16 / xterm-256 / 24-bit RGB color resolution.
-- [ ] **P1.4 Shell input & `KeyRouter` port:** Translate Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN`/`WM_CHAR`/`WM_KEYUP` + IME (`ui_ime.h`) + `Ctrl+V`/middle-click paste + `WM_SETFOCUS`/`WM_KILLFOCUS` through shell `KeyRouter` (configurable `Ctrl+b` prefix, direct `Alt` chords, copy/rename modes, standalone modifier filtering), dispatching unconsumed events to the focused block (`TerminalBlock` → `PaneInputEvent.{Key, Paste, Focus}`) and shell commands to workspace/split/zoom IPC requests.
-- **Exit gate:** Launch `bmux-gui.exe` on Windows → auto-connects to WSL2 `bmux` → interactive shell, `vim`/Neovim (with DECSCUSR bar/block cursor), Claude Code, splits (`Ctrl+b %`/`"`), zoom (`Ctrl+b z`), IME, and live co-attach with a Linux `bmux attach` TUI all work cleanly with zero ConPTY.
+### Phase 1 — `bmux web` Server & Minimal PWA Attach Window (MVP, `TerminalBlock` Only) `[IN PROGRESS]`
+- [x] **P1.1 `bmux web` HTTP + WebSocket server (`web.blood`, `web_tests.blood`, `cli.blood`) `[DONE v0.1.24]`:**
+  - `bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]` — self-contained RFC 6455 + HTTP/1.1 implementation on `std.os.tcp_listen_with` + `epoll` (zero new package deps; `std.crypto.sha1` + `std.enc.base64_str` for the handshake accept key).
+  - Single-process non-blocking `epoll` loop serving embedded static assets (`web_assets/` embedded in `web_assets.blood`, sync-tested against disk), `/api/sessions` (sorted `*.sock` scan of `$XDG_RUNTIME_DIR/bmux/` fallback `/tmp/bmux-<uid>/`), and `/ws` RFC 6455 upgrades with mandatory exact `http://localhost:<port>` / `http://127.0.0.1:<port>` `Origin` check (403 fail-closed; `Origin`-present check on `/api/*`), loopback-only `--host` refusal for non-127/8, auto-daemon startup via `ensure_daemon_running`, `?session=<name>` override, `256 KiB` per-direction write backpressure with EPOLLIN pause/resume, interleaved `PING`/`PONG`/`CLOSE` handling, fragmentation assembly, 4 MiB message cap (close `1009`), protocol-error closes (`1002`), and graceful close draining (FIN + bounded absorb so `1009`/`Detach` closes never RST mid-send).
+  - 1:1 WS TEXT frame ↔ newline-delimited `IpcRequest`/`IpcResponse` relay (each daemon line = one unmasked TEXT frame); `X-Bmux-Version` header on every response; `--dev-dir` live asset override with `..` traversal rejection; unique per-client IDs in epoll tags with order-preserving `try_remove` reaping (mirrors `daemon.blood`).
+  - Verified: 23 new unit tests (`web_tests.blood`, incl. RFC 6455 known handshake vector), 25-check live WS E2E (handshake, `Ping`→`Pong.version`, native `Attach`+`layout_tree`, exact `SetPaneSizes`, key echo, `SplitPane` node_id, nested `SetSplitRatio` 700 + inner-preserved + invalid→`Error`, zoom preserving `layout_tree`, `SetColorScheme` no-ack, `/api/sessions` auto-listing, `Detach`→`Ok`+close, forged-Origin 403, OSC-52 `Yanked` relay, oversized 1009, `PING`→`PONG` echo), 50k-line burst in 4 coalesced frames, two-client co-attach, and `--dev-dir` + arg-validation smoke tests.
+- [x] **P1.2 Installable PWA shell, `Block` seam & WebSocket client `[DONE v0.1.25]`:**
+  - `index.html` app shell (Window Controls Overlay draggable titlebar with brand + session chip + connection-state pill, stage, bottom status bar, Disconnected card with `bmux web` hint + Reconnect button), `manifest.webmanifest` (`standalone` + `window-controls-overlay`, SVG + PNG 192/512 icons with the 512 also `maskable`), `sw.js` (versioned shell precache, network-first navigations with cached offline fallback), `app.css` (dark-default tokens, no flash before theme application).
+  - `app.js`: `Connecting`/`Attached`/`Disconnected` state machine with 250ms → 500ms → 1s → 2s (capped 5s) exponential-backoff reconnect, `Ping` → `Pong.version >= 0.1.15` handshake, `Attach { native_layout: true }` + `SetColorScheme` on attach (mutations never wait for acks while attached), latest-frame coalescing on `requestAnimationFrame`, `Detach` on `pagehide`, and the minimal `Block` / `BlockKind.Terminal(TerminalBlock)` / `BlockMeta` / `BlockHost` seam (contentRect-driven, meta synced from `RenderFrame` session snapshots; pixel layout walker + WireRow canvas renderer land in P1.3). `theme.js` mirrors the `dark`/`light` presets as CSS custom properties + `<meta name="theme-color">` (live preset cycling lands in P2.4). `web.blood` serves `/app.css`, `/app.js`, `/theme.js`.
+  - Verified in Chromium: attach + session badge + `theme-color` + service-worker control, Disconnected card + capped backoff on server kill, automatic re-attach on restart, and offline navigation from the precached shell while `bmux web` is down.
+- [x] **P1.3 Pixel layout walker, DPR-snapped metrics & `TerminalBlock` renderer `[DONE v0.1.26]`:**
+  - `renderer.js`: dirty-row Canvas 2D blitter in device pixels — spec paint order (`WireBgSpan` quads → `WireRun` cells → cursor), row-signature diffing with cursor invalidation, full SGR `attrs`, `Default`/ANSI-16/xterm-256-cube/24-bit RGB colors, DECSCUSR shapes 0-6 with 530 ms blink + unfocused hollow outline, and crisp geometric box-drawing (single/heavy/double/rounded/half/diagonal), block elements (eighths/halves/quadrants/shades), and braille glyphs; unknown glyphs fall back to the font.
+  - `app.js`: `layout_tree` pixel walker (zoomed pane = full stage; stale block roots hidden when not in `frame.panes`), 2 px crisp dividers, DPR-snapped `(cell_w, cell_h)` via `measureText` + ceil-to-device-pixels (re-measured on resize / DPI change / `fonts.ready`), and `SetPaneSizes` emitted only when integer `(cols, rows)` change. Block headers: active dot, `[Z]`/scrollback badges, exit / OSC 7501 state badges, attention tint. `theme.js` gained ANSI-16 palettes; `bmux web` serves `/renderer.js`.
+  - Verified in Chromium with pixel-sample assertions (truecolor span, box band/corner, bold indexed fg, braille ink, block cursor fill, underline), walker tiling (exact 2 px gaps, no overlap, zoom full-stage, hidden stale roots), captured `SetPaneSizes` (consolidated + dedup), a 50k-line burst at live bottom, colored prompts + DECSCUSR bar cursors, and unzoom restoring all blocks.
+- [x] **P1.4 Shell input, `KeyRouter` port & IME `[DONE v0.1.27]`:**
+  - `keymap.js` (pure, DOM-free, zero-npm `node --test` suite in `tests/web-keymap.test.mjs`): `encodeKey` (`e.key` scalar or Kitty functional code, full modifier bitmask incl. caps/num lock, unshifted `key` with US-base `e.code` fallback, `us_key` table, AltGr `Ctrl+Alt` stripping) and the `KeyRouter` (`Ctrl+b` prefix with double-tap `0x02` literal + silent unknown chords, exact `keymap.blood` chord table incl. H/J/K/L permille directions, direct `Alt` chords, `Ctrl+Shift+V` paste, F11/`Ctrl+Shift+F` fullscreen, `Ctrl+=/-/0` font zoom, `Ctrl+Shift+W`/`Ctrl+b w` `0x17` escape hatch, standalone-modifier filtering, Kitty release forwarding).
+  - `app.js`: window keydown/keyup with `preventDefault` on everything consumed or forwarded; shell actions over IPC (splits, close, zoom, detach, workspaces, FocusDirection, ResizePane with active pane id, FocusNextAttention); deferred chords (triage/rename/copy-mode/theme/reload) flash their phase instead of leaking keys; hidden cursor-anchored `<textarea>` IME (single-scalar commit → Key, multi-char → bracketed Paste; native paste + `Ctrl+Shift+V` → `PaneInput.Paste`); window focus/blur → `PaneInputEvent.Focus` (`?1004h`); fullscreen Keyboard Lock (`KeyW`/`KeyN`/`KeyT`/`Tab`); live font zoom recomputing DPR metrics + `SetPaneSizes`.
+  - Verified in Chromium against a live daemon: typed `echo P14OK` + Enter executed via synthetic KeyboardEvents (12 events, all preventDefaulted, exact wire shapes), `Ctrl+b %` split 1→2 panes, unknown prefix chord leaked nothing, native paste + `你好世界` composition + single-char `é` commit all landed, Focus IPC on blur/focus, workspace create + `Alt+2`, zoom toggle with stale-root hiding, font zoom (16→17 device px) with `SetPaneSizes`; 15/15 node tests for the pure module.
+- **Exit gate:** Run `bmux web` in WSL2 → open `http://localhost:7680` in Windows Edge/Chrome → install as a desktop PWA → interactive shell, `vim`/Neovim (DECSCUSR bar/block cursor), Claude Code, splits (`Ctrl+b %`/`"`), zoom (`Ctrl+b z`), IME, and live co-attach with Linux `bmux attach` TUI all work cleanly with zero ConPTY.
 
-### Phase 2 — Native GPU Chrome, Mouse, Clipboard & Theme Sync
-- [ ] **P2.1 Native GPU block chrome:** Draw pixel-crisp native D3D12 shell chrome driven by `layout_tree`, `BlockMeta`, and `ThemePalette` tokens (with arbitrary pixel header height or optional `0 px` headerless panes):
-  - Left sidebar (session header, collapsible workspaces with `◆` background attention indicator & `Z` zoom tag, block cards with `▎` accent bars, 10-frame braille spinner, Unicode OSC 7501 badges, smooth GPU progress bars, truncated messages).
-  - Real `1–2 px` crisp pixel split dividers with hit-slop for mouse dragging (`SetSplitRatio { node_id, ratio_permille }` absolute updates; `SetPaneSizes` emitted only when cell counts change).
-  - Native block headers (`●`/`○`, block ID + title + dimmed `— subtitle`, `ZOOM +N` pill, OSC 7501 / scrollback / copy-mode badge).
-  - Bottom status bar (mode pill `NORMAL`/`^B`/`COPY`/`COPY SEL`/`RENAME`, session chip, attention counters, flash message, progressive hints).
-- [ ] **P2.2 Mouse, selection & OSC 8 hyperlinks:** Shell hit-tests sidebar, pixel dividers (dragging smoothly in pixels → `SetSplitRatio { node_id, ratio_permille }`), and block headers, then routes content-rect pointer/wheel events in block-local pixels to the target block (`TerminalBlock` converts to cell coords for drag/double/triple-click selection via `YankSelection`, wheel scroll via `ScrollPane`, child `PaneInputEvent.Mouse` forwarding with `Shift`/`Alt` bypass, and `Ctrl+Click` opening of `WireRow.links` OSC 8 hyperlinks + regex URLs via `ShellExecuteW` after `http://`/`https://`/`file://` scheme validation).
-- [ ] **P2.3 Native clipboard & OSC 52 bridge:** Write incoming `IpcResponse.Yanked` (from `YankSelection`, `YankPane`, or child OSC 52 / Kitty OSC 5522) directly to the Win32 clipboard (`OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)`) with brief status-bar flash; paste from Win32 clipboard via `PaneInputEvent.Paste`.
-- [ ] **P2.4 Live theme & OS appearance sync:** Load `~/.config/bmux/config.toml` (or Windows `%APPDATA%\bmux-gui\config.toml`), support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `WM_SETTINGCHANGE` → `theme = "auto"` + `DWMWA_USE_IMMERSIVE_DARK_MODE` + `SetColorScheme`.
-- **Exit gate:** Full parity with `bmux attach` TUI features, plus pixel-crisp native chrome, native Windows clipboard sync, and live Windows dark/light switching.
+### Phase 2 — Native-Feel PWA Chrome, Mouse, Clipboard & Theme Sync `[DONE v0.1.28]`
+- [x] **P2.1 Native-feel shell chrome `[DONE]`:**
+  - [x] Window Controls Overlay draggable titlebar (`env(titlebar-area-*)`) with session badge, connection-state pill, and a fullscreen/keyboard-lock toggle button (`⛶`).
+  - [x] Left sidebar (`chrome.js` `Sidebar`): `bmux` + `session · Np` header, workspace rows with `▾`/`▸` collapse (local), `◆` background attention indicator, `Z` zoom tag, pane counts; pane cards with `▎` state-colored accent bars, active/blocked/error tints, `└ ` child indentation, 10-frame braille spinner + Unicode OSC 7501 badges + elapsed durations, `━─── 68%` progress bars, truncated messages; click-to-focus workspace/pane; spin-tick re-render. (Sidebar critters deferred — decorative, opt-in, TUI-config-gated.)
+  - [x] Real `2 px` crisp pixel dividers with `::after` hit-slop and pointer capture: drag computes absolute `SetSplitRatio { node_id, ratio_permille }` (clamped 100..=900, deduped per ratio, auto-cancelled on workspace switch); `SetPaneSizes` still only on integer cell-dim changes.
+  - [x] Block headers: `●`/`○` active dot, name/ID + title + dimmed `— app` subtitle, `[Z]` zoom + `[+N]` scrollback pills, exited `exit N` / OSC 7501 state badges, attention tint.
+  - [x] Bottom status bar: mode pill (`NORMAL`/`^B` prefix live), `bmux:<session>` chip, icon-prefixed attention counts (`◆ N blocked` / `✕ N error` / `⠋ N working` / `✓ all clear`), flash message, hints + Attention Triage Overlay (`Ctrl+b A`: tier-ordered items, `j/k/arrows`, `Enter` → FocusPane + AckStatus, `a` ack, `Esc/q`).
+- [x] **P2.2 Mouse, selection & OSC 8 hyperlinks `[DONE]`:** per-canvas pointer routing with the spec's precedence (shell chrome → `Shift`/`Alt` bypass or untracked child → child forwarding): drag = char selection, double-click = word, triple-click = line, via `YankSelection { kind, anchor_scroll_offset: null }`; normalized precision wheel (pixel/line/page → accumulated 3-row `ScrollPane` steps for bmux, buttons 64/65 `PaneInput.Mouse` for tracked children); tracked/alt-screen children receive press/drag/release with focus-on-click; `Ctrl+Click` opens `http(s)` OSC 8 links (`linkAt` hover underline + pointer cursor). Keyboard copy mode (`Ctrl+b [`) stays deferred (flashes its landing phase).
+- [x] **P2.3 Clipboard & OSC 52 bridge `[DONE]`:** incoming `IpcResponse.Yanked` (drag selection, `YankPane`, child OSC 52 / Kitty OSC 5522) writes to `navigator.clipboard.writeText()` with a `copied N chars` flash and the click-to-copy toast fallback when an unfocused tab denies the write; paste via `Ctrl+Shift+V`, native paste events, and IME commits through `PaneInput.Paste`.
+- [x] **P2.4 Live theme & OS appearance sync `[DONE]`:** all 10 built-in presets ported (chrome tokens extracted mechanically from `theme.blood`; canonical per-theme terminal palettes); `Ctrl+b T` cycles (pinned), `Ctrl+b r` resets to system; `matchMedia('(prefers-color-scheme: dark)')` keeps unpinned themes tracking the OS — each switch updates CSS custom properties + `<meta name="theme-color">` + repaints canvases and sends `SetColorScheme` (DEC 2031 to subscribed children).
+  - Port all 10 built-in presets from `theme.blood`, support `Ctrl+b T` theme cycling and `Ctrl+b r` reload, and wire `matchMedia('(prefers-color-scheme: dark)')` → `theme = "auto"` + CSS custom properties + `<meta name="theme-color">` + `SetColorScheme`.
+- **Exit gate `[PASSED v0.1.28]`:** full TUI feature parity in-browser (sidebar/OS 7501 badges/progress/elapsed, triage overlay, pixel dividers, mouse selection + wheel + child forwarding + OSC 8 links, clipboard sync incl. child OSC 52, live theme switching), Window Controls Overlay native feel, and pixel-crisp chrome/dividers.
 
-### Phase 3 — Agent-First Desktop Features
-- [ ] **P3.1 OS notifications & taskbar progress (`ITaskbarList3`):**
-  - Edge-trigger Windows toast notifications when an unfocused window (or background pane) transitions into OSC 7501 `Blocked` (with `kind` + `title`/`msg`), `Error`, or `Done`; clicking the notification focuses the window and sends `FocusPane`.
-  - Drive Windows taskbar progress (`ITaskbarList3::SetProgressValue` / `SetProgressState`: `TBPF_NORMAL` for `Working` progress, `TBPF_PAUSED` amber for `Blocked`, `TBPF_ERROR` red for `Error`, `TBPF_NOPROGRESS` when clear) and `FlashWindowEx` when `Blocked` while unfocused.
-- [ ] **P3.2 Font, DPI & interactive zoom:** Config keys `font_family`, `font_fallback`, `font_size`, `line_height`, plus `Ctrl+=`/`Ctrl+-`/`Ctrl+0` live font scaling that recomputes `(cell_w, cell_h)` and sends `SetPaneSizes`.
-- [ ] **P3.3 Connection profiles & switcher:** Config-driven connection profiles (local WSL distros, SSH hosts, named sessions) with reconnect banner/button if the bridge pipe drops (daemon survives, re-attaches seamlessly).
-- **Exit gate:** Background agent permission prompt in WSL2 triggers native Windows taskbar amber state + toast; clicking toast jumps straight to the blocked pane.
+### Phase 3 — Agent-First Desktop PWA Features
+- [ ] **P3.1 Desktop notifications & taskbar badge:**
+  - Edge-trigger Web Notifications (`new Notification(...)`) when the PWA window is unfocused (or a background pane updates) and transitions into OSC 7501 `Blocked` (with `kind` + `title`/`msg`), `Error`, or `Done`; clicking the notification calls `window.focus()` and sends `FocusPane`.
+  - Update the OS taskbar/dock badge count via `navigator.setAppBadge(attentionCount)` (`clearAppBadge()` when clear) and reflect blocked/error state in the window title and dynamic favicon dot.
+- [ ] **P3.2 Font, DPI & interactive zoom:**
+  - Persist `font_family`, `font_size`, `line_height`, `theme`, and `sidebar_visible` in `localStorage` (seeded from daemon/config defaults), plus `Ctrl+=`/`Ctrl+-`/`Ctrl+0` live font scaling that recomputes `(cell_w, cell_h)` and sends `SetPaneSizes`.
+- [ ] **P3.3 Multi-session switcher & connection UX:**
+  - Session picker dropdown powered by `GET /api/sessions` (switch sessions without restarting `bmux web`), inline session creation, and reconnect overlay when `bmux web` restarts or an SSH tunnel reconnects (daemon & PTYs survive seamlessly).
+- **Exit gate:** Background agent permission prompt in WSL2 triggers a Windows toast notification + taskbar badge; clicking the notification focuses the installed PWA window and jumps straight to the blocked pane.
 
 ### Phase 4 — Throughput & Latency Optimization
-- [ ] **P4.1 Row-dirty `RenderFrame` diffs (daemon + GUI):** Add optional client capability negotiation (`Attach` flag or protocol v2) so the daemon sends only changed rows `(row_idx, WireRow)` per pane instead of full screen snapshots on single-line updates.
-- [ ] **P4.2 Optional compact binary framing:** Evaluate binary length-prefixed encoding alongside JSON for ultra-high-throughput bursts while keeping JSON as the default interoperable mode.
-- [ ] **P4.3 Profiling & benchmarks:** Measure input-to-photon latency and 120 Hz sustained scroll throughput (`seq 1 200000`, `yes | head -n 500000`, large Claude Code diffs) directly against Windows Terminal + WSL2.
-- **Exit gate:** Zero dropped interactive keystrokes under heavy PTY load, smooth 60–120 Hz rendering, and measurably lower input latency than Windows Terminal + ConPTY.
+- [x] **P4.1 Row-dirty `RenderFrame` diffs `[DONE v0.1.28]`:** `Attach`/`ResizeClient` gain `row_diff: bool = false` (old clients decode unchanged); opted-in clients get `FrameDelta { seq, panes: [WirePaneDelta] }` pushes — per-pane changed rows (`row_idx` + `rows`) plus cursor/scroll state — instead of full `RenderFrame`s. The daemon keeps a per-client cache of the last sent frame and forces a full frame on any structural change (session snapshot compared via `normalize_session_identity`, which zeroes the wall-clock timers that otherwise made every push look structural), layout tree/divider change, pane-set change, or row-count change; literally-nothing-changed pushes are skipped. The PWA opts in on Attach, splices deltas into a per-pane screen cache, and re-renders through the existing dirty-row painter. Measured live over an identical 3-burst workload: 36,900 B (full) vs 31,523 B (delta) = **14.6% wire reduction on a worst-case scrolling burst where every row changes each frame**; savings scale with pane count and partial-update workloads.
+- [x] **P4.2 Optional compact binary WebSocket framing `[DONE]`:**
+  - Wire format (`BMUX Binary FrameDelta v1`, WebSocket `opcode = 0x2`), opted into via `/ws?format=bin` (PWA connects with `?format=bin` unless page URL specifies `?format=json`; default `/ws` stays JSON TEXT `0x1`, and `Pong`/`Frame`/`Ok`/etc. remain TEXT `0x1` on both).
+  - Format: `u8 magic = 0x42 ('B')`, `u8 version = 0x01`, `uvar seq`, `uvar pane_count`, `PaneDelta[pane_count]` (`uvar pane_id`, `u8 flags` [bit0=`cursor_visible`, bit1=`alt_screen`, bit2=`kitty_event_types`, bits 3..7=0], `u8 cursor_shape`, `u8 mouse_tracking`, `uvar cursor_row`, `uvar cursor_col`, `uvar scrollback_len`, `uvar scroll_offset`, `uvar row_count`, `RowDelta[row_count]` with `uvar row_idx`, `u8 row_flags` [bit0=`has_bg_spans`, bit1=`has_runs`, bit2=`has_links`, bits 3..7=0], `BgSpan`, `Run`, `LinkSpan`, `Color` tags `0x00=Default|0x01 u8=Indexed|0x02 u8 r u8 g u8 b=Rgb`, unsigned LEB128 `uvar`).
+  - Implemented `encode_frame_delta_bin` (`protocol.blood`), `ws_push_binary` + `?format=bin` `WebServer.drain_daemon_lines` (`web.blood`), pure `decodeBinaryFrameDelta` (`web_assets/wire.js` with overflow-safe LEB128, strict EOF/flags/UTF-8), `app.js` + `sw.js` + `web_assets.blood`, Blood reference decoder + seeded `verify.property` codec round-trip/corruption test (`verify_tests.blood`), `web_tests.blood` golden byte & framing tests, and `tests/web-wire.test.mjs`.
+  - Measured side-by-side against `./bmux web` (`120x36` pane, `Node v26.15.1` decode microbenchmark):
+    - **Workload A (`seq 1 50000`):** 3 `FrameDelta` frames — `7,804 B` JSON (`2,601.3 B/frame`) vs `1,004 B` binary (`334.7 B/frame`) = **87.1% wire reduction**; Node decode `26.21 µs/frame` (`JSON.parse`) vs `16.26 µs/frame` (`decodeBinaryFrameDelta`) = **1.61x faster**.
+    - **Workload B (500 lines multi-run 24-bit RGB truecolor fg/bg spans):** 3 `FrameDelta` frames — live capture `43,923 B` JSON (`185.25 µs/frame`) vs `8,210 B` binary (`50.85 µs/frame`, **81.3% live reduction**); apples-to-apples on the 3 captured binary frames (`57,709 B` JSON vs `8,210 B` binary) = **85.8% wire reduction**, `243.02 µs/frame` vs `50.85 µs/frame` = **4.78x faster**.
+- [x] **P4.3 WebGL2 instanced glyph-atlas renderer & benchmarks `[DONE]`:**
+  - Implemented `web_assets/gl-renderer.js` (`GlPaneRenderer`, `AtlasPacker`, `parseCssRgb`, `isColorEmoji`, `createPaneRenderer`) sharing `isWide`, `cellCharAt`, `drawGlyph`, `colorRgb`, `paletteRgb`, and `parseCssRgb` directly from `web_assets/renderer.js` (with `paintPaneFrame` kept intact as fallback and `?renderer=2d` baseline), wired into `app.js` (`?renderer=auto|gl|2d`, default `auto`, `window.__bmux.rendererBackend()`), `sw.js`, `web.blood` (`/gl-renderer.js`), `web_assets.blood`, `web_tests.blood`, and `tests/web-gl.test.mjs`.
+  - Architecture: 2 GLSL ES 3.00 instanced programs (`quadProg` 32B/instance, `glyphProg` 48B/instance with `NEAREST`-filtered `1024×1024` `RGBA8` shelf-packed atlas with 1 px padding), zero-readback `gl.texSubImage2D` directly from a reused offscreen 2D scratch canvas, growable `Float32Array` staging buffers with `gl.bufferSubData`, ref-keyed per-row instance slice caching, full-color emoji (`code >= 0x1f300 || ch.includes('\ufe0f')`) vs tinted BMP/box/braille shader branching, and `webglcontextlost` Canvas 2D fallback.
+  - **Measured benchmarks (Linux arm64, Chromium 156 headless with ANGLE Vulkan SwiftShader CPU software WebGL2 — hardware GPU expected faster still; Node v26.15.1):**
+    - **Chromium dense `120×36` paint (`paint()` + `gl.finish()`):** full-screen scroll (all 36 rows dirty) **`4.08 ms`** (2D) vs **`1.62 ms`** (WebGL2, **2.52× faster**); partial 1-row + cursor update **`0.22 ms`** (2D) vs **`0.12 ms`** (WebGL2, **1.77× faster**).
+    - **Chromium live `./bmux web` input-to-photon round-trip (30 samples):** **`p50 = 27.20 ms` / `p95 = 112.70 ms`** (2D) vs **`p50 = 20.40 ms` / `p95 = 32.40 ms`** (WebGL2).
+    - **Chromium live sustained scroll bursts:** `seq 1 200000` **`511.2 ms`** (11 frames, 2D) vs **`345.8 ms`** (8 frames, WebGL2); `yes | head -n 500000` **`502.9 ms`** (10 frames, 2D) vs **`488.5 ms`** (12 frames, WebGL2).
+    - **Node CPU pipeline (`decodeBinaryFrameDelta` + `GlPaneRenderer` instance packing vs full-frame `JSON.parse`):** `120×36` syntax-highlighted `16,582 B` JSON (`157.51 µs` parse) vs `4,245 B` full binary (`1,057.16 µs` decode + full pack) / `129 B` 1-row delta (`53.22 µs`, **2.96× faster** than JSON parse alone); `160×60` (4K) `35,442 B` JSON (`324.07 µs` parse) vs `10,369 B` full binary (`2,365.30 µs` full) / `184 B` 1-row delta (`65.84 µs`, **4.92× faster** than JSON parse alone). (Windows Terminal + WSL2 ConPTY head-to-head comparison remains manual on a Windows host.)
+- **Exit gate:** Zero dropped interactive keystrokes under heavy PTY load, smooth 60–120 Hz rendering even on 4K multi-pane layouts, and measurably better burst responsiveness & resize smoothness than Windows Terminal + ConPTY.
 
 ---
 
-## 6. Verification Checklist (for Windows Implementation)
-1. **Protocol smoke test (no GPU needed):** Spawn `wsl.exe -- sh -c 'export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"; exec bmux bridge -s gui-test'`, verify `Ping` → `Pong` (`version >= 0.1.15`), `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()` (zero lost header row), `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree` with `node_id`, `SetSplitRatio` (including nested `[1 | 3] || [2 | 4]` outer split) → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
-2. **Co-attach test:** Attach both `bmux-gui.exe` (Windows) and `bmux attach` (Linux/WSL2) to the same session; verify both stay in sync on splits, zoom, input, and negotiated resize restore on detach.
-3. **Burst backpressure test:** Run `seq 1 50000` in a pane; verify UI remains responsive, memory stays bounded, and final line `50000` renders promptly with no stale backlog.
-4. **Clipboard, OSC 8 links & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; print an OSC 8 link (`\033]8;;https://example.com\033\\docs\033]8;;\033\\`) → verify `WireRow.links` hover underline + `Ctrl+Click` opens browser; emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar state, and notification.
-5. **Input matrix test:** Verify `Ctrl+Enter`, `Shift+Enter`, `Ctrl+b T` (Shift + uppercase), `Alt+h/j/k/l`, `Alt+n`, `Alt+1..9`, bracketed paste, and CJK IME commit inside `bash`, `vim`, and Claude Code.
+## 6. Verification Checklist (for `bmux web` Implementation)
+1. **HTTP & WebSocket security + protocol smoke test:** Start `bmux web --port 17680 -s web-test`:
+   - Verify `GET /`, `GET /manifest.webmanifest`, `GET /sw.js`, and `GET /api/sessions` return `200 OK` with exact content types.
+   - Verify `/ws` rejects a forged `Origin: https://evil.example` with `403 Forbidden`, and accepts `Origin: http://localhost:17680`.
+   - Over `/ws`, verify `Ping` → `Pong` (`version >= 0.1.23`), `Attach` (`native_layout: true`) → `Frame` with `layout_tree`, `SetPaneSizes` → exact 1:1 `pane.rows.len()`, `PaneInput.Key` → echo in `Frame`, `SplitPane` → `Split` `layout_tree` with `node_id`, `SetSplitRatio` (including nested `[1 | 3] || [2 | 4]` outer split) → updated `ratio_permille`, `ToggleZoomPane` → `zoomed_pane` while preserving `layout_tree`, `SetColorScheme`, `Detach` → `Ok`.
+2. **Windows localhost PWA install & offline shell check:** From WSL2 `bmux web`, open `http://localhost:7680` in Windows Edge/Chrome → verify PWA install prompt, Window Controls Overlay draggable titlebar, zero white flash on launch, and graceful offline reconnect banner when `bmux web` is stopped and restarted.
+3. **Co-attach test:** Attach both the installed PWA and Linux `bmux attach` TUI to the same session; verify both stay in sync on splits, zoom, input, and negotiated resize restore on detach.
+4. **Burst backpressure test:** Run `seq 1 50000` in a pane; verify UI remains responsive, browser memory stays bounded, and final line `50000` renders promptly with no stale backlog.
+5. **Clipboard, OSC 8 links & OSC 7501 test:** Trigger `vim` OSC 52 copy and drag-selection yank → verify Windows clipboard receives exact UTF-8 text; print an OSC 8 link (`\033]8;;https://example.com\033\\docs\033]8;;\033\\`) → verify `WireRow.links` hover underline + `Ctrl+Click` opens browser tab (and `javascript:` links are blocked); emit OSC 7501 `blocked:permission` + `progress=68` → verify sidebar badge, progress bar, taskbar badge count, and desktop notification.
+6. **Input matrix test:** Verify `Ctrl+Enter`, `Shift+Enter`, `Ctrl+b T`, `Alt+h/j/k/l`, `Alt+n`, `Alt+1..9`, bracketed paste, CJK IME commit, and fullscreen Keyboard Lock (`Ctrl+W`, `Ctrl+N`, `Ctrl+T`) inside `bash`, `vim`, and Claude Code.
 
 ---
 
 ## 7. Open Decisions
-- **Repository layout:** Keep `bmux-gui` as a separate repository (clean Windows-only CI/release cadence, depends on `bmux` protocol spec) vs. a Blood sub-workspace inside `bmux` (shared `protocol.blood` / `keymap.blood` / `mouse.blood` / `theme.blood` directly).
-- **Platform rollout:** Ship Windows-only (`libs/ui/win` D3D12 + DirectWrite) first for fastest WSL2 daily-driver payoff vs. building Windows + Linux (`libs/gui2/linux`) in parallel from Phase 1.
-- **Future dynamic UI blocks (post-MVP):** Decide later whether dynamic UI blocks live purely in `bmux-gui` (with a client-side layout overlay around `RenderFrame.layout_tree`) or are daemon-owned (extending `WireLayoutNode` with a non-terminal block leaf so agents/CLI can spawn dynamic UI blocks inside the same shared split tree alongside terminal panes, while TUI clients render a text fallback/summary).
+- **WebSocket server dependency in `bmux` — RESOLVED (P1.1):** the self-contained RFC 6455 module in `web.blood` (`std.crypto.sha1` + `std.enc.base64_str`), zero new package deps. Formally verified since (see the `WsDecoder` explore/conform, chunk-invariance, and mutation-gate suites in `verify_tests.blood`).
+- **Frontend stack — RESOLVED: zero-npm vanilla ES modules + Canvas 2D, embedded directly in `bmux`.** Compiling the frontend in Blood via `pkg/ui/web` (`wasm32-unknown-unknown`) was rejected, as was a later evaluation of [`anomalyco/blood-web`](https://github.com/anomalyco/blood-web) (evaluated `v4` / Blood `0.0.30`). bmux web is a 60 Hz terminal emulator with a custom canvas renderer, not a DOM/CRUD app, and blood-web's model assumes the opposite:
+  - **Canvas adapter is a one-way command buffer with no readback.** `measureText` / `getImageData` / `readPixels` appear zero times in `blood-canvas2d.js` and `blood-gpu.js`; our DPR-snapped cell metrics (the foundation of the `SetPaneSizes` contract) need `measureText`, and hardcoding widths per font breaks on any font fallback.
+  - **Lossy key model.** `web.KeyEvent` is `{key, shift, ctrl, alt, meta, composing, repeat}` — no `code`, no `us_key`, no `getModifierState`. `PaneInputEvent.Key` requires `code`/`key`/`us_key`, and our `encodeKey` needs `e.code` for the US-base fallback and `AltGraph` detection on international layouts.
+  - **Reconciler cost with no reconciler work.** Terminal content is pixels, not DOM: we would carry the boot bundle + lazy host chunk + a WASM island for a reconciler that never runs. The current shell ships ~50 KB of hand-written JS with zero runtime.
+  - **Socket abstraction vs. an exact relay.** Our WebSocket path is a byte-exact 1:1 JSON frame bridge with backpressure semantics verified under 50k-line bursts; a framework socket layer adds a layer we cannot control.
+  - **Maturity.** The project self-describes as *"experimental and very early — do not rely on it. It may change entirely or be removed without notice."* A daily-driver tool should not stake its whole frontend on that.
+  - **WebGL2 backend choice (`blood-web` `pkg/web/gpu.blood` `BWGL` v1 vs direct JS WebGL2) — RESOLVED (P4.3): direct JS WebGL2 (`web_assets/gl-renderer.js`).** `pkg/web/gpu.blood` (`BWGL` v1, 2.7 KB `blood-gpu.min.js`) provides instanced draws, `bufferSubData`, 2D/3D textures, and context-lost handling, which works well for Blood-authored WebGL scenes. However, terminal glyph-atlas rendering relies on rasterizing fallback font glyphs via `CanvasRenderingContext2D.fillText` + `drawGlyph` and uploading each tile directly from the `<canvas>` with `gl.texSubImage2D(..., scratchCanvas)` — avoiding `getImageData` CPU readbacks and `gl.getParameter` pipeline stalls — plus ref-keyed row caching directly over decoded JS `WireRow` objects with zero WASM island marshaling overhead. Keeping the renderer in a ~15 KB zero-npm ES module sharing helpers from `renderer.js` preserves the zero-WASM frontend architecture.
+- **Windowed `Ctrl+W` ergonomics:** Validate whether fullscreen Keyboard Lock + `Ctrl+Shift+W` (or `Ctrl+b w`) is sufficient for daily Vim/bash usage, or whether an optional ultra-thin Windows WebView2 wrapper pointing at `http://localhost:7680` is ever worth adding later solely for windowed `Ctrl+W`/`Ctrl+N`/`Ctrl+T` passthrough.
+- **Future dynamic UI blocks (post-MVP):** Decide later whether dynamic UI blocks live purely in the PWA (client-side layout overlay around `RenderFrame.layout_tree`) or are daemon-owned (extending `WireLayoutNode` with a non-terminal block leaf so agents/CLI can spawn dynamic UI blocks inside the same shared split tree alongside terminal panes, while TUI clients render a text fallback/summary).
+
+- **2027-01-02 (Phase 4 / P4.1 — row-dirty `RenderFrame` diffs complete):**
+  - `protocol.blood`: `row_diff` capability flag on `Attach`/`ResizeClient` (default false — old clients decode unchanged, verified by decode test), `WirePaneDelta` / `FrameDelta` wire types, `IpcResponse.FrameDelta`, and the pure `diff_wire_rows` (count change = Full; else unequal rows in ascending index order). Tests: identical-rows empty delta, exact changed indices, count-change Full transitions, JSON round-trip through newline framing, backward-compatible Attach decode.
+  - `daemon.blood`: per-client `row_diff` + `last_full` cache (`SentFrame`); `emit_frame_or_delta` (full on first frame / structural change / pane-set change / row-count change; delta otherwise; skip on literally-nothing-changed) and `store_sent_frame`. **Key bug caught by the live E2E:** session snapshots always compared unequal because `idle_ms`/`last_output_ms`/`status_age_ms` are recomputed from the clock on every build — every push degraded to a full frame until `normalize_session_identity` zeroed the volatile timers for comparison. Second environmental trap: stale daemons from earlier test sessions kept answering `ensure_daemon_running` pings, so `bmux web` relayed to binaries without the delta code — detected via relay-level instrumentation, fixed by killing stale daemons and re-running on fresh sockets.
+  - PWA (`app.js`): Attach with `row_diff: true`, per-pane screen cache, `onFrameDelta` unwraps the `{"0": ...}` tuple wrapper (caught by relay instrumentation: the first E2E harness itself crashed on the wrapper), splices rows, merges cursor/scroll into the last full envelope, re-renders via the dirty-row painter; full frames reset the cache.
+  - Verified: `blood check`, `blood test` (119 passed, 0 failed), `blood lint` (0 new findings), `blood build`; live E2E — delta client received `FrameDelta` pushes (13 received in-browser, seq advanced 4→20 while rendering), content correctness (`seq` output fully rendered from deltas), and identical-workload wire measurement (36,900 B vs 31,523 B = 14.6% saved on worst-case full-viewport scroll; larger savings expected on multi-pane sessions where the SessionSnapshot envelope dominates).

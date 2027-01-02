@@ -140,6 +140,11 @@ priv struct ClientConn {
     pub sidebar_width: u16,
     pub pane_sizes: Map<u64, (u16, u16)>,
     pub pacer: FrameCoalescer,
+    /// P4.1: client opted into row-dirty deltas on Attach/ResizeClient.
+    pub row_diff: bool,
+    /// Last emitted `RenderFrame` (with volatile timers normalized) for delta diffing.
+    /// `.None` until the first Frame is emitted (the next frame is then full).
+    pub last_full: Option<RenderFrame>,
 }
 
 priv struct Daemon {
@@ -973,6 +978,7 @@ priv fn Daemon.build_render_frame(
     }
 }
 
+
 priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.sys.Clock, std.os.EpollSys, std.os.Libc } {
     let now_ns = std.sys.Clock.now()
     let pty_b = d.pty_dirty
@@ -994,8 +1000,21 @@ priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.
                 d.clients[ci].sidebar_width,
             )
             d.clients[ci].pacer.on_emitted(now_ns)
-            d.queue_response(ci, .Frame(move frame))
-            d.flush_client(ci)
+            if d.clients[ci].row_diff {
+                let (resp_opt, next_cache) = diff_render_frame(
+                    std.mem.take(mut d.clients[ci].last_full),
+                    move frame,
+                )
+                d.clients[ci].last_full = .Some(move next_cache)
+                if resp_opt is .Some(resp) {
+                    d.queue_response(ci, resp)
+                    d.flush_client(ci)
+                }
+            } else {
+                d.clients[ci].last_full = .None
+                d.queue_response(ci, .Frame(move frame))
+                d.flush_client(ci)
+            }
         }
     }
 }
@@ -1039,9 +1058,11 @@ priv fn Daemon.handle_request(
             let snap = d.build_session_snapshot()
             d.queue_response(client_idx, .Session(move snap))
         }
-        .Attach { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
+        .Attach { cols, rows, sidebar_visible, sidebar_width, native_layout, row_diff } => {
             d.clients[client_idx].attached = true
             d.clients[client_idx].native_layout = native_layout
+            d.clients[client_idx].row_diff = row_diff
+            d.clients[client_idx].last_full = .None
             let (eff_c, eff_r, eff_sb_w) = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
 
             // Auto-create an initial workspace with a shell if the session has none yet.
@@ -1068,8 +1089,10 @@ priv fn Daemon.handle_request(
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
         }
-        .ResizeClient { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
+        .ResizeClient { cols, rows, sidebar_visible, sidebar_width, native_layout, row_diff } => {
             if native_layout { d.clients[client_idx].native_layout = true }
+            if row_diff { d.clients[client_idx].row_diff = true }
+            d.clients[client_idx].last_full = .None
             let _ = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
@@ -1865,6 +1888,8 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             pane_sizes: Map.new(),
             pacer: FrameCoalescer {},
+            row_diff: false,
+            last_full: .None,
         })
     }
 }

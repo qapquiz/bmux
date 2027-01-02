@@ -130,6 +130,35 @@ pub struct WirePaneFrame {
     pub rows: Vec<WireRow>,
 }
 
+/// Per-pane row-dirty delta (P4.1): only the changed rows plus the cursor and
+/// scroll state, which must be re-sent because cursor moves do not imply row
+/// repaints. The client splices `rows` into its cached grid at `row_idx`.
+@derive(Eq, Show, std.Json)
+pub struct WirePaneDelta {
+    pub pane_id: u64,
+    pub cursor_visible: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub cursor_shape: u8 = 0u8,
+    pub scrollback_len: u64,
+    pub scroll_offset: u64,
+    pub mouse_tracking: u8 = 0u8,
+    pub alt_screen: bool = false,
+    pub kitty_event_types: bool = false,
+    pub row_idx: Vec<u64>,
+    pub rows: Vec<WireRow>,
+}
+
+/// Row-dirty frame: sent instead of a full `Frame` when the client opted in
+/// (`Attach { row_diff: true }`) and nothing structural changed (session
+/// snapshot, layout tree, dividers, or pane row count). The client merges it
+/// into its last full `Frame` envelope.
+@derive(Eq, Show, std.Json)
+pub struct FrameDelta {
+    pub seq: u64,
+    pub panes: Vec<WirePaneDelta>,
+}
+
 @derive(Eq, Show, std.Json)
 pub enum WireLayoutNode {
     Leaf { pane_id: u64 },
@@ -202,6 +231,7 @@ pub enum IpcRequest {
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
         native_layout: bool = false,
+        row_diff: bool = false,
     },
     ResizeClient {
         cols: u16,
@@ -209,6 +239,7 @@ pub enum IpcRequest {
         sidebar_visible: bool,
         sidebar_width: u16 = 26u16,
         native_layout: bool = false,
+        row_diff: bool = false,
     },
     SetPaneSizes {
         sizes: Vec<PaneSizeSpec>,
@@ -383,6 +414,7 @@ pub enum IpcResponse {
     },
     Session(SessionSnapshot),
     Frame(RenderFrame),
+    FrameDelta(FrameDelta),
     Event(DaemonEvent),
     WorkspaceCreated {
         ws_id: u64,
@@ -457,4 +489,209 @@ pub fn take_line_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
     line.push_bytes(buf.view_of()[0u64..i])
     buf.consume(i + 1u64)
     .Some(std.bytes.Bytes.into_vec(move line))
+}
+
+/// Result of comparing a pane's previously-sent rows with the new rows.
+@derive(Eq, Show)
+pub enum RowDiff {
+    /// The row counts differ: the client must receive a full pane frame.
+    Full,
+    /// Same count; `idx[i]` rows changed and are carried in `rows[i]`.
+    Delta { idx: Vec<u64>, rows: Vec<WireRow> },
+}
+
+/// Pure P4.1 helper: diffs two row slices. A count mismatch is `Full`
+/// (resize); otherwise only the unequal rows are returned (in ascending
+/// index order, which the scan order guarantees).
+pub fn diff_wire_rows(prev: [WireRow], next: [WireRow]) -> RowDiff {
+    if prev.len() != next.len() { return .Full }
+    let idx: Vec<u64> = []
+    let rows: Vec<WireRow> = []
+    let i: u64 = 0u64
+    while i < next.len() {
+        if prev[i] != next[i] {
+            idx.push(i)
+            rows.push(next[i].clone())
+        }
+        i += 1u64
+    }
+    .Delta { idx, rows }
+}
+
+/// P4.1 helper: a copy of `snap` with the wall-clock-derived timing fields
+/// (`last_output_ms`, `idle_ms`, `status_age_ms`) zeroed on every pane, so
+/// two snapshots taken at different times compare equal unless something
+/// semantically visible (rows, titles, status, focus) actually changed.
+pub fn normalize_session_identity(snap: SessionSnapshot) -> SessionSnapshot {
+    let out = snap.clone()
+    let panes: Vec<PaneView> = []
+    for p in out.panes {
+        let q = p.clone()
+        q.last_output_ms = 0u64
+        q.idle_ms = 0u64
+        q.status_age_ms = 0u64
+        panes.push(move q)
+    }
+    out.panes = move panes
+    out
+}
+
+/// Pure P4.1 frame differ: returns `(.Some(.Frame(..)), next_cache)` on the
+/// first frame or any structural change, `(.None, next_cache)` when nothing
+/// visible changed, or `(.Some(.FrameDelta(..)), next_cache)` carrying only
+/// changed rows and updated pane metadata.
+pub fn diff_render_frame(
+    prev: Option<RenderFrame>,
+    move frame: RenderFrame,
+) -> (Option<IpcResponse>, RenderFrame) {
+    let norm_session = normalize_session_identity(frame.session)
+    let next_cache = RenderFrame {
+        seq: frame.seq,
+        cols: frame.cols,
+        rows: frame.rows,
+        sidebar_visible: frame.sidebar_visible,
+        sidebar_width: frame.sidebar_width,
+        session: norm_session,
+        layout_tree: frame.layout_tree.clone(),
+        dividers: frame.dividers.clone(),
+        panes: frame.panes.clone(),
+    }
+    let .Some(prev_s) = prev else {
+        return (.Some(.Frame(move frame)), move next_cache)
+    }
+    if prev_s.cols != frame.cols
+        || prev_s.rows != frame.rows
+        || prev_s.sidebar_visible != frame.sidebar_visible
+        || prev_s.sidebar_width != frame.sidebar_width
+        || prev_s.session != next_cache.session
+        || prev_s.layout_tree != frame.layout_tree
+        || prev_s.dividers != frame.dividers
+        || prev_s.panes.len() != frame.panes.len()
+    {
+        return (.Some(.Frame(move frame)), move next_cache)
+    }
+
+    let deltas: Vec<WirePaneDelta> = []
+    for i in 0u64..frame.panes.len() {
+        let pp = prev_s.panes[i]
+        let pf = frame.panes[i]
+        if pp.pane_id != pf.pane_id || pp.rect != pf.rect {
+            return (.Some(.Frame(move frame)), move next_cache)
+        }
+        if pp == pf { continue }
+        match diff_wire_rows(pp.rows.view_of(), pf.rows.view_of()) {
+            .Full => return (.Some(.Frame(move frame)), move next_cache)
+            .Delta { idx, rows } => {
+                deltas.push(WirePaneDelta {
+                    pane_id: pf.pane_id,
+                    cursor_visible: pf.cursor_visible,
+                    cursor_row: pf.cursor_row,
+                    cursor_col: pf.cursor_col,
+                    cursor_shape: pf.cursor_shape,
+                    scrollback_len: pf.scrollback_len,
+                    scroll_offset: pf.scroll_offset,
+                    mouse_tracking: pf.mouse_tracking,
+                    alt_screen: pf.alt_screen,
+                    kitty_event_types: pf.kitty_event_types,
+                    row_idx: move idx,
+                    rows: move rows,
+                })
+            }
+        }
+    }
+    if deltas.is_empty() {
+        return (.None, move next_cache)
+    }
+    (.Some(.FrameDelta(FrameDelta { seq: frame.seq, panes: move deltas })), move next_cache)
+}
+
+priv const BIN_FRAME_MAGIC: u8 = 0x42u8
+priv const BIN_FRAME_DELTA_V1: u8 = 0x01u8
+
+priv fn push_uvar(mut out: std.bytes.Bytes, v: u64) {
+    let rem = v
+    while true {
+        let byte = (rem & 0x7Fu64).to_u8()
+        rem >>= 7u64
+        if rem == 0u64 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+priv fn push_wire_color(mut out: std.bytes.Bytes, c: WireColor) {
+    match c {
+        .Default => out.push_byte(0x00u8)
+        .Indexed(idx) => {
+            out.push_byte(0x01u8)
+            out.push_byte(idx)
+        }
+        .Rgb { r, g, b } => {
+            out.push_byte(0x02u8)
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Encodes `fd` in the `BMUX Binary FrameDelta v1` wire format into `out`.
+pub fn encode_frame_delta_bin(fd: FrameDelta, mut out: std.bytes.Bytes) {
+    out.push_byte(BIN_FRAME_MAGIC)
+    out.push_byte(BIN_FRAME_DELTA_V1)
+    push_uvar(mut out, fd.seq)
+    push_uvar(mut out, fd.panes.len())
+    for pd in fd.panes {
+        push_uvar(mut out, pd.pane_id)
+        let flags: u8 = (if pd.cursor_visible { 0x01u8 } else { 0u8 })
+            | (if pd.alt_screen { 0x02u8 } else { 0u8 })
+            | (if pd.kitty_event_types { 0x04u8 } else { 0u8 })
+        out.push_byte(flags)
+        out.push_byte(pd.cursor_shape)
+        out.push_byte(pd.mouse_tracking)
+        push_uvar(mut out, pd.cursor_row)
+        push_uvar(mut out, pd.cursor_col)
+        push_uvar(mut out, pd.scrollback_len)
+        push_uvar(mut out, pd.scroll_offset)
+        let n = std.num.min(pd.row_idx.len(), pd.rows.len())
+        push_uvar(mut out, n)
+        for i in 0u64..n {
+            let row = pd.rows[i]
+            push_uvar(mut out, pd.row_idx[i])
+            let rflags: u8 = (if !row.bg_spans.is_empty() { 0x01u8 } else { 0u8 })
+                | (if !row.runs.is_empty() { 0x02u8 } else { 0u8 })
+                | (if !row.links.is_empty() { 0x04u8 } else { 0u8 })
+            out.push_byte(rflags)
+            if !row.bg_spans.is_empty() {
+                push_uvar(mut out, row.bg_spans.len())
+                for span in row.bg_spans {
+                    push_uvar(mut out, span.start_col)
+                    push_uvar(mut out, span.end_col)
+                    push_wire_color(mut out, span.color)
+                }
+            }
+            if !row.runs.is_empty() {
+                push_uvar(mut out, row.runs.len())
+                for run in row.runs {
+                    push_uvar(mut out, run.start_col)
+                    push_uvar(mut out, run.attrs.to_u64())
+                    push_wire_color(mut out, run.fg)
+                    push_wire_color(mut out, run.bg)
+                    push_uvar(mut out, run.text.len())
+                    out.push_str(run.text)
+                }
+            }
+            if !row.links.is_empty() {
+                push_uvar(mut out, row.links.len())
+                for link in row.links {
+                    push_uvar(mut out, link.start_col)
+                    push_uvar(mut out, link.end_col)
+                    push_uvar(mut out, link.uri.len())
+                    out.push_str(link.uri)
+                }
+            }
+        }
+    }
 }

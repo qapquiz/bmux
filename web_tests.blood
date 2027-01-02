@@ -1,0 +1,469 @@
+/// Unit tests for `web.blood`: RFC 6455 codec, HTTP parsing/routing helpers,
+/// localhost Origin policy, sessions scan, CLI args, and asset embedding sync.
+namespace bmux
+
+priv fn ws_masked_frame(op: u8, fin: bool, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let fin_bit: u8 = if fin { 0x80u8 } else { 0u8 }
+    out.push_byte(fin_bit | op)
+    let n = payload.len()
+    if n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        let shift: u64 = 56u64
+        while true {
+            out.push_byte((n >> shift).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+    }
+    out.push_byte(0x11u8)
+    out.push_byte(0x22u8)
+    out.push_byte(0x33u8)
+    out.push_byte(0x44u8)
+    let i: u64 = 0u64
+    while i < n {
+        let mask = match i % 4u64 {
+            0u64 => 0x11u8
+            1u64 => 0x22u8
+            2u64 => 0x33u8
+            _ => 0x44u8
+        }
+        out.push_byte(payload[i] ^ mask)
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_one(bytes: [u8]) -> WsEvent {
+    let d = WsDecoder.new()
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    d.decode(mut buf)
+}
+
+test "RFC 6455 Sec-WebSocket-Accept known vector" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_accept_key("") != ""
+}
+
+test "ws decode masked text frame round-trip" {
+    let ev = decode_one(ws_masked_frame(0x01u8, true, std.bytes.of_str("\"Ping\"").view_of()))
+    assert ev is .Text("\"Ping\"")
+}
+
+test "ws decode rejects unmasked client frames" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81u8)
+    out.push_byte(3u8)
+    out.push_str("abc")
+    let ev = decode_one(out.view_of())
+    assert ev is .ProtocolError
+}
+
+test "ws decode rejects RSV bits and unknown opcodes" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x80u8 | 0x40u8 | 0x01u8)
+    out.push_byte(0x80u8)
+    assert decode_one(out.view_of()) is .ProtocolError
+    let ev = decode_one(ws_masked_frame(0x03u8, true, []))
+    assert ev is .ProtocolError
+}
+
+test "ws decode ping and close frames" {
+    let ping = decode_one(ws_masked_frame(0x09u8, true, std.bytes.of_str("hi").view_of()))
+    assert ping is .Ping
+    match ping {
+        .Ping(p) => assert p.view_of() == std.bytes.of_str("hi").view_of()
+        _ => assert false
+    }
+    let close = decode_one(ws_masked_frame(0x08u8, true, [0x03u8, 0xE8u8]))
+    assert close is .Close { code: 1000u16 }
+}
+
+test "ws decode assembles fragmented text across calls" {
+    let d = WsDecoder.new()
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(ws_masked_frame(0x01u8, false, std.bytes.of_str("\"Att").view_of()).view_of())
+    let first = d.decode(mut buf)
+    assert first is .NeedMore
+    buf.push_bytes(ws_masked_frame(0x00u8, true, std.bytes.of_str("ach\"").view_of()).view_of())
+    let second = d.decode(mut buf)
+    assert second is .Text("\"Attach\"")
+}
+
+test "ws decode rejects invalid utf8 in text messages" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0x81u8)
+    bad.push_byte(0x80u8 | 2u8)
+    bad.push_bytes([0xFFu8, 0x00u8, 0x00u8, 0x00u8])
+    bad.push_bytes([0xFFu8, 0xFFu8])
+    assert decode_one(bad.view_of()) is .ProtocolError
+}
+
+test "ws decode handles 16-bit extended lengths and pending buffers" {
+    let payload: [u8; 300] = [0x42u8; 300]
+    let frame = ws_masked_frame(0x01u8, true, payload)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(frame.view_of()[0u64..10u64])
+    let d = WsDecoder.new()
+    assert d.decode(mut buf) is .NeedMore
+    buf.push_bytes(frame.view_of()[10u64..frame.len()])
+    let ev = d.decode(mut buf)
+    match ev {
+        .Text(s) => assert s.len() == 300u64
+        _ => assert false
+    }
+}
+
+test "ws encode text frame bytes are correct" {
+    let out = std.bytes.Bytes.new()
+    ws_push_text(mut out, "HI")
+    let want: [u8] = [0x81u8, 0x02u8, 0x48u8, 0x49u8]
+    assert out.view_of() == want
+    let big = std.bytes.Bytes.new()
+    ws_push_text(mut big, "abc")
+    assert big.view_of()[0u64] == 0x81u8
+    assert big.view_of()[1u64] == 0x03u8
+}
+
+test "ws encode close and pong frames" {
+    let out = std.bytes.Bytes.new()
+    ws_push_close(mut out, 1009u16, "big")
+    let want: [u8] = [0x88u8, 0x05u8, 0x03u8, 0xF1u8, 0x62u8, 0x69u8, 0x67u8]
+    assert out.view_of() == want
+    let pong = std.bytes.Bytes.new()
+    ws_push_pong(mut pong, [0x01u8, 0x02u8])
+    let want_pong: [u8] = [0x8Au8, 0x02u8, 0x01u8, 0x02u8]
+    assert pong.view_of() == want_pong
+}
+
+test "embedded assets match web_assets/ on disk" {
+    provide { std.sys.Host } {
+        assert (web_asset_bytes("/") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/index.html")?
+        assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/manifest.webmanifest")?
+        assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/sw.js")?
+        assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/icon.svg")?
+        assert (web_asset_bytes("/app.css") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/app.css")?
+        assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/theme.js")?
+        assert (web_asset_bytes("/wire.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/wire.js")?
+        assert (web_asset_bytes("/renderer.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/renderer.js")?
+        assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/gl-renderer.js")?
+        assert (web_asset_bytes("/keymap.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/keymap.js")?
+        assert (web_asset_bytes("/chrome.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/chrome.js")?
+        assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()? == std.sys.Fs.read_text("web_assets/app.js")?
+        let png_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+        assert png_192.view_of() == (std.sys.Fs.read("web_assets/icon-192.png")?).view_of()
+        let png_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
+        assert png_512.view_of() == (std.sys.Fs.read("web_assets/icon-512.png")?).view_of()
+    }
+}
+
+test "http request parsing and header lookup" {
+    let req_text = "GET /ws?session=dev HTTP/1.1\r\nHost: localhost:7680\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /next HTTP/1.1\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(req_text)
+    let parsed = parse_http_request(mut buf)
+    let .Parsed(req) = parsed else {
+        assert false
+        return
+    }
+    assert req.method == "GET"
+    assert req.target == "/ws?session=dev"
+    assert req.version == "HTTP/1.1"
+    assert (req.header("upgrade") ?? "") == "WebSocket"
+    assert (req.header("CONNECTION") ?? "") == "keep-alive, Upgrade"
+    assert (req.header("Sec-WebSocket-Key") ?? "") == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert req.header("Missing") is .None
+    assert (buf.to_str() ?? "") == "GET /next HTTP/1.1\r\n"
+
+    let part = std.bytes.Bytes.new()
+    part.push_str("GET / HTTP/1.1\r\nHost: x")
+    assert parse_http_request(mut part) is .Incomplete
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("GET /\r\n\r\n")
+    assert parse_http_request(mut bad) is .Malformed
+    let huge = std.bytes.Bytes.new()
+    let filler: [u8; 40_000] = [0x61u8; 40_000]
+    huge.push_bytes(filler)
+    assert parse_http_request(mut huge) is .TooLarge
+}
+
+test "http_path and web_query_param" {
+    assert http_path("/ws?session=a b") == "/ws"
+    assert http_path("/") == "/"
+    assert (web_query_param("/ws?session=dev&x=1", "session") ?? "") == "dev"
+    assert (web_query_param("/ws?x=1", "session") ?? "") == ""
+    assert web_query_param("/", "session") is .None
+    let decoded = web_query_param("/ws?session=my%20sess", "session") ?? ""
+    assert decoded == "my sess"
+}
+
+test "localhost Origin policy is strict" {
+    assert web_origin_allowed("http://localhost:7680", 7680u16)
+    assert web_origin_allowed("http://127.0.0.1:17680", 17680u16)
+    assert !web_origin_allowed("https://evil.example", 7680u16)
+    assert !web_origin_allowed("http://localhost:7681", 7680u16)
+    assert !web_origin_allowed("http://evil.local:7680", 7680u16)
+    assert !web_origin_allowed("", 7680u16)
+    assert !web_origin_allowed("null", 7680u16)
+}
+
+test "content types map to exact wire spec values" {
+    assert web_content_type("/index.html") == "text/html; charset=utf-8"
+    assert web_content_type("/app.js") == "text/javascript"
+    assert web_content_type("/app.css") == "text/css"
+    assert web_content_type("/manifest.webmanifest") == "application/manifest+json"
+    assert web_content_type("/sessions.json") == "application/json"
+    assert web_content_type("/icon.svg") == "image/svg+xml"
+    assert web_content_type("/icon-192.png") == "image/png"
+    assert web_content_type("/x.bin") == "application/octet-stream"
+}
+
+test "embedded asset lookup covers the PWA shell routes" {
+    let index = web_asset_bytes("/") ?? std.bytes.Bytes.new()
+    assert index.to_str()?.starts_with("<!doctype html>")
+    assert (web_asset_bytes("/index.html") ?? std.bytes.Bytes.new()).view_of() == index.view_of()
+    assert (web_asset_bytes("/manifest.webmanifest") ?? std.bytes.Bytes.new()).to_str()?.contains("window-controls-overlay")
+    assert (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()?.contains("addEventListener")
+    assert (web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()).to_str()?.starts_with("<svg")
+    assert (web_asset_bytes("/app.css") ?? std.bytes.Bytes.new()).to_str()?.starts_with("/* bmux web")
+    assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export const THEMES")
+    assert (web_asset_bytes("/wire.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function decodeBinaryFrameDelta")
+    assert (web_asset_bytes("/renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function paintPaneFrame")
+    assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class GlPaneRenderer")
+    assert (web_asset_bytes("/gl-renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function createPaneRenderer")
+    assert (web_asset_bytes("/keymap.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class KeyRouter")
+    assert (web_asset_bytes("/chrome.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export class TriageOverlay")
+    assert (web_asset_bytes("/theme.js") ?? std.bytes.Bytes.new()).to_str()?.contains("catppuccinMocha")
+    assert (web_asset_bytes("/renderer.js") ?? std.bytes.Bytes.new()).to_str()?.contains("export function linkAt")
+    assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()?.contains("class WebMuxClient")
+    assert (web_asset_bytes("/app.js") ?? std.bytes.Bytes.new()).to_str()?.contains("computeRects")
+    // The service worker precache list must stay in sync with served routes.
+    let sw = (web_asset_bytes("/sw.js") ?? std.bytes.Bytes.new()).to_str()?
+    assert sw.contains("'/app.js'")
+    assert sw.contains("'/keymap.js'")
+    assert sw.contains("'/chrome.js'")
+    assert sw.contains("'/renderer.js'")
+    assert sw.contains("'/gl-renderer.js'")
+    assert sw.contains("'/wire.js'")
+    assert !sw.contains("'/nosuch.js'")
+    let icon_192 = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+    let icon_512 = web_asset_bytes("/icon-512.png") ?? std.bytes.Bytes.new()
+    // PNG magic + exact embedded byte lengths of the generated icons.
+    assert icon_192.len() == 3219u64 && icon_512.len() == 3434u64
+    assert icon_192.view_of()[0u64] == 0x89u8 && icon_192.view_of()[1u64] == 0x50u8
+    assert icon_512.len() > icon_192.len()
+    assert web_asset_bytes("/nope.js") is .None
+    assert web_asset_bytes("/icon-256.png") is .None
+}
+
+test "http response builders produce exact framing" {
+    let err = http_error_bytes("404 Not Found", "no such bmux web asset")
+    let text = err.to_str()?
+    assert text.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert text.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert text.contains("Content-Length: 23\r\n")
+    assert text.contains("X-Bmux-Version: $BMUX_VERSION\r\n")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\nno such bmux web asset\n")
+
+    let icon = web_asset_bytes("/icon.svg") ?? std.bytes.Bytes.new()
+    let asset = http_asset_bytes("200 OK", "/icon.svg", icon)
+    let atext = asset.to_str()?
+    assert atext.contains("Content-Type: image/svg+xml\r\n")
+    assert atext.contains("Cache-Control: no-cache\r\n")
+    assert atext.contains("X-Content-Type-Options: nosniff\r\n")
+    assert atext.contains("Content-Length: ${icon.len()}\r\n")
+
+    let png = web_asset_bytes("/icon-192.png") ?? std.bytes.Bytes.new()
+    let presp = http_asset_bytes("200 OK", "/icon-192.png", png)
+    let hit = std.bytes.find(presp.view_of(), 0u64, presp.len(), std.bytes.of_str("Content-Type: image/png\r\n").view_of())
+    assert hit < presp.len()
+
+    let hs = ws_handshake_bytes("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let htext = hs.to_str()?
+    assert htext.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert htext.contains("Upgrade: websocket\r\n")
+    assert htext.contains("Connection: Upgrade\r\n")
+    assert htext.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert htext.ends_with("\r\n\r\n")
+}
+
+test "http_has_token matches comma-separated tokens case-insensitively" {
+    assert http_has_token("WebSocket", "websocket")
+    assert http_has_token("keep-alive, Upgrade", "upgrade")
+    assert http_has_token("upgrade", "upgrade")
+    assert !http_has_token("keep-alive", "upgrade")
+    assert !http_has_token("upgraded", "upgrade")
+}
+
+test "sessions scan lists only sock files sorted by name" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bmux-web-sessions")?
+        let dir = t.keep()
+        std.sys.write_text("$dir/zeta.sock", "")?
+        std.sys.write_text("$dir/alpha.sock", "")?
+        std.sys.write_text("$dir/notasock.txt", "")?
+        std.sys.write_text("$dir/.sock", "")?
+        let found = scan_sessions_dir(dir)
+        assert found.len() == 2u64
+        assert found[0u64].name == "alpha"
+        assert found[1u64].name == "zeta"
+        assert found[0u64].socket.ends_with("/alpha.sock")
+    }
+}
+
+test "sessions response JSON keeps the wire shape" {
+    let resp = WebSessionsResponse {
+        sessions: [WebSessionInfo { name: "main", socket: "/run/bmux/main.sock" }],
+    }
+    let text = std.json.encode(resp)
+    assert text == "{\"sessions\":[{\"name\":\"main\",\"socket\":\"/run/bmux/main.sock\"}]}"
+}
+
+test "parse_web_args accepts the full flag set" {
+    let args: Vec<str> = [
+        "web",
+        "-s",
+        "dev",
+        "--socket",
+        "/tmp/x.sock",
+        "--host",
+        "127.0.0.2",
+        "--port",
+        "17680",
+        "--dev-dir",
+        "/assets",
+        "--open",
+    ]
+    let .Ok(a) = parse_web_args(args.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert a.session == "dev"
+    assert a.socket == "/tmp/x.sock"
+    assert a.host == "127.0.0.2"
+    assert a.port == 17680u16
+    assert a.dev_dir == "/assets"
+    assert a.open
+    assert !a.show_help
+
+    let empty: Vec<str> = ["web"]
+    let .Ok(d) = parse_web_args(empty.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert d.port == 0u16 && !d.open
+
+    let bad: Vec<str> = ["web", "--turbo"]
+    assert parse_web_args(bad.view_of(), 1u64) is .Err
+    let badport: Vec<str> = ["web", "--port", "0"]
+    assert parse_web_args(badport.view_of(), 1u64) is .Err
+    let bigport: Vec<str> = ["web", "--port", "99999"]
+    assert parse_web_args(bigport.view_of(), 1u64) is .Err
+    let help: Vec<str> = ["web", "-h"]
+    let .Ok(h) = parse_web_args(help.view_of(), 1u64) else {
+        assert false
+        return
+    }
+    assert h.show_help
+}
+
+test "web_host_addr refuses non-loopback binds" {
+    assert web_host_addr("") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("localhost") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("127.0.0.1") == .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    assert web_host_addr("127.8.8.8") is .Ok
+    assert web_host_addr("0.0.0.0") is .Err
+    assert web_host_addr("192.168.1.10") is .Err
+    assert web_host_addr("::1") is .Err
+    assert web_host_addr("nope") is .Err
+}
+
+test "web_resolve_port prefers explicit flag then env then default" {
+    provide { std.sys.Host } {
+        assert web_resolve_port(17680u16) == 17680u16
+        assert web_resolve_port(0u16) == 7680u16
+    }
+}
+
+test "ws_push_binary emits opcode 0x2 small and 16-bit extended frames" {
+    let small = std.bytes.Bytes.new()
+    ws_push_binary(mut small, [0x42u8, 0x01u8, 0x07u8])
+    let want_small: [u8] = [0x82u8, 0x03u8, 0x42u8, 0x01u8, 0x07u8]
+    assert small.view_of() == want_small
+
+    let payload: [u8; 300] = [0xABu8; 300]
+    let big = std.bytes.Bytes.new()
+    ws_push_binary(mut big, payload)
+    let bv = big.view_of()
+    assert bv.len() == 304u64
+    assert bv[0u64] == 0x82u8
+    assert bv[1u64] == 126u8
+    assert bv[2u64] == 0x01u8
+    assert bv[3u64] == 0x2Cu8
+    assert bv[4u64] == 0xABu8
+    assert bv[303u64] == 0xABu8
+}
+
+test "encode_frame_delta_bin produces exact v1 wire bytes" {
+    // 1 pane, 2 rows: row 0 is empty (2 bytes), row 3 has 1 bg_span (Rgb),
+    // 1 run (Indexed fg, Default bg, bold+italic, UTF-8), and 1 OSC 8 link.
+    let delta = FrameDelta {
+        seq: 7u64,
+        panes: [WirePaneDelta {
+            pane_id: 2u64,
+            cursor_visible: true,
+            cursor_row: 3u64,
+            cursor_col: 9u64,
+            cursor_shape: 4u8,
+            scrollback_len: 120u64,
+            scroll_offset: 0u64,
+            mouse_tracking: 2u8,
+            alt_screen: false,
+            kitty_event_types: true,
+            row_idx: [0u64, 3u64],
+            rows: [
+                WireRow { bg_spans: [], runs: [], links: [] },
+                WireRow {
+                    bg_spans: [WireBgSpan { start_col: 0u64, end_col: 4u64, color: .Rgb { r: 10u8, g: 20u8, b: 30u8 } }],
+                    runs: [WireRun {
+                        start_col: 1u64,
+                        text: "hi✓",
+                        fg: .Indexed(196u8),
+                        bg: .Default,
+                        attrs: 5u16,
+                    }],
+                    links: [WireLinkSpan { start_col: 1u64, end_col: 4u64, uri: "https://a.b" }],
+                },
+            ],
+        }],
+    }
+    let out = std.bytes.Bytes.new()
+    encode_frame_delta_bin(delta, mut out)
+    let want: [u8] = [
+        // FrameDelta header: magic='B', version=1, seq=7, pane_count=1
+        0x42u8, 0x01u8, 0x07u8, 0x01u8,
+        // PaneDelta: pane_id=2, flags=0b101=5 (cursor_visible|kitty_event_types), shape=4, mouse=2
+        0x02u8, 0x05u8, 0x04u8, 0x02u8,
+        // cursor_row=3, cursor_col=9, scrollback_len=120, scroll_offset=0, row_count=2
+        0x03u8, 0x09u8, 0x78u8, 0x00u8, 0x02u8,
+        // RowDelta[0]: row_idx=0, row_flags=0 (exact 2 bytes for empty row)
+        0x00u8, 0x00u8,
+        // RowDelta[1]: row_idx=3, row_flags=7 (bg|runs|links)
+        0x03u8, 0x07u8,
+        // bg_span_count=1: start=0, end=4, Rgb(10,20,30)
+        0x01u8, 0x00u8, 0x04u8, 0x02u8, 10u8, 20u8, 30u8,
+        // run_count=1: start=1, attrs=5, Indexed(196), Default, len=5, "hi\xe2\x9c\x93"
+        0x01u8, 0x01u8, 0x05u8, 0x01u8, 196u8, 0x00u8, 0x05u8, 0x68u8, 0x69u8, 0xE2u8, 0x9Cu8, 0x93u8,
+        // link_count=1: start=1, end=4, len=11, "https://a.b"
+        0x01u8, 0x01u8, 0x04u8, 0x0Bu8, 0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x73u8, 0x3Au8, 0x2Fu8, 0x2Fu8, 0x61u8, 0x2Eu8, 0x62u8,
+    ]
+    assert out.view_of() == want
+}

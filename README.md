@@ -1,6 +1,12 @@
-# bmux
+<p align="center">
+  <img src="web_assets/icon-192.png" alt="bmux logo" width="96" height="96" />
+</p>
 
-An **agent-aware, client-server terminal multiplexer** written in [Blood](https://github.com/anomalyco/blood) with native **OSC 7501 (Program Status Protocol)** support.
+<h1 align="center">bmux</h1>
+
+<p align="center">
+  An <strong>agent-aware, client-server terminal multiplexer</strong> written in <a href="https://github.com/anomalyco/blood">Blood</a> with native <strong>OSC 7501 (Program Status Protocol)</strong> support and an embedded localhost PWA (<code>bmux web</code>).
+</p>
 
 > Open [demo.html](demo.html) in any browser for a self-contained interactive video demo and playable control sandbox (no build step or server required).
 
@@ -143,6 +149,10 @@ bmux attach [--no-sidebar | --sidebar]
 
 # Raw stdio <-> daemon Unix socket IPC relay (for WSL/SSH/GUI external clients)
 bmux bridge [-s|--session NAME] [--socket PATH]
+
+# Localhost HTTP + WebSocket server serving the installable bmux PWA desktop client
+# (loopback-only bind, strict Origin check, auto-starts the daemon on first /ws upgrade)
+bmux web [-s|--session NAME] [--socket PATH] [--host 127.0.0.1] [--port 7680] [--dev-dir DIR] [--open]
 
 # Session & workspace lifecycle
 bmux new [--name WS] [--pane-name P] [--cmd CMD] [--cwd DIR] [--tag K=V]... [--env K=V]...
