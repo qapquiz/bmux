@@ -132,16 +132,20 @@ export class TerminalBlock {
   }
 
   // The shell assigns each visible block its pixel rect; the terminal canvas
-  // lives in the content rect below the block header.
-  layout(rect, contentRect) {
+  // lives in the content rect below the block header. Pinning edge panes with
+  // right/bottom: 0 avoids fractional-DPR overflow against #blocks' clip rect.
+  layout(rect, contentRect, stageW, stageH) {
     this.rect = rect
     this.contentRect = contentRect
     const s = this.root.style
-    s.position = 'absolute'
+    const atRight = rect.x + rect.width === stageW
+    const atBottom = rect.y + rect.height === stageH
     s.left = `${rect.x}px`
     s.top = `${rect.y}px`
-    s.width = `${rect.width}px`
-    s.height = `${rect.height}px`
+    s.right = atRight ? '0' : ''
+    s.width = atRight ? '' : `${rect.width}px`
+    s.bottom = atBottom ? '0' : ''
+    s.height = atBottom ? '' : `${rect.height}px`
   }
 
   renderHeader(tick = 0) {
@@ -320,8 +324,9 @@ export class BlockHost {
   }
 
   layoutPanes(f0) {
-    const W = this.stage.clientWidth
-    const H = this.stage.clientHeight
+    const { width, height } = this.stage.getBoundingClientRect()
+    const W = Math.floor(width)
+    const H = Math.floor(height)
     if (W < 1 || H < 1) return
     if (this.cellW === 0) this.measureCells()
 
@@ -337,7 +342,7 @@ export class BlockHost {
         x: rect.x, y: rect.y + HEADER_H,
         width: rect.width, height: Math.max(1, rect.height - HEADER_H),
       }
-      block.layout(rect, content)
+      block.layout(rect, content, W, H)
       // Inner padding lives between .block edges and the canvas (see PAD_X/
       // PAD_Y and the .block canvas margins in app.css); cellFromEvent reads
       // the canvas rect, so the padding stays exact with no extra math.

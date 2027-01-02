@@ -61,7 +61,7 @@ body {
   font: 12px ui-monospace, Menlo, Consolas, monospace;
   user-select: none; overflow-y: auto; overflow-x: hidden;
 }
-#main { flex: 1; position: relative; background: var(--term-bg); overflow: hidden; }
+#main { flex: 1; position: relative; margin-right: 3px; background: var(--term-bg); overflow: hidden; }
 #sb-resizer {
   flex: none; width: 5px; margin: 0 -2px;
   cursor: ew-resize; position: relative; z-index: 6; touch-action: none;
@@ -169,7 +169,10 @@ body {
   display: flex; flex-direction: column;
   background: var(--term-bg);
 }
-.block.active { outline: 1px solid var(--accent); outline-offset: -1px; }
+.block.active::after {
+  content: ''; position: absolute; inset: 0;
+  border: 1px solid var(--accent); pointer-events: none; z-index: 4;
+}
 .block-header {
   flex: none; height: 22px;
   display: flex; align-items: center; gap: 6px; padding: 0 8px;
