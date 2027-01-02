@@ -140,6 +140,23 @@ priv struct ClientConn {
     pub sidebar_width: u16,
     pub pane_sizes: Map<u64, (u16, u16)>,
     pub pacer: FrameCoalescer,
+    /// P4.1: client opted into row-dirty deltas on Attach/ResizeClient.
+    pub row_diff: bool,
+    /// Last full-frame state sent to this client, for delta computation.
+    /// `.None` until the first Frame is emitted (the next frame is then full).
+    pub last_full: Option<SentFrame>,
+}
+
+/// Per-client snapshot of the last full `RenderFrame` payload used for
+/// row-dirty diffing (P4.1). Structural changes (session snapshot, layout
+/// tree, dividers, or a pane's row count) force a full frame; otherwise only
+/// changed rows are sent as `FrameDelta`.
+priv struct SentFrame {
+    pub session: SessionSnapshot,
+    pub layout_tree: Option<WireLayoutNode>,
+    pub dividers: Vec<Divider>,
+    pub rows: Map<u64, Vec<WireRow>>,
+    pub cursor: Map<u64, (bool, u64, u64, u8)>,
 }
 
 priv struct Daemon {
@@ -973,7 +990,118 @@ priv fn Daemon.build_render_frame(
     }
 }
 
-priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.sys.Clock, std.os.EpollSys, std.os.Libc } {
+
+/// P4.1: emits a full `Frame` when this is the first frame, anything
+/// structural changed (session snapshot, layout tree, dividers, pane set, or
+/// a pane's row count), or the delta would not apply; otherwise a
+/// `FrameDelta` carrying only changed rows + cursor/scroll state. Returns
+/// `.None` when literally nothing changed since the last emission so the
+/// frame can be skipped entirely. Always updates the client's cache.
+priv fn Daemon.emit_frame_or_delta(
+    mut d: Daemon,
+    ci: u64,
+    move frame: RenderFrame,
+) -> Option<IpcResponse> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let prev = d.clients[ci].last_full
+    let .Some(prev) = prev else {
+        d.store_sent_frame(ci, frame)
+        return .Some(.Frame(move frame))
+    }
+    // Anything structural forces a full frame. Session snapshots are compared
+    // via their normalized identity: idle/last-output/status-age timers are
+    // recomputed from the clock on every build and must not force full frames.
+    let frame_session = normalize_session_identity(frame.session)
+    std.sys.Stdio.eprintln("DBG emit: structural_same=${prev.session == frame_session} prev_panes=${prev.rows.len()} frame_panes=${frame.panes.len()}")
+    if prev.session != frame_session || prev.layout_tree != frame.layout_tree || prev.dividers != frame.dividers {
+        d.store_sent_frame(ci, frame)
+        return .Some(.Frame(move frame))
+    }
+
+    let deltas: Vec<WirePaneDelta> = []
+    let rows_prev = prev.rows
+    let cursor_prev = prev.cursor
+    let mut_all_same = true
+    for pf in frame.panes {
+        let unchanged_cursor = match cursor_prev.lookup(pf.pane_id) {
+            .Some(c) => c.0 == pf.cursor_visible && c.1 == pf.cursor_row && c.2 == pf.cursor_col && c.3 == pf.cursor_shape
+            .None => false
+        }
+        let cached = rows_prev.lookup(pf.pane_id)
+        let diff: RowDiff = match cached {
+            .Some(prev_rows) => diff_wire_rows(prev_rows.view_of(), pf.rows.view_of())
+            .None => .Full
+        }
+        let kind_txt = match diff {
+            .Full => "Full"
+            .Delta { idx } => {
+                let n = idx.len()
+                "Delta(${n})"
+            }
+        }
+        std.sys.Stdio.eprintln("DBG pane ${pf.pane_id}: diff_kind=$kind_txt")
+        match diff {
+            .Full => {
+                d.store_sent_frame(ci, frame)
+                return .Some(.Frame(move frame))
+            }
+            .Delta { idx, rows } => {
+                if idx.len() > 0u64 || !unchanged_cursor {
+                    mut_all_same = false
+                    deltas.push(WirePaneDelta {
+                        pane_id: pf.pane_id,
+                        cursor_visible: pf.cursor_visible,
+                        cursor_row: pf.cursor_row,
+                        cursor_col: pf.cursor_col,
+                        cursor_shape: pf.cursor_shape,
+                        scrollback_len: pf.scrollback_len,
+                        scroll_offset: pf.scroll_offset,
+                        mouse_tracking: pf.mouse_tracking,
+                        alt_screen: pf.alt_screen,
+                        kitty_event_types: pf.kitty_event_types,
+                        row_idx: move idx,
+                        rows: move rows,
+                    })
+                }
+            }
+        }
+    }
+    // A pane that disappeared (closed/split while frame built) invalidates the cache.
+    for key in rows_prev.keys_view() {
+        let found = false
+        for pf in frame.panes {
+            if pf.pane_id == key { found = true }
+        }
+        if !found {
+            d.store_sent_frame(ci, frame)
+            return .Some(.Frame(move frame))
+        }
+    }
+
+    d.store_sent_frame(ci, frame)
+    if mut_all_same && deltas.len() == 0u64 {
+        return .None
+    }
+    .Some(.FrameDelta(FrameDelta { seq: frame.seq, panes: move deltas }))
+}
+
+/// Stores the just-sent frame's rows and cursor state as the client's cache.
+priv fn Daemon.store_sent_frame(mut d: Daemon, ci: u64, frame: RenderFrame) {
+    let rows: Map<u64, Vec<WireRow>> = Map.new()
+    let cursor: Map<u64, (bool, u64, u64, u8)> = Map.new()
+    for pf in frame.panes {
+        rows.insert(pf.pane_id, pf.rows.clone())
+        cursor.insert(pf.pane_id, (pf.cursor_visible, pf.cursor_row, pf.cursor_col, pf.cursor_shape))
+    }
+    d.clients[ci].last_full = .Some(SentFrame {
+        session: normalize_session_identity(frame.session),
+        layout_tree: frame.layout_tree.clone(),
+        dividers: frame.dividers.clone(),
+        rows: move rows,
+        cursor: move cursor,
+    })
+}
+
+priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.sys.Clock, std.os.EpollSys, std.os.Libc, std.sys.Stdio } {
     let now_ns = std.sys.Clock.now()
     let pty_b = d.pty_dirty
     let urg_b = d.urgent_dirty
@@ -994,8 +1122,19 @@ priv fn Daemon.push_attached_frames(mut d: Daemon) needs { std.sys.Process, std.
                 d.clients[ci].sidebar_width,
             )
             d.clients[ci].pacer.on_emitted(now_ns)
-            d.queue_response(ci, .Frame(move frame))
-            d.flush_client(ci)
+            if d.clients[ci].row_diff {
+                match d.emit_frame_or_delta(ci, move frame) {
+                    .Some(resp) => {
+                        d.queue_response(ci, resp)
+                        d.flush_client(ci)
+                    }
+                    .None => () // nothing changed at all: skip the frame
+                }
+            } else {
+                d.clients[ci].last_full = .None
+                d.queue_response(ci, .Frame(move frame))
+                d.flush_client(ci)
+            }
         }
     }
 }
@@ -1039,9 +1178,11 @@ priv fn Daemon.handle_request(
             let snap = d.build_session_snapshot()
             d.queue_response(client_idx, .Session(move snap))
         }
-        .Attach { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
+        .Attach { cols, rows, sidebar_visible, sidebar_width, native_layout, row_diff } => {
             d.clients[client_idx].attached = true
             d.clients[client_idx].native_layout = native_layout
+            d.clients[client_idx].row_diff = row_diff
+            d.clients[client_idx].last_full = .None
             let (eff_c, eff_r, eff_sb_w) = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
 
             // Auto-create an initial workspace with a shell if the session has none yet.
@@ -1068,8 +1209,10 @@ priv fn Daemon.handle_request(
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
         }
-        .ResizeClient { cols, rows, sidebar_visible, sidebar_width, native_layout } => {
+        .ResizeClient { cols, rows, sidebar_visible, sidebar_width, native_layout, row_diff } => {
             if native_layout { d.clients[client_idx].native_layout = true }
+            d.clients[client_idx].row_diff = row_diff
+            d.clients[client_idx].last_full = .None
             let _ = d.apply_client_viewport(client_idx, cols, rows, sidebar_visible, sidebar_width)
             d.sync_active_layout_sizes()
             d.urgent_dirty = true
@@ -1865,6 +2008,8 @@ priv fn Daemon.accept_clients(mut d: Daemon) needs { std.os.Libc, std.os.EpollSy
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             pane_sizes: Map.new(),
             pacer: FrameCoalescer {},
+            row_diff: false,
+            last_full: .None,
         })
     }
 }
@@ -1969,7 +2114,7 @@ priv fn Daemon.shutdown(mut d: Daemon) needs { BmuxSys, std.os.Libc, std.sys.Pro
 pub fn run_daemon(
     socket_path: str,
     session_name: str,
-) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.EpollSys, std.sys.Clock, std.sys.Process } {
+) -> Result<(), str> needs { BmuxSys, std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.EpollSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     std.sys.Process.ignore_sigpipe()
 
     // Ensure parent directory exists with 0700 permissions.
