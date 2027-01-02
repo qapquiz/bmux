@@ -2011,7 +2011,7 @@ export function linkAt(rows, col, row) {
 }
 "##
 
-/// WS client, Block seam, layout walker + SetSplitRatio dividers + SetPaneSizes, mouse/selection/wheel, clipboard bridge, theme sync.
+/// WS client, Block seam, layout walker + SetSplitRatio dividers + SetPaneSizes, row-dirty FrameDelta merging, mouse/selection/wheel, clipboard bridge, theme sync.
 pub const WEB_APP_JS: str = r##"// bmux web PWA shell — WebSocket client, connection state machine, Block seam
 // with the pixel layout walker, keyboard/IME/paste input, and the native-feel
 // chrome wiring (sidebar, status bar, triage overlay, dividers, selection,
@@ -2793,6 +2793,7 @@ export class WebMuxClient {
     if (!msg || typeof msg !== 'object') return
     if (msg.Pong) return this.onPong(msg.Pong)
     if (msg.Frame) return this.onFrame(msg.Frame['0'])
+    if (msg.FrameDelta) return this.onFrameDelta(msg.FrameDelta['0'])
     if (msg.Error) return this.flash(`daemon: ${msg.Error.message}`)
     if (msg.Yanked) return this.onYanked && this.onYanked(msg.Yanked)
     // Session / Event / PaneText / StatusList replies are unused until P3.
@@ -2810,12 +2811,49 @@ export class WebMuxClient {
     chip.textContent = pong.session
     chip.hidden = false
     // Enter streaming mode; mutations below intentionally do not await acks.
-    this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true } })
+    this.screenCache = new Map() // pane id -> WireRow[] (row-dirty mode)
+    this.send({ Attach: { cols: 80, rows: 24, sidebar_visible: false, sidebar_width: 0, native_layout: true, row_diff: true } })
     this.send({ SetColorScheme: { light: activePalette().isLight } })
     this.setState('attached')
   }
 
   onFrame(f0) {
+    // Full frame: refresh the row-dirty cache, then coalesce bursts (keep only
+    // the latest frame per animation frame).
+    this.screenCache = new Map()
+    for (const p of f0.panes) this.screenCache.set(p.pane_id, p.rows)
+    this.queueFrame(f0)
+  }
+
+  // Row-dirty delta (P4.1): splice changed rows into the cached screen and
+  // merge cursor/scroll state into the last full frame's envelope. Structural
+  // changes always arrive as full frames, so the envelope is authoritative
+  // for session/layout; the delta only patches per-pane rows and cursor.
+  onFrameDelta(fd) {
+    const envelope = this.latestFrame || this.host.lastFrame
+    if (!envelope) return // no full frame yet: daemon sends one first
+    for (const pd of fd.panes) {
+      const cached = this.screenCache.get(pd.pane_id)
+      if (!cached) continue
+      for (let i = 0; i < pd.row_idx.length; i++) cached[pd.row_idx[i]] = pd.rows[i]
+      const pane = envelope.panes.find((p) => p.pane_id === pd.pane_id)
+      if (!pane) continue
+      pane.rows = cached
+      pane.cursor_visible = pd.cursor_visible
+      pane.cursor_row = pd.cursor_row
+      pane.cursor_col = pd.cursor_col
+      pane.cursor_shape = pd.cursor_shape
+      pane.scrollback_len = pd.scrollback_len
+      pane.scroll_offset = pd.scroll_offset
+      pane.mouse_tracking = pd.mouse_tracking
+      pane.alt_screen = pd.alt_screen
+      pane.kitty_event_types = pd.kitty_event_types
+    }
+    envelope.seq = fd.seq
+    this.queueFrame(envelope)
+  }
+
+  queueFrame(f0) {
     // Coalesce bursts: keep only the latest frame per animation frame.
     this.latestFrame = f0
     if (this.frameRaf) return
