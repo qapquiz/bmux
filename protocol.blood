@@ -604,3 +604,94 @@ pub fn diff_render_frame(
     }
     (.Some(.FrameDelta(FrameDelta { seq: frame.seq, panes: move deltas })), move next_cache)
 }
+
+priv const BIN_FRAME_MAGIC: u8 = 0x42u8
+priv const BIN_FRAME_DELTA_V1: u8 = 0x01u8
+
+priv fn push_uvar(mut out: std.bytes.Bytes, v: u64) {
+    let rem = v
+    while true {
+        let byte = (rem & 0x7Fu64).to_u8()
+        rem >>= 7u64
+        if rem == 0u64 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+priv fn push_wire_color(mut out: std.bytes.Bytes, c: WireColor) {
+    match c {
+        .Default => out.push_byte(0x00u8)
+        .Indexed(idx) => {
+            out.push_byte(0x01u8)
+            out.push_byte(idx)
+        }
+        .Rgb { r, g, b } => {
+            out.push_byte(0x02u8)
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Encodes `fd` in the `BMUX Binary FrameDelta v1` wire format into `out`.
+pub fn encode_frame_delta_bin(fd: FrameDelta, mut out: std.bytes.Bytes) {
+    out.push_byte(BIN_FRAME_MAGIC)
+    out.push_byte(BIN_FRAME_DELTA_V1)
+    push_uvar(mut out, fd.seq)
+    push_uvar(mut out, fd.panes.len())
+    for pd in fd.panes {
+        push_uvar(mut out, pd.pane_id)
+        let flags: u8 = (if pd.cursor_visible { 0x01u8 } else { 0u8 })
+            | (if pd.alt_screen { 0x02u8 } else { 0u8 })
+            | (if pd.kitty_event_types { 0x04u8 } else { 0u8 })
+        out.push_byte(flags)
+        out.push_byte(pd.cursor_shape)
+        out.push_byte(pd.mouse_tracking)
+        push_uvar(mut out, pd.cursor_row)
+        push_uvar(mut out, pd.cursor_col)
+        push_uvar(mut out, pd.scrollback_len)
+        push_uvar(mut out, pd.scroll_offset)
+        let n = std.num.min(pd.row_idx.len(), pd.rows.len())
+        push_uvar(mut out, n)
+        for i in 0u64..n {
+            let row = pd.rows[i]
+            push_uvar(mut out, pd.row_idx[i])
+            let rflags: u8 = (if !row.bg_spans.is_empty() { 0x01u8 } else { 0u8 })
+                | (if !row.runs.is_empty() { 0x02u8 } else { 0u8 })
+                | (if !row.links.is_empty() { 0x04u8 } else { 0u8 })
+            out.push_byte(rflags)
+            if !row.bg_spans.is_empty() {
+                push_uvar(mut out, row.bg_spans.len())
+                for span in row.bg_spans {
+                    push_uvar(mut out, span.start_col)
+                    push_uvar(mut out, span.end_col)
+                    push_wire_color(mut out, span.color)
+                }
+            }
+            if !row.runs.is_empty() {
+                push_uvar(mut out, row.runs.len())
+                for run in row.runs {
+                    push_uvar(mut out, run.start_col)
+                    push_uvar(mut out, run.attrs.to_u64())
+                    push_wire_color(mut out, run.fg)
+                    push_wire_color(mut out, run.bg)
+                    push_uvar(mut out, run.text.len())
+                    out.push_str(run.text)
+                }
+            }
+            if !row.links.is_empty() {
+                push_uvar(mut out, row.links.len())
+                for link in row.links {
+                    push_uvar(mut out, link.start_col)
+                    push_uvar(mut out, link.end_col)
+                    push_uvar(mut out, link.uri.len())
+                    out.push_str(link.uri)
+                }
+            }
+        }
+    }
+}

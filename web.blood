@@ -243,6 +243,12 @@ pub fn ws_push_text(mut out: std.bytes.Bytes, msg: str) {
     out.push_bytes(bs.view_of())
 }
 
+/// Appends one unmasked RFC 6455 BINARY frame carrying `data`.
+pub fn ws_push_binary(mut out: std.bytes.Bytes, data: [u8]) {
+    ws_push_frame_header(mut out, WS_OP_BINARY, data.len())
+    out.push_bytes(data)
+}
+
 /// Appends one unmasked CLOSE frame.
 pub fn ws_push_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
     let cap = reason.floor_char_boundary(std.num.min(reason.len(), 123u64))
@@ -605,6 +611,7 @@ priv struct WebClient {
     pub out_buf: std.bytes.Bytes,
     pub decoder: WsDecoder,
     pub upgraded: bool,
+    pub binary_frames: bool,
     pub sock_fd: i32,
     pub sock_mask: u32,
     pub sock_in: std.bytes.Bytes,
@@ -655,6 +662,7 @@ priv fn web_new_client(id: u64, fd: i32) -> WebClient {
         out_buf: std.bytes.Bytes.new(),
         decoder: WsDecoder.new(),
         upgraded: false,
+        binary_frames: false,
         sock_fd: -1i32,
         sock_mask: 0u32,
         sock_in: std.bytes.Bytes.new(),
@@ -1030,7 +1038,8 @@ priv fn WebServer.pump_ws_messages(mut ws: WebServer, ci: u64) {
     }
 }
 
-/// Extracts newline-delimited daemon IPC responses and forwards each as one TEXT frame.
+/// Extracts newline-delimited daemon IPC responses and forwards each as one TEXT
+/// frame (or BINARY `FrameDelta` when the client opted in via `?format=bin`).
 priv fn WebServer.drain_daemon_lines(mut ws: WebServer, ci: u64) needs { std.os.Libc } {
     while ws.clients[ci].out_buf.len() <= WEB_HIGH_WATER {
         let line = take_line_frame(mut ws.clients[ci].sock_in)
@@ -1044,6 +1053,14 @@ priv fn WebServer.drain_daemon_lines(mut ws: WebServer, ci: u64) needs { std.os.
             std.Malformed { .. } => {
                 ws.clients[ci].closing = true
                 return
+            }
+        }
+        if ws.clients[ci].binary_frames && text.starts_with("{\"FrameDelta\":") {
+            if (try std.json.decode<IpcResponse>(text)) is .Ok(.FrameDelta(fd)) {
+                let bin = std.bytes.Bytes.new()
+                encode_frame_delta_bin(fd, mut bin)
+                ws_push_binary(mut ws.clients[ci].out_buf, bin.view_of())
+                continue
             }
         }
         ws_push_text(mut ws.clients[ci].out_buf, text)
@@ -1169,8 +1186,10 @@ priv fn WebServer.upgrade_ws(mut ws: WebServer, ci: u64, req: HttpRequest) needs
     let sfd = std.os.into_raw(move dsock)
 
     let accept = ws_accept_key(key)
+    let fmt = web_query_param(req.target, "format") ?? ""
     ws.clients[ci].out_buf.push_bytes(ws_handshake_bytes(accept).view_of())
     ws.clients[ci].upgraded = true
+    ws.clients[ci].binary_frames = (fmt == "bin")
     ws.clients[ci].sock_fd = sfd
     ws.epoll_add(sfd, std.os.EPOLLIN, web_sock_tag(ws.clients[ci].id))
 }

@@ -385,3 +385,78 @@ test "web_resolve_port prefers explicit flag then env then default" {
         assert web_resolve_port(0u16) == 7680u16
     }
 }
+
+test "ws_push_binary emits opcode 0x2 small and 16-bit extended frames" {
+    let small = std.bytes.Bytes.new()
+    ws_push_binary(mut small, [0x42u8, 0x01u8, 0x07u8])
+    let want_small: [u8] = [0x82u8, 0x03u8, 0x42u8, 0x01u8, 0x07u8]
+    assert small.view_of() == want_small
+
+    let payload: [u8; 300] = [0xABu8; 300]
+    let big = std.bytes.Bytes.new()
+    ws_push_binary(mut big, payload)
+    let bv = big.view_of()
+    assert bv.len() == 304u64
+    assert bv[0u64] == 0x82u8
+    assert bv[1u64] == 126u8
+    assert bv[2u64] == 0x01u8
+    assert bv[3u64] == 0x2Cu8
+    assert bv[4u64] == 0xABu8
+    assert bv[303u64] == 0xABu8
+}
+
+test "encode_frame_delta_bin produces exact v1 wire bytes" {
+    // 1 pane, 2 rows: row 0 is empty (2 bytes), row 3 has 1 bg_span (Rgb),
+    // 1 run (Indexed fg, Default bg, bold+italic, UTF-8), and 1 OSC 8 link.
+    let delta = FrameDelta {
+        seq: 7u64,
+        panes: [WirePaneDelta {
+            pane_id: 2u64,
+            cursor_visible: true,
+            cursor_row: 3u64,
+            cursor_col: 9u64,
+            cursor_shape: 4u8,
+            scrollback_len: 120u64,
+            scroll_offset: 0u64,
+            mouse_tracking: 2u8,
+            alt_screen: false,
+            kitty_event_types: true,
+            row_idx: [0u64, 3u64],
+            rows: [
+                WireRow { bg_spans: [], runs: [], links: [] },
+                WireRow {
+                    bg_spans: [WireBgSpan { start_col: 0u64, end_col: 4u64, color: .Rgb { r: 10u8, g: 20u8, b: 30u8 } }],
+                    runs: [WireRun {
+                        start_col: 1u64,
+                        text: "hi✓",
+                        fg: .Indexed(196u8),
+                        bg: .Default,
+                        attrs: 5u16,
+                    }],
+                    links: [WireLinkSpan { start_col: 1u64, end_col: 4u64, uri: "https://a.b" }],
+                },
+            ],
+        }],
+    }
+    let out = std.bytes.Bytes.new()
+    encode_frame_delta_bin(delta, mut out)
+    let want: [u8] = [
+        // FrameDelta header: magic='B', version=1, seq=7, pane_count=1
+        0x42u8, 0x01u8, 0x07u8, 0x01u8,
+        // PaneDelta: pane_id=2, flags=0b101=5 (cursor_visible|kitty_event_types), shape=4, mouse=2
+        0x02u8, 0x05u8, 0x04u8, 0x02u8,
+        // cursor_row=3, cursor_col=9, scrollback_len=120, scroll_offset=0, row_count=2
+        0x03u8, 0x09u8, 0x78u8, 0x00u8, 0x02u8,
+        // RowDelta[0]: row_idx=0, row_flags=0 (exact 2 bytes for empty row)
+        0x00u8, 0x00u8,
+        // RowDelta[1]: row_idx=3, row_flags=7 (bg|runs|links)
+        0x03u8, 0x07u8,
+        // bg_span_count=1: start=0, end=4, Rgb(10,20,30)
+        0x01u8, 0x00u8, 0x04u8, 0x02u8, 10u8, 20u8, 30u8,
+        // run_count=1: start=1, attrs=5, Indexed(196), Default, len=5, "hi\xe2\x9c\x93"
+        0x01u8, 0x01u8, 0x05u8, 0x01u8, 196u8, 0x00u8, 0x05u8, 0x68u8, 0x69u8, 0xE2u8, 0x9Cu8, 0x93u8,
+        // link_count=1: start=1, end=4, len=11, "https://a.b"
+        0x01u8, 0x01u8, 0x04u8, 0x0Bu8, 0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x73u8, 0x3Au8, 0x2Fu8, 0x2Fu8, 0x61u8, 0x2Eu8, 0x62u8,
+    ]
+    assert out.view_of() == want
+}
